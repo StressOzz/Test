@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.499
+# Version: 5.599
 ZM_VERSION_EOF
 set -e
 
@@ -60822,7 +60822,7 @@ html.zm-theme-dark .zm-chk-pill.zm-bad { color: #f85149; }
 .zm-chk-sec-h { min-height: 36px; }
 .zm-chk-sec-h .zm-chk-pill { flex: 0 0 34px; box-sizing: border-box; width: 34px; height: 22px; padding: 0; justify-content: center; }
 .zm-chk-sec-h .zm-chk-caret { flex: 0 0 12px; width: 12px; text-align: center; }
-.zm-chk-sec .zm-row.zm-chk { border-top: 1px solid rgba(127,127,127,.12); }
+.zm-chk-sec .zm-row.zm-chk { display: flex; align-items: center; padding-top: 8px; padding-bottom: 8px; border-top: 1px solid rgba(127,127,127,.12); background-position: 0 50%; background-size: 100% 1px; background-repeat: repeat-y; }
 .zm-chk-sec .zm-row.zm-chk:first-child { border-top: 0; }
 @media (max-width: 560px) { .zm-chk-when { margin-left: 0; flex: 1 1 100%; } }
 
