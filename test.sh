@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.299
+# Version: 5.300
 ZM_VERSION_EOF
 set -e
 
@@ -1209,6 +1209,12 @@ zsec2_status() { _zmL zapret2 && zsec2_status "$@"; }
 _zs2_stage() { _zmL zapret2 && _zs2_stage "$@"; }
 zsec2_action() { _zmL zapret2 && zsec2_action "$@"; }
 zsec2_sync() { _zmL zapret2 && zsec2_sync "$@"; }
+zsec_z2fs_status() { _zmL z2fs && zsec_z2fs_status "$@"; }
+zsec_z2fs_list() { _zmL z2fs && zsec_z2fs_list "$@"; }
+zsec_z2fs_bins() { _zmL z2fs && zsec_z2fs_bins "$@"; }
+zsec_z2fs_fetch() { _zmL z2fs && zsec_z2fs_fetch "$@"; }
+zsec_z2fs_set() { _zmL z2fs && zsec_z2fs_set "$@"; }
+zsec_z2fs_off() { _zmL z2fs && zsec_z2fs_off "$@"; }
 zapret_excl_tick() { _zmL zapret && zapret_excl_tick "$@"; }
 zapret_lists_status() { _zmL zapret && zapret_lists_status "$@"; }
 zapret_list_get() { _zmL zapret && zapret_list_get "$@"; }
@@ -3831,6 +3837,7 @@ ZPG_MENU="/usr/share/luci/menu.d/luci-app-zapret-manager.json"
 ZPG_IDS="strategy zapret2 steer forkozz bytetube tgproxy mixomo hosts adblock doh awg tailscale terminal monitor openwrt"
 ZPG_LIST='strategy|Zapret|Обход блокировок|Стратегии, тесты, YouTube, Discord, игры и списки
 zapret2|Zapret2|Обход блокировок|Установка и управление Zapret2
+zapret2fs|Zapret2 Fs|Обход блокировок|Стратегии Flowseal для Zapret2
 steer|Steer|Обход блокировок|Выбранные сервисы через WARP или VPN
 forkozz|Forkozz|Обход блокировок|Выбранные сервисы через ваш сервер, подписку или туннель
 bytetube|ByeTube|Обход блокировок|YouTube через ByeDPI
@@ -9819,6 +9826,12 @@ case "$cmd" in
 	zsec2_status)                         zsec2_status ;;
 	zsec2_action)                         zsec2_action "$1" "$2" ;;
 	zsec2_sync)                           zsec2_sync ;;
+	zsec_z2fs_status)                     zsec_z2fs_status ;;
+	zsec_z2fs_list)                       zsec_z2fs_list ;;
+	zsec_z2fs_bins)                       zsec_z2fs_bins ;;
+	zsec_z2fs_fetch)                      zsec_z2fs_fetch ;;
+	zsec_z2fs_set)                        zsec_z2fs_set "$1" "$2" "$3" ;;
+	zsec_z2fs_off)                        zsec_z2fs_off ;;
 	zapret_respawn_sync)                  _zp_rsp_sync ;;
 	zram_action)                          zram_action "$1" ;;
 	events)                               zm_events "$1" ;;
@@ -11578,6 +11591,7 @@ _zpg_used() {
 	case "$1" in
 		strategy) [ -f /etc/init.d/zapret ] ;;
 		zapret2) [ -f /etc/init.d/zapret2 ] ;;
+		zapret2fs) [ -f /etc/init.d/zapret2 ] && [ -d "$ZM_STATE_DIR/z2fs/src" ] ;;
 		steer) stl_present || [ -s /etc/zm-steer/owned ] ;;
 		forkozz) [ -x /usr/bin/netshift ] ;;
 		bytetube) [ -x /usr/bin/bytetube ] ;;
@@ -23309,6 +23323,368 @@ zsec2_sync() {
 	return 0
 }
 ZM_INSTALLER_EOF
+cat > "$_zmi_st/mod/z2fs.sh" << 'ZM_INSTALLER_EOF'
+# ---- Zapret2 Fs: пакет zapret2 (nfqws2) + стратегии Flowseal ----
+
+Z2FS_CONF="${Z2FS_CONF:-/etc/config/zapret2}"
+Z2FS_DIR="$ZM_STATE_DIR/z2fs"
+Z2FS_SRC="${Z2FS_SRC:-$Z2FS_DIR/src}"
+Z2FS_SEL="$Z2FS_DIR/strategy"
+Z2FS_GAME="$Z2FS_DIR/game"
+Z2FS_DISC="$Z2FS_DIR/disc"
+Z2FS_ON="$Z2FS_DIR/on"
+Z2FS_BAK="$Z2FS_DIR/conf.bak"
+Z2FS_FAKE="${Z2FS_FAKE:-/opt/zapret2/files/fake}"
+Z2FS_IPSET="${Z2FS_IPSET:-/opt/zapret2/ipset}"
+Z2FS_REPO="Flowseal/zapret-discord-youtube"
+Z2FS_TGZ="$GH_MAIN/$Z2FS_REPO/archive/refs/heads/main.tar.gz"
+Z2FS_ZIP="$GH_MAIN/$Z2FS_REPO/archive/refs/heads/main.zip"
+Z2FS_CGZ="https://codeload.github.com/$Z2FS_REPO/tar.gz/refs/heads/main"
+Z2FS_CZIP="https://codeload.github.com/$Z2FS_REPO/zip/refs/heads/main"
+Z2FS_DEF_GAME="stun.bin"
+Z2FS_DEF_DISC="ACTIVE_DISCORD_UDP.bin"
+
+_z2fs_init() { mkdir -p "$Z2FS_DIR" "$Z2FS_FAKE" "$Z2FS_IPSET" 2>/dev/null; }
+
+_z2fs_installed() { [ -x /etc/init.d/zapret2 ] && [ -x /opt/zapret2/nfq2/nfqws2 ]; }
+_z2fs_on() { [ -f "$Z2FS_ON" ]; }
+
+_z2fs_running() {
+	local p
+	for p in $(pgrep -f 'nfqws2' 2>/dev/null); do
+		tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline" | grep -q '/opt/zapret2/' && return 0
+	done
+	return 1
+}
+
+_z2fs_ram() { awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null; }
+_z2fs_sel() { sed -n '1p' "$Z2FS_SEL" 2>/dev/null; }
+_z2fs_strategies_count() { ls -1 "$Z2FS_SRC"/general*.bat 2>/dev/null | wc -l | tr -d ' '; }
+
+_z2fs_bat() {
+	local n="$1"
+	case "$n" in ''|*[!A-Za-z0-9_.\ \(\)+-]*) return 1 ;; esac
+	case "$n" in *.bat) ;; *) n="$n.bat" ;; esac
+	[ -f "$Z2FS_SRC/$n" ] || return 1
+	printf '%s' "$Z2FS_SRC/$n"
+}
+
+# Имена блобов Flowseal (lua/blobs.lua) -> файлы в /opt/zapret2/files/fake
+_z2fs_map() {
+	cat <<'Z2FS_MAP_EOF'
+ACTIVE_DISCORD ACTIVE_DISCORD_UDP.bin
+ACTIVE_GAME ACTIVE_GAME_UDP.bin
+quic_4pda quic_initial_4pda_to.bin
+quic_5ka quic_initial_5ka_ru.bin
+quic_lemana quic_initial_lemana_pro.bin
+quic_rutube quic_initial_rutube_ru.bin
+quic_steam_chat quic_initial_steam_chat_com.bin
+quic_steamcomm quic_initial_steamcommunity_com.bin
+quic_steamstatic quic_initial_steamstatic_com.bin
+quic_tencent quic_initial_tencent_com.bin
+quic_google quic_initial_www_google_com.bin
+quic_google2 quic_initial_www_google_com_2.bin
+quic_google3 quic_initial_www_google_com_3.bin
+quic_facebook quic_initial_facebook_com.bin
+quic_vk quic_initial_vk_com.bin
+stun stun.bin
+stun2 stun2.bin
+discord_port discord-ip-discovery-with-port.bin
+discord_noport discord-ip-discovery-without-port.bin
+dns dns.bin
+tls_4pda tls_clienthello_4pda_to.bin
+tls_5ka tls_clienthello_5ka_ru.bin
+tls_awswaf tls_clienthello_awswaf_com.bin
+tls_onetrust tls_clienthello_max_ru.bin
+tls_sochi_park tls_clienthello_sochi_park.bin
+tls_steam_chat tls_clienthello_steam_chat_com.bin
+tls_steamstatic tls_clienthello_steamstatic_com.bin
+tls_teamspeak tls_clienthello_teamspeak_com.bin
+tls_google tls_clienthello_www_google_com.bin
+tls_google2 tls_clienthello_www_google_com_2.bin
+tls_google3 tls_clienthello_www_google_com_3.bin
+tls_sferum tls_clienthello_www_sferum_ru.bin
+tls_vk tls_clienthello_vk_com.bin
+tls_sber tls_clienthello_sberbank_ru.bin
+tls_gosuslugi tls_clienthello_gosuslugi_ru.bin
+Z2FS_MAP_EOF
+}
+
+_z2fs_have() { ls -1 "$Z2FS_FAKE" 2>/dev/null | grep '\.bin$'; }
+
+_z2fs_pick() {
+	local f def v
+	case "$1" in
+		game) f="$Z2FS_GAME"; def="$Z2FS_DEF_GAME" ;;
+		disc) f="$Z2FS_DISC"; def="$Z2FS_DEF_DISC" ;;
+		*) return 1 ;;
+	esac
+	v="$(sed -n '1p' "$f" 2>/dev/null | tr -cd 'A-Za-z0-9_.-')"
+	[ -n "$v" ] || v="$def"
+	printf '%s' "$v"
+}
+
+# --- Конвертер Flowseal .bat -> аргументы nfqws2 ---
+# Вывод: сначала объявления --blob=NAME:@/path/file.bin, затем сами аргументы.
+# При отсутствии нужного файла блоба возвращает 1 и пишет имена в $Z2FS_MISS.
+Z2FS_MISS=""
+_z2fs_convert() {
+	local bat="$1" map have game disc miss excl
+	map="$Z2FS_DIR/map"; have="$Z2FS_DIR/have"; miss="$Z2FS_DIR/miss"
+	_z2fs_init
+	_z2fs_map > "$map" 2>/dev/null
+	_z2fs_have > "$have" 2>/dev/null
+	game="$(_z2fs_pick game)"; disc="$(_z2fs_pick disc)"
+	excl=""
+	[ -s "$Z2FS_IPSET/zapret-hosts-user-exclude.txt" ] && excl="$Z2FS_IPSET/zapret-hosts-user-exclude.txt"
+	: > "$miss"
+	awk -v MAP="$map" -v HAVEF="$have" -v FAKE="$Z2FS_FAKE" -v IPSET="$Z2FS_IPSET" \
+		-v GAMEF="$game" -v DISCF="$disc" -v EXCL="$excl" -v MISSF="$miss" '
+	function addblob(name,   f) {
+		if (name == "" || (name in BDECL) || (name in MISS)) return
+		if (name ~ /^fake_default_/) return
+		if (name == "live_tls" || name ~ /^zero[0-9]+$/) return
+		if (name ~ /^0x/ || name ~ /^[0-9]+$/) return
+		if (name ~ /\.bin$/) f = name
+		else if (name == "ACTIVE_GAME") f = GAMEF
+		else if (name == "ACTIVE_DISCORD") f = DISCF
+		else if (name in FNMAP) f = FNMAP[name]
+		else f = name ".bin"
+		if (HV[f] != 1) { MISS[name] = f; print name > MISSF; return }
+		BDECL[name] = FAKE "/" f
+		BORDER[++nb] = name
+	}
+	function put(s) { P[++np] = s }
+	function emit(t,   v, base, rest, name) {
+		if (t !~ /^--/) return
+		if (t ~ /^--(wf-tcp-out|wf-udp-out|wf-tcp-in|wf-udp-in|wf-raw)=/) return
+		if (t ~ /^--lua-init=@/) return
+		if (t ~ /^--(template|import)($|=)/) return
+		if (t ~ /^--(hostlist|ipset)-exclude=/) return
+		if (t ~ /^--name=/) {
+			v = substr(t, 8)
+			gsub(/[ \t]+/, "_", v); gsub(/[^A-Za-z0-9_.-]/, "", v)
+			if (v != "") put("--comment=" v)
+			return
+		}
+		if (t == "--new") { if (np > 0) put("--new"); ex = 0; return }
+		sub(/%LISTS%/, IPSET "/", t)
+		gsub(/%GameFilter(TCP|UDP)?%/, "12", t)
+		gsub(/%[A-Za-z_]+%/, "", t)
+		if (t ~ /^--hostlist=/) {
+			v = substr(t, 12); base = v; sub(/.*\//, "", base)
+			if (base == "list-general.txt" || base == "list-google.txt") {
+				v = (base == "list-general.txt") ? "fs-list-general.txt" : "fs-list-google.txt"
+				put("--hostlist=" IPSET "/" v)
+				if (EXCL != "" && !ex) { put("--hostlist-exclude=" EXCL); ex = 1 }
+				return
+			}
+			if (base ~ /-user\.txt$/) return
+			put("--hostlist=" v); return
+		}
+		if (t ~ /^--ipset=/) {
+			v = substr(t, 9); base = v; sub(/.*\//, "", base)
+			if (base ~ /^ipset-all/) { put("--ipset=" IPSET "/fs-ipset-all.txt"); return }
+			if (base ~ /-user\.txt$/) return
+			put("--ipset=" v); return
+		}
+		if (t ~ /^--blob=[A-Za-z0-9_.-]+:0x/) {
+			name = t; sub(/^--blob=/, "", name); sub(/:.*/, "", name)
+			BDECL[name] = "inline"
+			put(t); return
+		}
+		rest = t
+		while (match(rest, /(blob|seqovl_pattern|datakey)=/)) {
+			rest = substr(rest, RSTART + RLENGTH)
+			if (match(rest, /^[A-Za-z0-9_.-]+/)) {
+				name = substr(rest, 1, RLENGTH)
+				addblob(name)
+			}
+		}
+		put(t)
+	}
+	function scan(line,   c, i, n, tok, q) {
+		n = length(line); tok = ""; q = 0
+		for (i = 1; i <= n; i++) {
+			c = substr(line, i, 1)
+			if (c == "\"") { q = !q; continue }
+			if (q == 1) { tok = tok c; continue }
+			if (c == " " || c == "\t") { if (tok != "") { emit(tok); tok = "" } ; continue }
+			tok = tok c
+		}
+		if (tok != "") emit(tok)
+	}
+	BEGIN {
+		while ((getline l < MAP) > 0) { split(l, p, " "); if (p[2] != "") FNMAP[p[1]] = p[2] }
+		while ((getline l < HAVEF) > 0) { gsub(/[ \t\r]/, "", l); if (l != "") HV[l] = 1 }
+		np = 0; nb = 0; ex = 0; buf = ""
+	}
+	{
+		line = $0
+		sub(/\r$/, "", line)
+		if (buf != "") { line = buf " " line; buf = "" }
+		if (line ~ /\^[ \t]*$/) { sub(/\^[ \t]*$/, "", line); buf = line; next }
+		if (line ~ /^[ \t]*--/) scan(line)
+	}
+	END {
+		if (buf != "") scan(buf)
+		while (np > 0 && P[np] == "--new") np--
+		for (i = 1; i <= nb; i++) print "--blob=" BORDER[i] ":@" BDECL[BORDER[i]]
+		for (i = 1; i <= np; i++) print P[i]
+	}
+	' "$bat"
+	[ -s "$miss" ] && Z2FS_MISS="$(tr '\n' ' ' < "$miss" | sed 's/ *$//')"
+	[ -s "$miss" ] && return 1
+	return 0
+}
+
+# --- Запись стратегии в /etc/config/zapret2 ---
+_z2fs_apply_conf() {
+	local bat="$1" out tmp
+	[ -f "$Z2FS_CONF" ] || return 1
+	_z2fs_init
+	out="$Z2FS_DIR/opt.txt"
+	_z2fs_convert "$bat" > "$out" || return 1
+	[ -s "$out" ] || return 1
+	[ -f "$Z2FS_BAK" ] || cp "$Z2FS_CONF" "$Z2FS_BAK"
+	tmp="$Z2FS_CONF.z2fs.$$"
+	awk -v OPT="$out" '
+	/^[ \t]*option NFQWS2_OPT/ {
+		print "\toption NFQWS2_OPT \047"
+		while ((getline l < OPT) > 0) print l
+		print "\047"
+		skip = 1; next
+	}
+	skip == 1 {
+		if ($0 ~ /^[ \t]*\047[ \t]*$/) skip = 0
+		next
+	}
+	{ print }
+	' "$Z2FS_CONF" > "$tmp" && grep -q "NFQWS2_OPT" "$tmp" || { rm -f "$tmp"; return 1; }
+	mv "$tmp" "$Z2FS_CONF" || return 1
+	printf '%s\n' "$(basename "$bat")" > "$Z2FS_SEL"
+	return 0
+}
+
+_z2fs_dl() {
+	if command -v _zm_fetch >/dev/null 2>&1 && _zm_fetch "$1" "$2" 600 >/dev/null 2>&1 && [ -s "$2" ]; then return 0; fi
+	if command -v wget >/dev/null 2>&1 && wget -q -O "$2" "$1" 2>/dev/null && [ -s "$2" ]; then return 0; fi
+	if command -v curl >/dev/null 2>&1 && curl -fsSL -o "$2" "$1" 2>/dev/null && [ -s "$2" ]; then return 0; fi
+	rm -f "$2"
+	return 1
+}
+
+# --- Загрузка репозитория Flowseal: стратегии, списки, бинарные блобы ---
+_z2fs_fetch() {
+	local tmpd arc root
+	tmpd="$Z2FS_DIR/dl"
+	rm -rf "$tmpd"; mkdir -p "$tmpd" "$Z2FS_SRC" "$Z2FS_IPSET" "$Z2FS_FAKE" || return 1
+	arc="$tmpd/src.tgz"
+	if ! _z2fs_dl "$Z2FS_TGZ" "$arc"; then
+		arc="$tmpd/src.tgz"
+		_z2fs_dl "$Z2FS_CGZ" "$arc" || { arc=""; }
+	fi
+	if [ -n "$arc" ]; then
+		tar -xzf "$arc" -C "$tmpd" 2>/dev/null || { rm -f "$arc"; arc=""; }
+	fi
+	if [ -z "$arc" ]; then
+		arc="$tmpd/src.zip"
+		_z2fs_dl "$Z2FS_ZIP" "$arc" || _z2fs_dl "$Z2FS_CZIP" "$arc" || return 1
+		command -v unzip >/dev/null 2>&1 || return 1
+		unzip -q -o "$arc" -d "$tmpd" || return 1
+	fi
+	root="$(ls -1d "$tmpd"/*/ 2>/dev/null | head -n1)"
+	[ -n "$root" ] || { rm -rf "$tmpd"; return 1; }
+	root="${root%/}"
+	rm -rf "$Z2FS_SRC"
+	mv "$root" "$Z2FS_SRC" || { rm -rf "$tmpd"; return 1; }
+	rm -rf "$tmpd"
+	# списки хостов Flowseal -> ipset zapret2
+	cp -f "$Z2FS_SRC/lists/list-general.txt" "$Z2FS_IPSET/fs-list-general.txt" 2>/dev/null
+	cp -f "$Z2FS_SRC/lists/list-google.txt" "$Z2FS_IPSET/fs-list-google.txt" 2>/dev/null
+	cp -f "$Z2FS_SRC/lists/ipset-all.txt" "$Z2FS_IPSET/fs-ipset-all.txt" 2>/dev/null
+	cp -f "$Z2FS_SRC/lists/list-exclude.txt" "$Z2FS_IPSET/fs-list-exclude.txt" 2>/dev/null
+	cp -f "$Z2FS_SRC/lists/ipset-exclude.txt" "$Z2FS_IPSET/fs-ipset-exclude.txt" 2>/dev/null
+	# бинарные блобы из bin/ заменяют файлы пакета
+	cp -f "$Z2FS_SRC"/bin/*.bin "$Z2FS_FAKE/" 2>/dev/null
+	ls -1 "$Z2FS_SRC"/*.bat >/dev/null 2>&1 || return 1
+	return 0
+}
+
+_z2fs_jesc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+_z2fs_ok() { printf '{"ok":true,"msg":"%s"}\n' "$(_z2fs_jesc "$1")"; }
+_z2fs_err() { printf '{"error":"%s"}\n' "$(_z2fs_jesc "$1")"; return 1; }
+
+zsec_z2fs_status() {
+	local on=false run=false game disc msg=""
+	_z2fs_on && on=true
+	_z2fs_running && run=true
+	game="$(_z2fs_pick game)"; disc="$(_z2fs_pick disc)"
+	[ -d "$Z2FS_SRC" ] || msg="Репозиторий Flowseal ещё не загружен"
+	printf '{"installed":%s,"on":%s,"running":%s,"strategy":"%s","game":"%s","disc":"%s","count":%s,"fake":%s,"note":"%s"}\n' \
+		"$(_z2fs_installed && echo true || echo false)" "$on" "$run" \
+		"$(_z2fs_jesc "$(_z2fs_sel)")" "$(_z2fs_jesc "$game")" "$(_z2fs_jesc "$disc")" \
+		"$(_z2fs_strategies_count)" "$(ls -1 "$Z2FS_FAKE" 2>/dev/null | grep -c '\.bin$')" \
+		"$(_z2fs_jesc "$msg")"
+}
+
+zsec_z2fs_list() {
+	local f n first=1
+	printf '{"items":['
+	for f in "$Z2FS_SRC"/general*.bat; do
+		[ -f "$f" ] || continue
+		n="$(basename "$f")"
+		[ $first -eq 1 ] || printf ','
+		first=0
+		printf '"%s"' "$(_z2fs_jesc "$n")"
+	done
+	printf ']}\n'
+}
+
+zsec_z2fs_bins() {
+	local first=1 n
+	printf '{"items":['
+	_z2fs_have | while read -r n; do
+		[ -n "$n" ] || continue
+		[ $first -eq 1 ] || printf ','
+		first=0
+		printf '"%s"' "$(_z2fs_jesc "$n")"
+	done
+	printf ']}\n'
+}
+
+zsec_z2fs_fetch() {
+	_z2fs_init
+	_z2fs_fetch || _z2fs_err "Не удалось скачать репозиторий Flowseal — проверьте интернет"
+	_z2fs_ok "Репозиторий Flowseal обновлён: стратегий $(_z2fs_strategies_count), блобов $(ls -1 "$Z2FS_FAKE" 2>/dev/null | grep -c '\.bin$')"
+}
+
+zsec_z2fs_set() {
+	local b game="$2" disc="$3" miss
+	_z2fs_installed || _z2fs_err "Сначала установите Zapret2" || return 1
+	[ -d "$Z2FS_SRC" ] || _z2fs_err "Сначала загрузите репозиторий Flowseal" || return 1
+	b="$(_z2fs_bat "$1")" || _z2fs_err "Стратегия не найдена: $1" || return 1
+	_z2fs_init
+	[ -n "$game" ] && printf '%s\n' "$game" > "$Z2FS_GAME"
+	[ -n "$disc" ] && printf '%s\n' "$disc" > "$Z2FS_DISC"
+	if ! _z2fs_apply_conf "$b"; then
+		miss="$Z2FS_MISS"
+		[ -n "$miss" ] && _z2fs_err "Не хватает блобов: $miss — нажмите «Обновить»" || _z2fs_err "Не удалось применить стратегию"
+		return 1
+	fi
+	touch "$Z2FS_ON"
+	/etc/init.d/zapret2 restart >/dev/null 2>&1
+	_z2fs_ok "Стратегия $(basename "$b") применена"
+}
+
+zsec_z2fs_off() {
+	[ -f "$Z2FS_BAK" ] && cp -f "$Z2FS_BAK" "$Z2FS_CONF"
+	rm -f "$Z2FS_ON"
+	/etc/init.d/zapret2 restart >/dev/null 2>&1
+	_z2fs_ok "Стратегии Flowseal отключены, прежний конфиг Zapret2 восстановлен"
+}
+ZM_INSTALLER_EOF
+
 cat > "$_zmi_st/mod/test.sh" << 'ZM_INSTALLER_EOF'
 _test_results_file() { echo "$TEST_DIR/results_$1.txt"; }
 
@@ -44244,6 +44620,12 @@ list_methods() {
 	json_add_object "zm_uiram";               json_add_string "value" "string"; json_close_object
 	json_add_object "zsec2_action"; json_add_string "action" "string"; json_add_string "value" "string"; json_close_object
 	json_add_object "zsec2_status"; json_close_object
+	json_add_object "z2fs_status"; json_close_object
+	json_add_object "z2fs_list"; json_close_object
+	json_add_object "z2fs_bins"; json_close_object
+	json_add_object "z2fs_fetch"; json_close_object
+	json_add_object "z2fs_set"; json_add_string "strategy" "string"; json_add_string "game" "string"; json_add_string "disc" "string"; json_close_object
+	json_add_object "z2fs_off"; json_close_object
 	json_add_object "autoupd";                json_add_string "action" "string"; json_close_object
 	json_add_object "events";                 json_add_string "limit" "string"; json_close_object
 	json_add_object "events_clear";           json_close_object
@@ -44428,6 +44810,12 @@ call_method() {
 		zm_uiram)                json_get_var value value; "$BACKEND" zm_uiram "$value" ;;
 		zsec2_action) json_get_var action action; json_get_var value value; printf '%s' "$value" | "$BACKEND" zsec2_action "$action" @stdin ;;
 		zsec2_status) "$BACKEND" zsec2_status ;;
+		z2fs_status) "$BACKEND" zsec_z2fs_status ;;
+		z2fs_list)   "$BACKEND" zsec_z2fs_list ;;
+		z2fs_bins)   "$BACKEND" zsec_z2fs_bins ;;
+		z2fs_fetch)  "$BACKEND" zsec_z2fs_fetch ;;
+		z2fs_set)    json_get_var strategy strategy; json_get_var game game; json_get_var disc disc; "$BACKEND" zsec_z2fs_set "$strategy" "$game" "$disc" ;;
+		z2fs_off)    "$BACKEND" zsec_z2fs_off ;;
 		autoupd)                 json_get_var action action; "$BACKEND" autoupd "$action" ;;
 		events)                  json_get_var limit limit; "$BACKEND" events "$limit" ;;
 		events_clear)            "$BACKEND" events_clear ;;
@@ -44538,6 +44926,9 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"monitor_procs",
 					"ui_net_get",
 					"zsec2_status",
+					"z2fs_status",
+					"z2fs_list",
+					"z2fs_bins",
 					"watch_status",
 					"term_status",
 					"tsc_status",
@@ -44648,6 +45039,9 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"awg_action",
 					"monitor_action",
 					"zsec2_action",
+					"z2fs_fetch",
+					"z2fs_set",
+					"z2fs_off",
 					"watch_set",
 					"zm_alloff",
 					"zm_uiram",
@@ -44721,6 +45115,11 @@ cat > '/usr/share/luci/menu.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF
 		"title": "Zapret2",
 		"order": 25,
 		"action": { "type": "view", "path": "zapret-manager/zapret2" }
+	},
+	"admin/services/zapret-manager/zapret2fs": {
+		"title": "Zapret2 Fs",
+		"order": 26,
+		"action": { "type": "view", "path": "zapret-manager/zapret2fs" }
 	},
 	"admin/services/zapret-manager/hosts": {
 		"title": "Hosts",
@@ -44953,6 +45352,12 @@ var callZapretListRestore = zmDeclare({ object: 'zapret-manager', method: 'zapre
 var callNfqwsOptGet = zmDeclare({ object: 'zapret-manager', method: 'nfqws_opt_get', expect: {} });
 var callNfqwsOptSet = zmDeclare({ object: 'zapret-manager', method: 'nfqws_opt_set', params: ['content'], expect: {} });
 var callZ2ConfGet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_get', expect: {} });
+var callZ2fsStatus = zmDeclare({ object: 'zapret-manager', method: 'z2fs_status', expect: {} });
+var callZ2fsList = zmDeclare({ object: 'zapret-manager', method: 'z2fs_list', expect: {} });
+var callZ2fsBins = zmDeclare({ object: 'zapret-manager', method: 'z2fs_bins', expect: {} });
+var callZ2fsFetch = zmDeclare({ object: 'zapret-manager', method: 'z2fs_fetch', expect: {} });
+var callZ2fsSet = zmDeclare({ object: 'zapret-manager', method: 'z2fs_set', params: [ 'strategy', 'game', 'disc' ], expect: {} });
+var callZ2fsOff = zmDeclare({ object: 'zapret-manager', method: 'z2fs_off', expect: {} });
 var callZ2ConfSet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_set', params: ['content'], expect: {} });
 var callZ2ConfRestore = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_restore', expect: {} });
 var callZ2StratGet = zmDeclare({ object: 'zapret-manager', method: 'z2_strat_get', expect: {} });
@@ -47881,6 +48286,12 @@ return baseclass.extend({
 	zapretListRestore: callZapretListRestore,
 	nfqwsOptSet: bigText(callNfqwsOptSet),
 	z2ConfGet: callZ2ConfGet,
+	z2fsStatus: callZ2fsStatus,
+	z2fsList: callZ2fsList,
+	z2fsBins: callZ2fsBins,
+	z2fsFetch: callZ2fsFetch,
+	z2fsSet: callZ2fsSet,
+	z2fsOff: callZ2fsOff,
 	z2ConfSet: bigText(callZ2ConfSet),
 	z2ConfRestore: callZ2ConfRestore,
 	z2StratGet: callZ2StratGet,
@@ -60650,6 +61061,148 @@ function z2StratCard(view) {
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/zapret2.js'
+
+cat > '/www/luci-static/resources/view/zapret-manager/zapret2fs.js' << 'ZM_INSTALLER_EOF'
+'use strict';
+'require view';
+'require zapret-manager.common as zm';
+var E = (function(raw) { return function() { var a = Array.prototype.slice.call(arguments), i = a.length - 1; if (i >= 1 && (typeof a[i] === 'string' || typeof a[i] === 'number')) a[i] = [ String(a[i]) ]; return raw.apply(null, a); }; })(window.E);
+
+return view.extend({
+	load: function() {
+		zm.injectCss();
+		return Promise.all([
+			zm.z2fsStatus().catch(function() { return {}; }),
+			zm.z2fsList().catch(function() { return {}; }),
+			zm.z2fsBins().catch(function() { return {}; })
+		]);
+	},
+
+	render: function(res) {
+		var st = (res && res[0]) || {};
+		var strats = ((res && res[1]) || {}).items || [];
+		var bins = ((res && res[2]) || {}).items || [];
+		var busy = false;
+
+		var wrap = E('div', { 'class': 'zm-wrap' });
+		var cards = E('div', { 'class': 'zm-cards' });
+		var note = E('p', { 'class': 'zm-hint', 'style': 'margin:10px 0 0;min-height:1.2em' });
+		var stateEl = E('span', { 'class': 'zm-z2-count' });
+
+		var selStrat = E('select', { 'class': 'cbi-input-select' }, strats.map(function(n) {
+			return E('option', { 'value': n, 'selected': n === st.strategy ? '' : null }, n.replace(/\.bat$/, ''));
+		}));
+		var selGame = E('select', { 'class': 'cbi-input-select' }, bins.map(function(n) {
+			return E('option', { 'value': n, 'selected': n === st.game ? '' : null }, n);
+		}));
+		var selDisc = E('select', { 'class': 'cbi-input-select' }, bins.map(function(n) {
+			return E('option', { 'value': n, 'selected': n === st.disc ? '' : null }, n);
+		}));
+
+		function isOn() { return st.installed === true || st.installed === 'true'; }
+		function say(t, bad) { note.textContent = t || ''; note.style.color = bad ? '#c0392b' : ''; }
+
+		function paint() {
+			var ok = isOn();
+			stateEl.textContent = !ok ? 'Zapret2 не установлен'
+				: (st.running ? 'служба работает' : 'служба остановлена') + ' · стратегий ' + strats.length + ' · блобов ' + bins.length;
+			stateEl.style.color = !ok ? '#c0392b' : '';
+			btnFetch.disabled = busy;
+			btnApply.disabled = busy || !ok || !strats.length;
+			btnOff.disabled = busy || !st.on;
+			selStrat.disabled = busy || !strats.length;
+			selGame.disabled = busy || !bins.length;
+			selDisc.disabled = busy || !bins.length;
+		}
+
+		function guard(p) {
+			busy = true; paint(); say('Выполняется…');
+			return p.then(function() { busy = false; paint(); }, function(e) {
+				busy = false; paint(); say('Ошибка: ' + ((e && e.message) || e), true);
+			});
+		}
+
+		function fill(sel, list, cur) {
+			sel.innerHTML = '';
+			list.forEach(function(n) {
+				sel.appendChild(E('option', { 'value': n, 'selected': n === cur ? '' : null }, n.replace(/\.bat$/, '')));
+			});
+		}
+
+		function reload() {
+			return Promise.all([zm.z2fsStatus(), zm.z2fsList(), zm.z2fsBins()]).then(function(r) {
+				st = r[0] || {};
+				strats = (r[1] || {}).items || [];
+				bins = (r[2] || {}).items || [];
+				fill(selStrat, strats, st.strategy);
+				fill(selGame, bins, st.game);
+				fill(selDisc, bins, st.disc);
+				paint();
+			});
+		}
+
+		var btnFetch = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() {
+			guard(zm.z2fsFetch().then(function(r) {
+				if (r && r.error) { say(r.error, true); return; }
+				say((r && r.msg) || 'Репозиторий обновлён');
+				return reload();
+			}));
+		} }, 'Обновить из Flowseal');
+
+		var btnApply = E('button', { 'class': 'cbi-button cbi-button-apply', 'click': function() {
+			guard(zm.z2fsSet(selStrat.value, selGame.value, selDisc.value).then(function(r) {
+				if (r && r.error) { say(r.error, true); return; }
+				say((r && r.msg) || 'Применено');
+				return reload();
+			}));
+		} }, 'Применить стратегию');
+
+		var btnOff = E('button', { 'class': 'cbi-button cbi-button-reset', 'click': function() {
+			guard(zm.z2fsOff().then(function(r) {
+				if (r && r.error) { say(r.error, true); return; }
+				say((r && r.msg) || 'Отключено');
+				return reload();
+			}));
+		} }, 'Вернуть прежний конфиг');
+
+		cards.appendChild(E('div', { 'class': 'zm-card' }, [
+			E('div', { 'class': 'zm-z2-head' }, [ E('h3', {}, 'Zapret2 Fs'), stateEl ]),
+			E('p', { 'class': 'zm-hint', 'style': 'margin:0 0 12px' },
+				'Стратегии Flowseal (general) для пакета zapret2. Выбранный .bat переводится в аргументы nfqws2 и записывается в /etc/config/zapret2, блобы копируются в /opt/zapret2/files/fake.'),
+			E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, 'Стратегия'),
+				E('div', { 'class': 'cbi-value-field' }, selStrat)
+			]),
+			E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, 'Блоб игр (ACTIVE_GAME)'),
+				E('div', { 'class': 'cbi-value-field' }, selGame)
+			]),
+			E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, 'Блоб Discord (ACTIVE_DISCORD)'),
+				E('div', { 'class': 'cbi-value-field' }, selDisc)
+			]),
+			E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;margin-top:12px' }, [ btnFetch, btnApply, btnOff ]),
+			note
+		]));
+
+		wrap.appendChild(cards);
+		paint();
+		if (!isOn())
+			say('Поставьте Zapret2 на странице Zapret2, затем вернитесь сюда.', true);
+		else if (st.note)
+			say(st.note);
+		else if (!strats.length)
+			say('Нажмите «Обновить из Flowseal», чтобы скачать стратегии.');
+
+		return wrap;
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});
+ZM_INSTALLER_EOF
+chmod 0644 '/www/luci-static/resources/view/zapret-manager/zapret2fs.js'
 
 cat > '/www/luci-static/resources/view/zapret-manager/style.css' << 'ZM_INSTALLER_EOF'
 .zm-wrap { display: flex; flex-direction: column; gap: 16px; max-width: 1100px; }
