@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.099
+# Version: 5.199
 ZM_VERSION_EOF
 set -e
 
@@ -60789,8 +60789,10 @@ html.zm-theme-dark .zm-card {
 .zm-chk-note::before { content: "· "; }
 .zm-chk-run { font-weight: 700; letter-spacing: .01em; }
 .zm-chk-bar { position: relative; height: 3px; margin: 2px 0 8px; border-radius: 3px; background: rgba(127,127,127,.16); overflow: hidden; }
-.zm-chk-bar > i { position: absolute; top: 0; bottom: 0; left: -42%; width: 42%; border-radius: 3px; background: linear-gradient(90deg, rgba(14,143,208,0), #0e8fd0, rgba(14,143,208,0)); animation: zm-chk-slide 1.15s ease-in-out infinite; }
-@keyframes zm-chk-slide { 0% { left: -42%; } 100% { left: 100%; } }
+.zm-chk-bar > i { position: absolute; top: 0; bottom: 0; left: 0; width: 42%; border-radius: 3px; background: linear-gradient(90deg, rgba(14,143,208,0), #0e8fd0, rgba(14,143,208,0)); transform: translateX(-100%); animation: zm-chk-slide 1.15s ease-in-out infinite; will-change: transform; }
+@keyframes zm-chk-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(238%); } }
+/* Ход проверки — индикатор состояния, а не украшение: под «уменьшенным движением» оставляем его живым */
+@media (prefers-reduced-motion: reduce) { html .zm-chk-bar > i { animation-duration: 1.15s !important; animation-iteration-count: infinite !important; } }
 .zm-chk-sum { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 4px 0 10px; }
 .zm-chk-pill { display: inline-flex; align-items: center; justify-content: center; min-width: 22px; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
 .zm-chk-pill.zm-ok { background: rgba(46,160,67,.13); color: #1a7f37; }
@@ -62004,6 +62006,7 @@ html.zm-theme-dark .zm-tt-tile { border-color: rgba(255,255,255,.12); background
 .zm-rkn-src .zm-seg { max-width: 420px; }
 .zm-rkn-src .zm-hint { margin: 6px 0 0; }
 @media (prefers-reduced-motion: reduce) { html .zm-badge.zm-busy .zm-dot { animation-duration: 1.4s !important; animation-iteration-count: infinite !important; } }
+@media (prefers-reduced-motion: reduce) { html .zm-tt-run-t::before { animation-duration: 1.4s !important; animation-iteration-count: infinite !important; } }
 .zm-tt-nowbox { display: flex; flex-direction: column; gap: 7px; font-size: 13px; font-weight: 400; min-width: 0; }
 .zm-tt-now-o { font-size: 12px; font-weight: 600; opacity: .7; }
 .zm-tt-now-l { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; min-width: 0; }
@@ -78049,6 +78052,8 @@ html.zm-theme-dark .zmw-body .zm-toast-spin, html.zm-theme-dark.zmw-body .zm-toa
 	html .zmw-nav-item[data-route="thanks"] .zmw-nav-ico .zmw-i, html .zm-kv-thx .zm-kv-i svg { animation-duration: 1.8s !important; animation-iteration-count: infinite !important; }
 	html .zm-ok .zm-dot::after, html .zm-sx-info .zm-dot::after, html .zmw-nav-dot.zmw-on::after { animation-duration: 2.4s !important; animation-iteration-count: infinite !important; }
 	html .zmw-nav-dot.zmw-stop { animation-duration: 1.6s !important; animation-iteration-count: infinite !important; }
+	html .zm-chk-bar > i { animation-duration: 1.15s !important; animation-iteration-count: infinite !important; }
+	html .zm-tt-run-t::before, html .zm-badge.zm-busy .zm-dot { animation-duration: 1.4s !important; animation-iteration-count: infinite !important; }
 }
 #zmw-view .zm-node { border-color: var(--border); background: var(--surface-2); border-radius: 14px; }
 html.zm-theme-dark #zmw-view .zm-node:not(.zm-active) { background: var(--surface-2); border-color: var(--border); }
@@ -79463,6 +79468,7 @@ html[data-zm-tint]:not(.zm-dust-on) .zmw-top { --zmw-top-bg: var(--bg) !importan
 html[data-zm-tint]:not(.zm-dust-on) :is(#zmw-view .zm-card, .zmw-theme-menu, #zmw-view .zm-actions.zmw-tabs) { background-color: var(--surface-solid) !important; }
 html[data-zm-motion="0"] *, html[data-zm-motion="0"] *::before, html[data-zm-motion="0"] *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 html[data-zm-motion="0"] .zm-toast-spin, html[data-zm-motion="0"] .zm-reboot-spin, html[data-zm-motion="0"] .zmw-btn-primary.zmw-loading::after, html[data-zm-motion="0"] .zm-find-spin { animation-duration: 1.2s !important; animation-iteration-count: infinite !important; }
+html[data-zm-motion="0"] .zm-chk-bar > i { animation-duration: 1.15s !important; animation-iteration-count: infinite !important; }
 html.zm-dust-on[data-zm-glass="0"] { --zm-glass: 100% !important; --zm-glass-side: 100% !important; --zm-glass-auto: 100% !important; --zm-glass-on: 100% !important; --zm-glass-in: 100% !important; --zm-glass-in3: 100% !important; }
 html.zm-dust-on[data-zm-glass="0"] .zmw-top { --zmw-top-bg: var(--bg) !important; }
 html[data-zm-radio="0"] .zmw-radio, html[data-zm-radio="0"] .zmw-radio-menu { display: none !important; }
