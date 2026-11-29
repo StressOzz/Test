@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.301
+# Version: 5.304
 ZM_VERSION_EOF
 set -e
 
@@ -1210,6 +1210,11 @@ _zs2_stage() { _zmL zapret2 && _zs2_stage "$@"; }
 zsec2_action() { _zmL zapret2 && zsec2_action "$@"; }
 zsec2_sync() { _zmL zapret2 && zsec2_sync "$@"; }
 zsec_z2fs_status() { _zmL z2fs && zsec_z2fs_status "$@"; }
+zsec_z2fs_check() { _zmL z2fs && zsec_z2fs_check "$@"; }
+zsec_z2fs_install() { _zmL z2fs && zsec_z2fs_install "$@"; }
+zsec_z2fs_update() { _zmL z2fs && zsec_z2fs_update "$@"; }
+zsec_z2fs_remove() { _zmL z2fs && zsec_z2fs_remove "$@"; }
+zsec_z2fs_svc() { _zmL z2fs && zsec_z2fs_svc "$@"; }
 zsec_z2fs_list() { _zmL z2fs && zsec_z2fs_list "$@"; }
 zsec_z2fs_bins() { _zmL z2fs && zsec_z2fs_bins "$@"; }
 zsec_z2fs_fetch() { _zmL z2fs && zsec_z2fs_fetch "$@"; }
@@ -3837,7 +3842,7 @@ ZPG_MENU="/usr/share/luci/menu.d/luci-app-zapret-manager.json"
 ZPG_IDS="strategy zapret2 zapret2fs steer forkozz bytetube tgproxy mixomo hosts adblock doh awg tailscale terminal monitor openwrt"
 ZPG_LIST='strategy|Zapret|Обход блокировок|Стратегии, тесты, YouTube, Discord, игры и списки
 zapret2|Zapret2|Обход блокировок|Установка и управление Zapret2
-zapret2fs|Zapret2 Fs|Обход блокировок|Стратегии Flowseal для Zapret2
+zapret2fs|Zapret2 Fs|Обход блокировок|Свой Zapret2 из релизов 1andrevich/zapret2-openwrt
 steer|Steer|Обход блокировок|Выбранные сервисы через WARP или VPN
 forkozz|Forkozz|Обход блокировок|Выбранные сервисы через ваш сервер, подписку или туннель
 bytetube|ByeTube|Обход блокировок|YouTube через ByeDPI
@@ -9827,6 +9832,11 @@ case "$cmd" in
 	zsec2_action)                         zsec2_action "$1" "$2" ;;
 	zsec2_sync)                           zsec2_sync ;;
 	zsec_z2fs_status)                     zsec_z2fs_status ;;
+	zsec_z2fs_check)                      zsec_z2fs_check ;;
+	zsec_z2fs_install)                    zsec_z2fs_install ;;
+	zsec_z2fs_update)                     zsec_z2fs_update ;;
+	zsec_z2fs_remove)                     zsec_z2fs_remove "$1" ;;
+	zsec_z2fs_svc)                        zsec_z2fs_svc "$1" ;;
 	zsec_z2fs_list)                       zsec_z2fs_list ;;
 	zsec_z2fs_bins)                       zsec_z2fs_bins ;;
 	zsec_z2fs_fetch)                      zsec_z2fs_fetch ;;
@@ -11591,7 +11601,7 @@ _zpg_used() {
 	case "$1" in
 		strategy) [ -f /etc/init.d/zapret ] ;;
 		zapret2) [ -f /etc/init.d/zapret2 ] ;;
-		zapret2fs) [ -f /etc/init.d/zapret2 ] && [ -d "$ZM_STATE_DIR/z2fs/src" ] ;;
+		zapret2fs) [ -f /etc/init.d/zapret2 ] && [ -x /opt/zapret2/nfq2/nfqws2 ] ;;
 		steer) stl_present || [ -s /etc/zm-steer/owned ] ;;
 		forkozz) [ -x /usr/bin/netshift ] ;;
 		bytetube) [ -x /usr/bin/bytetube ] ;;
@@ -23324,11 +23334,34 @@ zsec2_sync() {
 }
 ZM_INSTALLER_EOF
 cat > "$_zmi_st/mod/z2fs.sh" << 'ZM_INSTALLER_EOF'
-# ---- Zapret2 Fs: пакет zapret2 (nfqws2) + стратегии Flowseal ----
+# ---- Zapret2 Fs: автономный Zapret2 (пакет zapret2 / nfqws2) ----
+# Готовый пакет берётся из релизов 1andrevich/zapret2-openwrt под архитектуру
+# роутера: apk для OpenWrt 25.12+, ipk для 23.05+. Пункт самодостаточен — сам
+# ставит, обновляет, включает и удаляет пакет и ничего не ждёт от остальных
+# пунктов Zapret Manager. Стратегии Flowseal — необязательная надстройка.
 
-Z2FS_CONF="${Z2FS_CONF:-/etc/config/zapret2}"
+Z2FS_REPO="${Z2FS_REPO:-1andrevich/zapret2-openwrt}"
+Z2FS_API="https://api.github.com/repos/$Z2FS_REPO/releases/latest"
+Z2FS_RELURL="https://github.com/$Z2FS_REPO/releases/latest"
+Z2FS_DL="$Z2FS_RELURL/download"
+
 Z2FS_DIR="$ZM_STATE_DIR/z2fs"
-Z2FS_SRC="${Z2FS_SRC:-$Z2FS_DIR/src}"
+Z2FS_JSON="$Z2FS_DIR/release.json"
+Z2FS_TAG="$Z2FS_DIR/release.tag"
+Z2FS_TMP="$Z2FS_DIR/tmp"
+
+Z2FS_HOME="/opt/zapret2"
+Z2FS_BIN="$Z2FS_HOME/nfq2/nfqws2"
+Z2FS_INITD="/etc/init.d/zapret2"
+Z2FS_CONF="${Z2FS_CONF:-/etc/config/zapret2}"
+Z2FS_KEYNAME="zapret2-1andrevich.pub"
+Z2FS_KEYDIR="/etc/apk/keys"
+Z2FS_PKGS="zapret2 luci-app-zapret2"
+Z2FS_LUCI="/www/luci-static/resources/view/zapret2/service.js"
+
+# --- стратегии Flowseal (надстройка над установленным пакетом) ---
+Z2FS_FS="Flowseal/zapret-discord-youtube"
+Z2FS_SRC="$Z2FS_DIR/src"
 Z2FS_SEL="$Z2FS_DIR/strategy"
 Z2FS_GAME="$Z2FS_DIR/game"
 Z2FS_DISC="$Z2FS_DIR/disc"
@@ -23336,31 +23369,317 @@ Z2FS_ON="$Z2FS_DIR/on"
 Z2FS_BAK="$Z2FS_DIR/conf.bak"
 Z2FS_FAKE="${Z2FS_FAKE:-/opt/zapret2/files/fake}"
 Z2FS_IPSET="${Z2FS_IPSET:-/opt/zapret2/ipset}"
-Z2FS_REPO="Flowseal/zapret-discord-youtube"
-Z2FS_TGZ="$GH_MAIN/$Z2FS_REPO/archive/refs/heads/main.tar.gz"
-Z2FS_ZIP="$GH_MAIN/$Z2FS_REPO/archive/refs/heads/main.zip"
-Z2FS_CGZ="https://codeload.github.com/$Z2FS_REPO/tar.gz/refs/heads/main"
-Z2FS_CZIP="https://codeload.github.com/$Z2FS_REPO/zip/refs/heads/main"
+Z2FS_TGZ="https://github.com/$Z2FS_FS/archive/refs/heads/main.tar.gz"
+Z2FS_ZIP="https://github.com/$Z2FS_FS/archive/refs/heads/main.zip"
+Z2FS_CGZ="https://codeload.github.com/$Z2FS_FS/tar.gz/refs/heads/main"
+Z2FS_CZIP="https://codeload.github.com/$Z2FS_FS/zip/refs/heads/main"
 Z2FS_DEF_GAME="stun.bin"
 Z2FS_DEF_DISC="ACTIVE_DISCORD_UDP.bin"
 
-_z2fs_init() { mkdir -p "$Z2FS_DIR" "$Z2FS_FAKE" "$Z2FS_IPSET" 2>/dev/null; }
+_z2fs_sel() { sed -n '1p' "$Z2FS_SEL" 2>/dev/null; }
+_z2fs_strategies_count() { ls -1 "$Z2FS_SRC"/general*.bat 2>/dev/null | wc -l | tr -d ' '; }
 
-_z2fs_installed() { [ -x /etc/init.d/zapret2 ] && [ -x /opt/zapret2/nfq2/nfqws2 ]; }
-_z2fs_on() { [ -f "$Z2FS_ON" ]; }
+_z2fs_init() { mkdir -p "$Z2FS_DIR" "$Z2FS_TMP" 2>/dev/null; }
+_z2fs_jesc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' '; }
+_z2fs_ok() { printf '{"ok":true,"msg":"%s"}\n' "$(_z2fs_jesc "$1")"; }
+_z2fs_err() { printf '{"error":"%s"}\n' "$(_z2fs_jesc "$1")"; return 0; }
 
+# --- пакетный менеджер и архитектура ---
+_z2fs_apk() { command -v apk >/dev/null 2>&1; }
+_z2fs_mgr() { if _z2fs_apk; then printf 'apk'; else printf 'opkg'; fi; }
+_z2fs_ext() { if _z2fs_apk; then printf 'apk'; else printf 'ipk'; fi; }
+_z2fs_add() { if _z2fs_apk; then printf 'apk add --allow-untrusted'; else printf 'opkg install'; fi; }
+_z2fs_del() { if _z2fs_apk; then printf 'apk del'; else printf 'opkg remove'; fi; }
+_z2fs_upd() { if _z2fs_apk; then printf 'apk update'; else printf 'opkg update'; fi; }
+
+_z2fs_arch() {
+	local a=""
+	a="$(sed -n 's/^OPENWRT_ARCH=//p' /etc/os-release 2>/dev/null | tr -d '\"'"'" | head -n1)"
+	[ -n "$a" ] || a="$(sed -n "s/^DISTRIB_ARCH='\(.*\)'/\1/p" /etc/openwrt_release 2>/dev/null | head -n1)"
+	[ -n "$a" ] || a="$(sed -n 's/^DISTRIB_ARCH="\(.*\)"/\1/p' /etc/openwrt_release 2>/dev/null | head -n1)"
+	printf '%s' "$a"
+}
+
+# Точное имя сборки, затем совместимые варианты из того же семейства.
+_z2fs_arch_alts() {
+	local a="$1"
+	case "$a" in
+		aarch64_cortex-a53|aarch64_cortex-a72|aarch64_cortex-a76|aarch64_generic) printf '%s' "$a" ;;
+		aarch64_*) printf '%s aarch64_cortex-a53 aarch64_generic' "$a" ;;
+		arm_cortex-a7_neon-vfpv4|arm_cortex-a7_vfpv4|arm_cortex-a7) printf '%s' "$a" ;;
+		arm_cortex-a7_*) printf '%s arm_cortex-a7' "$a" ;;
+		arm_cortex-a5_vfpv4|arm_cortex-a5) printf '%s' "$a" ;;
+		arm_cortex-a5_*) printf '%s arm_cortex-a5_vfpv4' "$a" ;;
+		arm_cortex-a9_neon|arm_cortex-a9_vfpv3-d16|arm_cortex-a9) printf '%s' "$a" ;;
+		arm_cortex-a9_*) printf '%s arm_cortex-a9' "$a" ;;
+		arm_cortex-a15_neon-vfpv4) printf '%s' "$a" ;;
+		arm_cortex-a15_*) printf '%s arm_cortex-a15_neon-vfpv4' "$a" ;;
+		mips64_*) printf '%s mips64_octeonplus' "$a" ;;
+		mipsel_24kc|mipsel_24kc_24kf|mipsel_74kc|mipsel_mips32) printf '%s' "$a" ;;
+		mipsel_*) printf '%s mipsel_24kc' "$a" ;;
+		mips_24kc|mips_4kec|mips_mips32) printf '%s' "$a" ;;
+		mips_*) printf '%s mips_24kc' "$a" ;;
+		i386_*) printf '%s i386_pentium4' "$a" ;;
+		*) printf '%s' "$a" ;;
+	esac
+}
+
+_z2fs_asset_have() {
+	[ -s "$Z2FS_JSON" ] || return 1
+	grep -Eq "\"name\"[[:space:]]*:[[:space:]]*\"$1\"" "$Z2FS_JSON" 2>/dev/null
+}
+
+_z2fs_arch_pick() {
+	local a c first=""
+	a="$(_z2fs_arch)"
+	[ -n "$a" ] || return 1
+	for c in $(_z2fs_arch_alts "$a"); do
+		[ -n "$first" ] || first="$c"
+		_z2fs_asset_have "zapret2_${c}.$(_z2fs_ext)" && { printf '%s' "$c"; return 0; }
+	done
+	printf '%s' "$first"
+}
+
+# --- релиз: тег последней версии ---
+_z2fs_tag_cache() { sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$Z2FS_JSON" 2>/dev/null | head -n1 | sed 's/^v//'; }
+_z2fs_tag_local() { sed -n '1p' "$Z2FS_TAG" 2>/dev/null | sed 's/^v//'; }
+
+_z2fs_rel_fetch() {
+	local tmp="$Z2FS_JSON.new" t
+	_z2fs_init
+	rm -f "$tmp"
+	_z2fs_get "$Z2FS_API" "$tmp" 25 || { rm -f "$tmp"; return 1; }
+	grep -q '"tag_name"' "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+	mv "$tmp" "$Z2FS_JSON" || return 1
+	t="$(_z2fs_tag_cache)"
+	[ -n "$t" ] && printf '%s\n' "$t" > "$Z2FS_TAG"
+	[ -n "$t" ]
+}
+
+# Основной путь — API. Если GitHub его режет (403/429), берём тег из редиректа
+# страницы /releases/latest — сами файлы всё равно тянутся по /latest/download.
+_z2fs_tag_live() {
+	local t=""
+	if _z2fs_rel_fetch; then _z2fs_tag_local; return 0; fi
+	t="$(curl -sI -o /dev/null -w '%{redirect_url}' --connect-timeout 8 --max-time 20 -A 'Mozilla/5.0' "$Z2FS_RELURL" 2>/dev/null)"
+	case "$t" in */tag/*) t="${t##*/tag/}" ;; *) t="" ;; esac
+	[ -n "$t" ] || return 1
+	t="${t#v}"
+	_z2fs_init
+	printf '%s\n' "$t" > "$Z2FS_TAG"
+	printf '%s' "$t"
+}
+
+# --- состояние пакета ---
+_z2fs_installed() { [ -x "$Z2FS_INITD" ] && [ -x "$Z2FS_BIN" ]; }
+_z2fs_enabled() { ls /etc/rc.d/S??zapret2 >/dev/null 2>&1; }
 _z2fs_running() {
 	local p
 	for p in $(pgrep -f 'nfqws2' 2>/dev/null); do
-		tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline" | grep -q '/opt/zapret2/' && return 0
+		tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline" | grep -q "$Z2FS_HOME/" && return 0
 	done
 	return 1
 }
 
-_z2fs_ram() { awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null; }
-_z2fs_sel() { sed -n '1p' "$Z2FS_SEL" 2>/dev/null; }
-_z2fs_strategies_count() { ls -1 "$Z2FS_SRC"/general*.bat 2>/dev/null | wc -l | tr -d ' '; }
+_z2fs_ver() {
+	local v=""
+	if _z2fs_apk; then
+		[ -s /lib/apk/db/installed ] && v="$(awk '/^P:/ { x = (substr($0, 3) == "zapret2") } x && /^V:/ { print substr($0, 3); exit }' /lib/apk/db/installed)"
+	else
+		[ -f /usr/lib/opkg/status ] && v="$(awk '/^Package:[[:space:]]*zapret2$/ { f = 1; next } f && /^Version:/ { print $2; exit }' /usr/lib/opkg/status)"
+	fi
+	[ -n "$v" ] || v="$(command -v _apk_ver >/dev/null 2>&1 && _apk_ver zapret2)"
+	[ -n "$v" ] || v="$(command -v _opkg_ver >/dev/null 2>&1 && _opkg_ver zapret2)"
+	v="${v%%-r*}"
+	printf '%s' "$v"
+}
 
+# 0 — $1 не старше $2
+_z2fs_vcmp() {
+	local a="$1" b="$2" i=1 x y
+	[ "$a" = "$b" ] && return 0
+	while [ "$i" -le 6 ]; do
+		x="$(printf '%s' "$a" | cut -d. -f"$i")"
+		y="$(printf '%s' "$b" | cut -d. -f"$i")"
+		[ -z "$x" ] && [ -z "$y" ] && return 0
+		case "$x" in ''|*[!0-9]*) x=0 ;; esac
+		case "$y" in ''|*[!0-9]*) y=0 ;; esac
+		[ "$x" -gt "$y" ] && return 0
+		[ "$x" -lt "$y" ] && return 1
+		i=$((i + 1))
+	done
+	return 0
+}
+
+# --- загрузка файлов ---
+_z2fs_get() {
+	local url="$1" out="$2" tmo="${3:-120}"
+	rm -f "$out"
+	if command -v _zm_fetch >/dev/null 2>&1 && _zm_fetch "$url" "$out" "$tmo" >/dev/null 2>&1 && [ -s "$out" ]; then return 0; fi
+	if command -v curl >/dev/null 2>&1 && curl -fsSL --connect-timeout 10 --max-time "$tmo" -A 'Mozilla/5.0' -o "$out" "$url" 2>/dev/null && [ -s "$out" ]; then return 0; fi
+	if command -v wget >/dev/null 2>&1 && wget -q -T "$tmo" -O "$out" "$url" 2>/dev/null && [ -s "$out" ]; then return 0; fi
+	rm -f "$out"
+	return 1
+}
+
+# --- установка / обновление ---
+_z2fs_install_pkgs() {
+	local arch ext why="$1" tmp f1 f2 out rc v
+	ext="$(_z2fs_ext)"
+	[ -n "$Z2FS_JSON" ] && [ -s "$Z2FS_JSON" ] || _z2fs_rel_fetch >/dev/null 2>&1
+	arch="$(_z2fs_arch_pick)"
+	[ -n "$arch" ] || { _z2fs_err "не удалось определить архитектуру роутера (/etc/os-release, /etc/openwrt_release)"; return 0; }
+
+	_z2fs_init
+	tmp="$Z2FS_TMP/inst"
+	rm -rf "$tmp"; mkdir -p "$tmp" 2>/dev/null || { _z2fs_err "нет места в $Z2FS_TMP"; return 0; }
+
+	if _z2fs_apk && [ ! -s "$Z2FS_KEYDIR/$Z2FS_KEYNAME" ]; then
+		mkdir -p "$Z2FS_KEYDIR" 2>/dev/null
+		if _z2fs_get "$Z2FS_DL/$Z2FS_KEYNAME" "$tmp/$Z2FS_KEYNAME" 25; then
+			mv "$tmp/$Z2FS_KEYNAME" "$Z2FS_KEYDIR/$Z2FS_KEYNAME" && chmod 644 "$Z2FS_KEYDIR/$Z2FS_KEYNAME" 2>/dev/null
+		fi
+	fi
+
+	f1="$tmp/zapret2.$ext"
+	f2="$tmp/luci-app-zapret2.$ext"
+	_z2fs_get "$Z2FS_DL/zapret2_${arch}.${ext}" "$f1" 300 || { rm -rf "$tmp"; _z2fs_err "не удалось скачать zapret2_${arch}.${ext} — проверьте интернет"; return 0; }
+	_z2fs_get "$Z2FS_DL/luci-app-zapret2.${ext}" "$f2" 180 || { rm -rf "$tmp"; _z2fs_err "не удалось скачать luci-app-zapret2.${ext} — проверьте интернет"; return 0; }
+
+	[ -x "$Z2FS_INITD" ] && "$Z2FS_INITD" stop >/dev/null 2>&1
+
+	# первая попытка — обычная; если файлы конфликтуют с прежней сборкой
+	# пакета, повторяем с перезаписью
+	if _z2fs_apk; then
+		out="$(_zm_run 600 $(_z2fs_add) "$f1" "$f2" 2>&1)"; rc=$?
+		[ "$rc" = 0 ] || out="$(_zm_run 600 apk add --allow-untrusted --force-overwrite "$f1" "$f2" 2>&1)"
+	else
+		_zm_run 180 $(_z2fs_upd) >/dev/null 2>&1
+		if opkg --help 2>&1 | grep -q -- '--force-reinstall'; then
+			out="$(_zm_run 600 opkg install --force-reinstall --force-overwrite "$f1" "$f2" 2>&1)"; rc=$?
+		else
+			out="$(_zm_run 600 opkg install --force-overwrite "$f1" "$f2" 2>&1)"; rc=$?
+		fi
+		[ "$rc" = 0 ] || out="$(_zm_run 600 opkg install "$f1" "$f2" 2>&1)"
+	fi
+	rm -rf "$tmp"
+
+	[ -x /etc/uci-defaults/zapret2-uci-def-cfg.sh ] && sh /etc/uci-defaults/zapret2-uci-def-cfg.sh >/dev/null 2>&1
+	rm -rf /tmp/luci-modulecache /tmp/luci-indexcache* 2>/dev/null
+	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1
+
+	if ! _z2fs_installed; then
+		out="$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+		_z2fs_err "пакет не установился${out:+: $out}"
+		return 0
+	fi
+
+	"$Z2FS_INITD" enable >/dev/null 2>&1
+	"$Z2FS_INITD" restart >/dev/null 2>&1
+	[ "$rc" = 0 ] || [ $(_z2fs_running && echo y) = y ] || true
+
+	v="$(_z2fs_ver)"
+	_z2fs_ok "Zapret2${v:+ $v} установлен ($arch, $ext): $why"
+}
+
+zsec_z2fs_status() {
+	local inst=false run=false en=false luci=false on=false upd=false hint="" ver latest arch ext
+	_z2fs_installed && inst=true
+	_z2fs_running && run=true
+	_z2fs_enabled && en=true
+	[ -f "$Z2FS_LUCI" ] && luci=true
+	[ -f "$Z2FS_ON" ] && on=true
+	ver="$(_z2fs_ver)"
+	latest="$(_z2fs_tag_local)"
+	ext="$(_z2fs_ext)"
+	arch="$(_z2fs_arch)"
+	[ -n "$ver" ] && [ -n "$latest" ] && { _z2fs_vcmp "$ver" "$latest" || upd=true; }
+	[ -z "$latest" ] && hint="Нажмите «Проверить обновления», чтобы узнать последнюю версию"
+	[ -z "$arch" ] && hint="Не удалось определить архитектуру роутера — установка недоступна"
+
+	printf '{"installed":%s,"running":%s,"enabled":%s,"luci":%s,"on":%s,"upd":%s,' \
+		"$inst" "$run" "$en" "$luci" "$on" "$upd"
+	printf '"ver":"%s","latest":"%s","mgr":"%s","ext":"%s","arch":"%s","asset":"zapret2_%s.%s",' \
+		"$(_z2fs_jesc "$ver")" "$(_z2fs_jesc "$latest")" "$(_z2fs_mgr)" "$ext" \
+		"$(_z2fs_jesc "$arch")" "$(_z2fs_jesc "$(_z2fs_arch_pick)")" "$ext"
+	printf '"fs":{"count":%s,"fake":%s,"strategy":"%s","game":"%s","disc":"%s"},"note":"%s"}\n' \
+		"$(_z2fs_strategies_count)" "$(ls -1 "$Z2FS_FAKE" 2>/dev/null | grep -c '\.bin$')" \
+		"$(_z2fs_jesc "$(_z2fs_sel)")" "$(_z2fs_jesc "$(_z2fs_pick game)")" "$(_z2fs_jesc "$(_z2fs_pick disc)")" \
+		"$(_z2fs_jesc "$hint")"
+}
+
+zsec_z2fs_check() {
+	local latest ver upd=false
+	latest="$(_z2fs_tag_live)" || _z2fs_err "не удалось получить список релизов — проверьте интернет" || return 0
+	case "$latest" in ''|*[!0-9.]*) _z2fs_err "непонятный ответ GitHub: $latest"; return 0 ;; esac
+	ver="$(_z2fs_ver)"
+	[ -n "$ver" ] && { _z2fs_vcmp "$ver" "$latest" || upd=true; }
+	printf '{"ok":true,"msg":"%s","latest":"%s","ver":"%s","upd":%s}\n' \
+		"$(_z2fs_jesc "Последняя версия: $latest")" "$latest" "$ver" "$upd"
+}
+
+zsec_z2fs_install() {
+	if _z2fs_installed; then
+		_z2fs_install_pkgs "переустановка"
+	else
+		_z2fs_install_pkgs "первая установка"
+	fi
+}
+
+zsec_z2fs_update() {
+	local latest ver
+	latest="$(_z2fs_tag_live)"
+	ver="$(_z2fs_ver)"
+	if [ -n "$latest" ] && [ -n "$ver" ] && _z2fs_vcmp "$ver" "$latest"; then
+		_z2fs_ok "Уже последняя версия: $ver"
+		return 0
+	fi
+	if [ -z "$latest" ]; then
+		_z2fs_install_pkgs "версия не определена — поставлена последняя сборка"
+		return 0
+	fi
+	_z2fs_install_pkgs "обновление $ver → $latest"
+}
+
+zsec_z2fs_remove() {
+	local purge="$1" out
+	[ -x "$Z2FS_INITD" ] && { "$Z2FS_INITD" stop >/dev/null 2>&1; "$Z2FS_INITD" disable >/dev/null 2>&1; }
+	out="$(_zm_run 300 $(_z2fs_del) $Z2FS_PKGS 2>&1)"
+	if _z2fs_installed; then
+		_z2fs_err "пакет не удалился: $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+		return 0
+	fi
+	if [ "$purge" = 1 ] || [ "$purge" = on ] || [ "$purge" = true ]; then
+		rm -rf "$Z2FS_HOME" "$Z2FS_CONF" "$Z2FS_INITD" /etc/hotplug.d/iface/90-zapret2 2>/dev/null
+		rm -rf "$Z2FS_SRC" "$Z2FS_BAK" "$Z2FS_ON" "$Z2FS_SEL" 2>/dev/null
+		rm -rf /tmp/luci-modulecache /tmp/luci-indexcache* 2>/dev/null
+		[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1
+		_z2fs_ok "Zapret2 удалён вместе с настройками"
+		return 0
+	fi
+	_z2fs_ok "Zapret2 удалён, настройки сохранены"
+}
+
+zsec_z2fs_svc() {
+	local act="$1"
+	case "$act" in
+		start|stop|restart|enable|disable|reload) ;;
+		*) _z2fs_err "неизвестное действие: $act"; return 0 ;;
+	esac
+	_z2fs_installed || { _z2fs_err "Сначала установите Zapret2"; return 0; }
+	"$Z2FS_INITD" "$act" >/dev/null 2>&1
+	sleep 1
+	local nm=""
+	case "$act" in
+		start|restart|reload) _z2fs_running && nm="Служба запущена" || nm="Служба не поднялась — смотрите журнал Zapret2" ;;
+		stop) nm="Служба остановлена" ;;
+		enable) nm="Автозапуск включён" ;;
+		disable) nm="Автозапуск выключен" ;;
+	esac
+	_z2fs_ok "$nm"
+}
+
+# --- стратегии Flowseal ---
 _z2fs_bat() {
 	local n="$1"
 	case "$n" in ''|*[!A-Za-z0-9_.\ \(\)+-]*) return 1 ;; esac
@@ -23457,7 +23776,7 @@ _z2fs_convert() {
 	function put(s) { P[++np] = s }
 	function emit(t,   v, base, rest, name) {
 		if (t !~ /^--/) return
-		if (t ~ /^--(wf-tcp-out|wf-udp-out|wf-tcp-in|wf-udp-in|wf-raw)=/) return
+		if (t ~ /^--(wf-[a-z0-9-]+)(=|$)/) return
 		if (t ~ /^--lua-init=@/) return
 		if (t ~ /^--(template|import)($|=)/) return
 		if (t ~ /^--(hostlist|ipset)-exclude=/) return
@@ -23538,30 +23857,105 @@ _z2fs_convert() {
 	return 0
 }
 
-# --- Запись стратегии в /etc/config/zapret2 ---
+# --- Запись стратегии в UCI-конфиг Zapret2 ---
+# Пакет живёт на двух уровнях: /etc/config/zapret2 (UCI) и /opt/zapret2/config,
+# который читает init-скрипт. UCI -> main переносится только через sync_config.sh,
+# поэтому после правки UCI обязательно синхронизируем, иначе стратегия не доедет.
+
+_z2fs_conf_make() {
+	[ -f "$Z2FS_CONF" ] && return 0
+	[ -x "$Z2FS_HOME/renew-cfg.sh" ] && "$Z2FS_HOME/renew-cfg.sh" sync >/dev/null 2>&1
+	[ -f "$Z2FS_CONF" ] && return 0
+	mkdir -p "$(dirname "$Z2FS_CONF")" 2>/dev/null
+	printf "config %s 'config'\n" zapret2 > "$Z2FS_CONF" 2>/dev/null || return 1
+	return 0
+}
+
+_z2fs_has_opt() {
+	awk -v OPT="$2" '$1=="option" && $2==OPT {f=1} END{exit !f}' "$1" 2>/dev/null
+}
+
+# $1 - UCI-файл, $2 - имя опции, $3 - файл со значением (может быть многострочным)
+_z2fs_conf_put() {
+	local f="$1" opt="$2" src="$3" tmp
+	tmp="$f.z2fs.$$"
+	if _z2fs_has_opt "$f" "$opt"; then
+		awk -v OPT="$opt" -v SRC="$src" '
+		$1 == "option" && $2 == OPT {
+			printf "\toption %s \047", OPT
+			while ((getline l < SRC) > 0) print l
+			print "\047"
+			skip = 1; next
+		}
+		skip == 1 { if ($0 ~ /^[ \t]*\047[ \t]*$/) skip = 0; next }
+		{ print }
+		' "$f" > "$tmp" || { rm -f "$tmp"; return 1; }
+	else
+		awk -v OPT="$opt" -v SRC="$src" '
+		function ins() {
+			printf "\toption %s \047", OPT
+			while ((getline l < SRC) > 0) print l
+			print "\047"
+		}
+		$0 ~ /^[ \t]*config([ \t]|$)/ {
+			if (secs == 1) ins()
+			secs++
+			print; next
+		}
+		{ print }
+		END {
+			if (secs == 0) { print "config zapret2 \047config\047"; ins() }
+			else if (secs == 1) ins()
+		}
+		' "$f" > "$tmp" || { rm -f "$tmp"; return 1; }
+	fi
+	_z2fs_has_opt "$tmp" "$opt" || { rm -f "$tmp"; return 1; }
+	mv "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+	return 0
+}
+
+_z2fs_ports_join() {
+	local p out=""
+	for p in $(printf '%s' "$*" | tr ',' ' '); do
+		case " $out " in *" $p "*) ;; *) out="$out $p" ;; esac
+	done
+	printf '%s' "${out# }" | tr ' ' ','
+}
+
+# $1 - tcp|udp, $2 - файл опций
+# nft-правила пакета завернут в nfqws2 только порты из NFQWS2_PORTS_TCP/UDP,
+# поэтому к портам стратегии добавляем базовые 80,443.
+_z2fs_ports() {
+	local proto="$1" f="$2" base v
+	if [ "$proto" = udp ]; then base="443"; else base="80,443"; fi
+	v="$(sed -n "s/^--filter-$proto=//p" "$f" 2>/dev/null | tr '\n' ',')"
+	v="$(_z2fs_ports_join "$base" "$v")"
+	[ -n "$v" ] || v="$base"
+	[ ${#v} -le 240 ] || v="$base"
+	printf '%s' "$v"
+}
+
 _z2fs_apply_conf() {
-	local bat="$1" out tmp
-	[ -f "$Z2FS_CONF" ] || return 1
+	local bat="$1" out pt
 	_z2fs_init
 	out="$Z2FS_DIR/opt.txt"
 	_z2fs_convert "$bat" > "$out" || return 1
 	[ -s "$out" ] || return 1
-	[ -f "$Z2FS_BAK" ] || cp "$Z2FS_CONF" "$Z2FS_BAK"
-	tmp="$Z2FS_CONF.z2fs.$$"
-	awk -v OPT="$out" '
-	/^[ \t]*option NFQWS2_OPT/ {
-		print "\toption NFQWS2_OPT \047"
-		while ((getline l < OPT) > 0) print l
-		print "\047"
-		skip = 1; next
-	}
-	skip == 1 {
-		if ($0 ~ /^[ \t]*\047[ \t]*$/) skip = 0
-		next
-	}
-	{ print }
-	' "$Z2FS_CONF" > "$tmp" && grep -q "NFQWS2_OPT" "$tmp" || { rm -f "$tmp"; return 1; }
-	mv "$tmp" "$Z2FS_CONF" || return 1
+	_z2fs_conf_make || return 1
+	[ -f "$Z2FS_BAK" ] || cp "$Z2FS_CONF" "$Z2FS_BAK" 2>/dev/null
+	_z2fs_ports tcp "$out" > "$Z2FS_DIR/ports.tcp"
+	_z2fs_ports udp "$out" > "$Z2FS_DIR/ports.udp"
+	_z2fs_conf_put "$Z2FS_CONF" NFQWS2_OPT "$out" || return 1
+	_z2fs_conf_put "$Z2FS_CONF" NFQWS2_PORTS_TCP "$Z2FS_DIR/ports.tcp" || return 1
+	_z2fs_conf_put "$Z2FS_CONF" NFQWS2_PORTS_UDP "$Z2FS_DIR/ports.udp" || return 1
+	if [ -x "$Z2FS_HOME/sync_config.sh" ]; then
+		"$Z2FS_HOME/sync_config.sh" >/dev/null 2>&1
+		pt="$(awk 'NF{print; exit}' "$out")"
+		if [ -f "$Z2FS_HOME/config" ] && [ -n "$pt" ] && ! grep -qF -- "$pt" "$Z2FS_HOME/config"; then
+			Z2FS_ERRKIND=sync
+			return 1
+		fi
+	fi
 	printf '%s\n' "$(basename "$bat")" > "$Z2FS_SEL"
 	return 0
 }
@@ -23610,24 +24004,6 @@ _z2fs_fetch() {
 	ls -1 "$Z2FS_SRC"/*.bat >/dev/null 2>&1 || return 1
 	return 0
 }
-
-_z2fs_jesc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-_z2fs_ok() { printf '{"ok":true,"msg":"%s"}\n' "$(_z2fs_jesc "$1")"; }
-_z2fs_err() { printf '{"error":"%s"}\n' "$(_z2fs_jesc "$1")"; return 1; }
-
-zsec_z2fs_status() {
-	local on=false run=false game disc msg=""
-	_z2fs_on && on=true
-	_z2fs_running && run=true
-	game="$(_z2fs_pick game)"; disc="$(_z2fs_pick disc)"
-	[ -d "$Z2FS_SRC" ] || msg="Репозиторий Flowseal ещё не загружен"
-	printf '{"installed":%s,"on":%s,"running":%s,"strategy":"%s","game":"%s","disc":"%s","count":%s,"fake":%s,"note":"%s"}\n' \
-		"$(_z2fs_installed && echo true || echo false)" "$on" "$run" \
-		"$(_z2fs_jesc "$(_z2fs_sel)")" "$(_z2fs_jesc "$game")" "$(_z2fs_jesc "$disc")" \
-		"$(_z2fs_strategies_count)" "$(ls -1 "$Z2FS_FAKE" 2>/dev/null | grep -c '\.bin$')" \
-		"$(_z2fs_jesc "$msg")"
-}
-
 zsec_z2fs_list() {
 	local f n first=1
 	printf '{"items":['
@@ -23661,6 +24037,7 @@ zsec_z2fs_fetch() {
 
 zsec_z2fs_set() {
 	local b game="$2" disc="$3" miss
+	Z2FS_MISS=""; Z2FS_ERRKIND=""
 	_z2fs_installed || _z2fs_err "Сначала установите Zapret2" || return 1
 	[ -d "$Z2FS_SRC" ] || _z2fs_err "Сначала загрузите репозиторий Flowseal" || return 1
 	b="$(_z2fs_bat "$1")" || _z2fs_err "Стратегия не найдена: $1" || return 1
@@ -23668,21 +24045,28 @@ zsec_z2fs_set() {
 	[ -n "$game" ] && printf '%s\n' "$game" > "$Z2FS_GAME"
 	[ -n "$disc" ] && printf '%s\n' "$disc" > "$Z2FS_DISC"
 	if ! _z2fs_apply_conf "$b"; then
-		miss="$Z2FS_MISS"
+		miss="$Z2FS_MISS"; Z2FS_MISS=""
+		if [ "$Z2FS_ERRKIND" = sync ]; then
+			_z2fs_err "Стратегия записана, но Zapret2 не принял конфиг — перезапустите службу"
+			return 1
+		fi
 		[ -n "$miss" ] && _z2fs_err "Не хватает блобов: $miss — нажмите «Обновить»" || _z2fs_err "Не удалось применить стратегию"
 		return 1
 	fi
 	touch "$Z2FS_ON"
-	/etc/init.d/zapret2 restart >/dev/null 2>&1
+	[ -x "$Z2FS_INITD" ] && "$Z2FS_INITD" enable >/dev/null 2>&1
+	[ -x "$Z2FS_INITD" ] && "$Z2FS_INITD" restart >/dev/null 2>&1
 	_z2fs_ok "Стратегия $(basename "$b") применена"
 }
 
 zsec_z2fs_off() {
 	[ -f "$Z2FS_BAK" ] && cp -f "$Z2FS_BAK" "$Z2FS_CONF"
+	[ -x "$Z2FS_HOME/sync_config.sh" ] && "$Z2FS_HOME/sync_config.sh" >/dev/null 2>&1
 	rm -f "$Z2FS_ON"
-	/etc/init.d/zapret2 restart >/dev/null 2>&1
+	[ -x "$Z2FS_INITD" ] && "$Z2FS_INITD" restart >/dev/null 2>&1
 	_z2fs_ok "Стратегии Flowseal отключены, прежний конфиг Zapret2 восстановлен"
 }
+
 ZM_INSTALLER_EOF
 
 cat > "$_zmi_st/mod/test.sh" << 'ZM_INSTALLER_EOF'
@@ -44621,6 +45005,11 @@ list_methods() {
 	json_add_object "zsec2_action"; json_add_string "action" "string"; json_add_string "value" "string"; json_close_object
 	json_add_object "zsec2_status"; json_close_object
 	json_add_object "z2fs_status"; json_close_object
+	json_add_object "z2fs_check"; json_close_object
+	json_add_object "z2fs_install"; json_close_object
+	json_add_object "z2fs_update"; json_close_object
+	json_add_object "z2fs_remove"; json_add_string "purge" "string"; json_close_object
+	json_add_object "z2fs_svc"; json_add_string "action" "string"; json_close_object
 	json_add_object "z2fs_list"; json_close_object
 	json_add_object "z2fs_bins"; json_close_object
 	json_add_object "z2fs_fetch"; json_close_object
@@ -44811,6 +45200,11 @@ call_method() {
 		zsec2_action) json_get_var action action; json_get_var value value; printf '%s' "$value" | "$BACKEND" zsec2_action "$action" @stdin ;;
 		zsec2_status) "$BACKEND" zsec2_status ;;
 		z2fs_status) "$BACKEND" zsec_z2fs_status ;;
+		z2fs_check)  "$BACKEND" zsec_z2fs_check ;;
+		z2fs_install) "$BACKEND" zsec_z2fs_install ;;
+		z2fs_update) "$BACKEND" zsec_z2fs_update ;;
+		z2fs_remove) json_get_var purge purge; "$BACKEND" zsec_z2fs_remove "$purge" ;;
+		z2fs_svc)    json_get_var action action; "$BACKEND" zsec_z2fs_svc "$action" ;;
 		z2fs_list)   "$BACKEND" zsec_z2fs_list ;;
 		z2fs_bins)   "$BACKEND" zsec_z2fs_bins ;;
 		z2fs_fetch)  "$BACKEND" zsec_z2fs_fetch ;;
@@ -44927,6 +45321,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"ui_net_get",
 					"zsec2_status",
 					"z2fs_status",
+					"z2fs_check",
 					"z2fs_list",
 					"z2fs_bins",
 					"watch_status",
@@ -45039,6 +45434,18 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"awg_action",
 					"monitor_action",
 					"zsec2_action",
+					"z2fs_install",
+					"z2fs_update",
+					"z2fs_remove",
+					"z2fs_svc",
+					"z2fs_install",
+					"z2fs_update",
+					"z2fs_remove",
+					"z2fs_svc",
+					"z2fs_install",
+					"z2fs_update",
+					"z2fs_remove",
+					"z2fs_svc",
 					"z2fs_fetch",
 					"z2fs_set",
 					"z2fs_off",
@@ -45358,6 +45765,21 @@ var callZ2fsBins = zmDeclare({ object: 'zapret-manager', method: 'z2fs_bins', ex
 var callZ2fsFetch = zmDeclare({ object: 'zapret-manager', method: 'z2fs_fetch', expect: {} });
 var callZ2fsSet = zmDeclare({ object: 'zapret-manager', method: 'z2fs_set', params: [ 'strategy', 'game', 'disc' ], expect: {} });
 var callZ2fsOff = zmDeclare({ object: 'zapret-manager', method: 'z2fs_off', expect: {} });
+var callZ2fsCheck = zmDeclare({ object: 'zapret-manager', method: 'z2fs_check', expect: {} });
+var callZ2fsInstall = zmDeclare({ object: 'zapret-manager', method: 'z2fs_install', expect: {} });
+var callZ2fsUpdate = zmDeclare({ object: 'zapret-manager', method: 'z2fs_update', expect: {} });
+var callZ2fsRemove = zmDeclare({ object: 'zapret-manager', method: 'z2fs_remove', params: [ 'purge' ], expect: {} });
+var callZ2fsSvc = zmDeclare({ object: 'zapret-manager', method: 'z2fs_svc', params: [ 'action' ], expect: {} });
+var callZ2fsCheck = zmDeclare({ object: 'zapret-manager', method: 'z2fs_check', expect: {} });
+var callZ2fsInstall = zmDeclare({ object: 'zapret-manager', method: 'z2fs_install', expect: {} });
+var callZ2fsUpdate = zmDeclare({ object: 'zapret-manager', method: 'z2fs_update', expect: {} });
+var callZ2fsRemove = zmDeclare({ object: 'zapret-manager', method: 'z2fs_remove', params: [ 'purge' ], expect: {} });
+var callZ2fsSvc = zmDeclare({ object: 'zapret-manager', method: 'z2fs_svc', params: [ 'action' ], expect: {} });
+var callZ2fsCheck = zmDeclare({ object: 'zapret-manager', method: 'z2fs_check', expect: {} });
+var callZ2fsInstall = zmDeclare({ object: 'zapret-manager', method: 'z2fs_install', expect: {} });
+var callZ2fsUpdate = zmDeclare({ object: 'zapret-manager', method: 'z2fs_update', expect: {} });
+var callZ2fsRemove = zmDeclare({ object: 'zapret-manager', method: 'z2fs_remove', params: [ 'purge' ], expect: {} });
+var callZ2fsSvc = zmDeclare({ object: 'zapret-manager', method: 'z2fs_svc', params: [ 'action' ], expect: {} });
 var callZ2ConfSet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_set', params: ['content'], expect: {} });
 var callZ2ConfRestore = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_restore', expect: {} });
 var callZ2StratGet = zmDeclare({ object: 'zapret-manager', method: 'z2_strat_get', expect: {} });
@@ -48292,6 +48714,21 @@ return baseclass.extend({
 	z2fsFetch: callZ2fsFetch,
 	z2fsSet: callZ2fsSet,
 	z2fsOff: callZ2fsOff,
+	z2fsCheck: callZ2fsCheck,
+	z2fsInstall: callZ2fsInstall,
+	z2fsUpdate: callZ2fsUpdate,
+	z2fsRemove: callZ2fsRemove,
+	z2fsSvc: callZ2fsSvc,
+	z2fsCheck: callZ2fsCheck,
+	z2fsInstall: callZ2fsInstall,
+	z2fsUpdate: callZ2fsUpdate,
+	z2fsRemove: callZ2fsRemove,
+	z2fsSvc: callZ2fsSvc,
+	z2fsCheck: callZ2fsCheck,
+	z2fsInstall: callZ2fsInstall,
+	z2fsUpdate: callZ2fsUpdate,
+	z2fsRemove: callZ2fsRemove,
+	z2fsSvc: callZ2fsSvc,
 	z2ConfSet: bigText(callZ2ConfSet),
 	z2ConfRestore: callZ2ConfRestore,
 	z2StratGet: callZ2StratGet,
@@ -61083,49 +61520,93 @@ return view.extend({
 		var strats = ((res && res[1]) || {}).items || [];
 		var bins = ((res && res[2]) || {}).items || [];
 		var busy = false;
+		var purge = false;
 
 		var wrap = E('div', { 'class': 'zm-wrap' });
 		var cards = E('div', { 'class': 'zm-cards' });
 		var note = E('p', { 'class': 'zm-hint', 'style': 'margin:10px 0 0;min-height:1.2em' });
-		var stateEl = E('span', { 'class': 'zm-z2-count' });
+		var pkgState = E('span', { 'class': 'zm-z2-count' });
+		var fsState = E('span', { 'class': 'zm-z2-count' });
 
-		var selStrat = E('select', { 'class': 'cbi-input-select' }, strats.map(function(n) {
-			return E('option', { 'value': n, 'selected': n === st.strategy ? '' : null }, n.replace(/\.bat$/, ''));
-		}));
-		var selGame = E('select', { 'class': 'cbi-input-select' }, bins.map(function(n) {
-			return E('option', { 'value': n, 'selected': n === st.game ? '' : null }, n);
-		}));
-		var selDisc = E('select', { 'class': 'cbi-input-select' }, bins.map(function(n) {
-			return E('option', { 'value': n, 'selected': n === st.disc ? '' : null }, n);
-		}));
-
-		function isOn() { return st.installed === true || st.installed === 'true'; }
+		function isInst() { return st.installed === true || st.installed === 'true'; }
+		function hasUpd() { return st.upd === true || st.upd === 'true'; }
+		function isRun() { return st.running === true || st.running === 'true'; }
+		function isEn() { return st.enabled === true || st.enabled === 'true'; }
 		function say(t, bad) { note.textContent = t || ''; note.style.color = bad ? '#c0392b' : ''; }
+		function ver() { return st.ver ? 'v' + st.ver : ''; }
+		function latest() { return st.latest ? 'v' + st.latest : ''; }
+
+		var btnCheck = E('button', { 'class': 'cbi-button cbi-button-action' }, 'Проверить обновления');
+		var btnInstall = E('button', { 'class': 'cbi-button cbi-button-apply' }, 'Установить');
+		var btnStart = E('button', { 'class': 'cbi-button' }, 'Запустить');
+		var btnStop = E('button', { 'class': 'cbi-button' }, 'Остановить');
+		var btnRestart = E('button', { 'class': 'cbi-button' }, 'Перезапустить');
+		var btnBoot = E('button', { 'class': 'cbi-button' }, 'Автозапуск');
+		var chkPurge = E('input', { 'type': 'checkbox', 'change': function(ev) { purge = !!ev.target.checked; } });
+		var btnDel = E('button', { 'class': 'cbi-button cbi-button-reset' }, 'Удалить');
+		var nativeUrl = (typeof L !== 'undefined' && L.url) ? L.url('admin/services/zapret2/service')
+			: '/cgi-bin/luci/admin/services/zapret2/service';
+		var link = E('a', { 'class': 'cbi-button', 'href': nativeUrl }, 'Открыть настройки Zapret2');
+
+		function cur(k) { return (st.fs && st.fs[k]) || st[k] || ''; }
+		var selStrat = E('select', { 'class': 'cbi-input-select' }, strats.map(function(n) {
+			return E('option', { 'value': n, 'selected': n === cur('strategy') ? '' : null }, n.replace(/\.bat$/, ''));
+		}));
+		var selGame = E('select', { 'class': 'cbi-input-select' }, bins.map(function(n) { return E('option', { 'value': n }, n); }));
+		var selDisc = E('select', { 'class': 'cbi-input-select' }, bins.map(function(n) { return E('option', { 'value': n }, n); }));
+		var btnFetch = E('button', { 'class': 'cbi-button cbi-button-action' }, 'Обновить из Flowseal');
+		var btnApply = E('button', { 'class': 'cbi-button cbi-button-apply' }, 'Применить стратегию');
+		var btnOff = E('button', { 'class': 'cbi-button cbi-button-reset' }, 'Вернуть прежний конфиг');
 
 		function paint() {
-			var ok = isOn();
-			stateEl.textContent = !ok ? 'Zapret2 не установлен'
-				: (st.running ? 'служба работает' : 'служба остановлена') + ' · стратегий ' + strats.length + ' · блобов ' + bins.length;
-			stateEl.style.color = !ok ? '#c0392b' : '';
-			btnFetch.disabled = busy;
-			btnApply.disabled = busy || !ok || !strats.length;
+			var inst = isInst();
+			var txt = !inst ? 'не установлен'
+				: ver() + (latest() && hasUpd() ? ' · есть ' + latest() : '') +
+					' · ' + (isRun() ? 'работает' : 'остановлен') +
+					(isEn() ? '' : ' · без автозапуска');
+			pkgState.textContent = txt;
+			pkgState.style.color = !inst ? '#c0392b' : (hasUpd() ? '#c47f00' : '');
+
+			btnCheck.disabled = busy;
+			btnInstall.disabled = busy || !st.arch;
+			btnInstall.textContent = !inst ? 'Установить' : (hasUpd() ? 'Обновить до ' + latest() : 'Переустановить');
+			btnStart.disabled = busy || !inst || isRun();
+			btnStop.disabled = busy || !inst || !isRun();
+			btnRestart.disabled = busy || !inst;
+			btnBoot.disabled = busy || !inst;
+			btnBoot.textContent = isEn() ? 'Выключить автозапуск' : 'Включить автозапуск';
+			btnDel.disabled = busy || (!inst && !st.luci);
+			chkPurge.disabled = busy || !inst;
+
+			var n = (st.fs && st.fs.count) || 0;
+			fsState.textContent = !inst ? 'нужен установленный Zapret2'
+				: 'стратегий ' + n + ' · блобов ' + (((st.fs && st.fs.fake) || 0)) +
+					(cur('strategy') ? ' · ' + String(cur('strategy')).replace(/\.bat$/, '') : '');
+			fsState.style.color = !inst ? '#c0392b' : '';
+			btnFetch.disabled = busy || !inst;
+			btnApply.disabled = busy || !inst || !strats.length;
 			btnOff.disabled = busy || !st.on;
-			selStrat.disabled = busy || !strats.length;
-			selGame.disabled = busy || !bins.length;
-			selDisc.disabled = busy || !bins.length;
+			selStrat.disabled = busy || !inst || !strats.length;
+			selGame.disabled = busy || !inst || !bins.length;
+			selDisc.disabled = busy || !inst || !bins.length;
 		}
 
-		function guard(p) {
+		function guard(p, done) {
 			busy = true; paint(); say('Выполняется…');
-			return p.then(function() { busy = false; paint(); }, function(e) {
+			return p.then(function(r) {
+				busy = false; paint();
+				if (r && r.error) { say(r.error, true); return; }
+				say((r && r.msg) || done || 'Готово');
+				return reload();
+			}, function(e) {
 				busy = false; paint(); say('Ошибка: ' + ((e && e.message) || e), true);
 			});
 		}
 
-		function fill(sel, list, cur) {
+		function fill(sel, list, cur, strip) {
 			sel.innerHTML = '';
 			list.forEach(function(n) {
-				sel.appendChild(E('option', { 'value': n, 'selected': n === cur ? '' : null }, n.replace(/\.bat$/, '')));
+				sel.appendChild(E('option', { 'value': n, 'selected': n === cur ? '' : null }, strip ? n.replace(/\.bat$/, '') : n));
 			});
 		}
 
@@ -61134,41 +61615,65 @@ return view.extend({
 				st = r[0] || {};
 				strats = (r[1] || {}).items || [];
 				bins = (r[2] || {}).items || [];
-				fill(selStrat, strats, st.strategy);
-				fill(selGame, bins, st.game);
-				fill(selDisc, bins, st.disc);
+				fill(selStrat, strats, cur('strategy'), true);
+				fill(selGame, bins, cur('game'), false);
+				fill(selDisc, bins, cur('disc'), false);
 				paint();
 			});
 		}
 
-		var btnFetch = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() {
-			guard(zm.z2fsFetch().then(function(r) {
-				if (r && r.error) { say(r.error, true); return; }
-				say((r && r.msg) || 'Репозиторий обновлён');
-				return reload();
-			}));
-		} }, 'Обновить из Flowseal');
-
-		var btnApply = E('button', { 'class': 'cbi-button cbi-button-apply', 'click': function() {
-			guard(zm.z2fsSet(selStrat.value, selGame.value, selDisc.value).then(function(r) {
-				if (r && r.error) { say(r.error, true); return; }
-				say((r && r.msg) || 'Применено');
-				return reload();
-			}));
-		} }, 'Применить стратегию');
-
-		var btnOff = E('button', { 'class': 'cbi-button cbi-button-reset', 'click': function() {
-			guard(zm.z2fsOff().then(function(r) {
-				if (r && r.error) { say(r.error, true); return; }
-				say((r && r.msg) || 'Отключено');
-				return reload();
-			}));
-		} }, 'Вернуть прежний конфиг');
+		btnCheck.onclick = function() {
+			guard(zm.z2fsCheck().then(function(r) {
+				if (r && r.error) return r;
+				st.latest = (r && r.latest) || st.latest;
+				st.upd = !!(r && r.upd);
+				return r;
+			}), 'Список релизов обновлён');
+		};
+		btnInstall.onclick = function() {
+			var p = (isInst() && hasUpd()) ? zm.z2fsUpdate() : zm.z2fsInstall();
+			guard(p, 'Готово');
+		};
+		btnStart.onclick = function() { guard(zm.z2fsSvc('start'), 'Запущено'); };
+		btnStop.onclick = function() { guard(zm.z2fsSvc('stop'), 'Остановлено'); };
+		btnRestart.onclick = function() { guard(zm.z2fsSvc('restart'), 'Перезапущено'); };
+		btnBoot.onclick = function() { guard(zm.z2fsSvc(isEn() ? 'disable' : 'enable'), 'Готово'); };
+		btnDel.onclick = function() {
+			var q = purge ? 'Удалить Zapret2 вместе с настройками (/opt/zapret2 и /etc/config/zapret2)?'
+				: 'Удалить пакет Zapret2? Настройки сохранятся.';
+			if (!window.confirm(q)) return;
+			guard(zm.z2fsRemove(purge ? '1' : '0'), 'Удалено');
+		};
+		btnFetch.onclick = function() { guard(zm.z2fsFetch(), 'Репозиторий обновлён'); };
+		btnApply.onclick = function() { guard(zm.z2fsSet(selStrat.value, selGame.value, selDisc.value), 'Применено'); };
+		btnOff.onclick = function() { guard(zm.z2fsOff(), 'Отключено'); };
 
 		cards.appendChild(E('div', { 'class': 'zm-card' }, [
-			E('div', { 'class': 'zm-z2-head' }, [ E('h3', {}, 'Zapret2 Fs'), stateEl ]),
+			E('div', { 'class': 'zm-z2-head' }, [ E('h3', {}, 'Zapret2'), pkgState ]),
 			E('p', { 'class': 'zm-hint', 'style': 'margin:0 0 12px' },
-				'Стратегии Flowseal (general) для пакета zapret2. Выбранный .bat переводится в аргументы nfqws2 и записывается в /etc/config/zapret2, блобы копируются в /opt/zapret2/files/fake.'),
+				'Свой Zapret2 из релизов 1andrevich/zapret2-openwrt: ставится, обновляется и удаляется сам и не зависит от других пунктов. ' +
+				'Тонкие настройки nfqws2 — в «Службы → Zapret2», здесь установка, обновление и служба.'),
+			E('p', { 'class': 'zm-hint', 'style': 'margin:0 0 12px' }, [
+				'Сборка: ', E('b', {}, (st.mgr || '—') + ' / ' + (st.arch || 'архитектура не определена')),
+				st.latest ? ', последняя версия ' + latest() : ''
+			]),
+			E('p', { 'class': 'zm-hint', 'style': 'margin:0 0 12px' },
+				'Пакет называется zapret2: если его уже поставил соседний пункт «Zapret2», здесь он будет заменён сборкой из релизов, а удаление затронет оба.'),
+			E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap' }, [ btnCheck, btnInstall, st.luci ? link : null ]),
+			E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;margin-top:8px' }, [ btnStart, btnStop, btnRestart, btnBoot ]),
+			E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px' }, [
+				btnDel,
+				E('label', { 'class': 'zm-hint', 'style': 'display:flex;gap:6px;align-items:center;cursor:pointer' }, [
+					chkPurge, 'вместе с настройками'
+				])
+			]),
+			note
+		]));
+
+		cards.appendChild(E('div', { 'class': 'zm-card' }, [
+			E('div', { 'class': 'zm-z2-head' }, [ E('h3', {}, 'Стратегии Flowseal'), fsState ]),
+			E('p', { 'class': 'zm-hint', 'style': 'margin:0 0 12px' },
+				'Необязательно. Выбранный general*.bat переводится в аргументы nfqws2 и записывается в /etc/config/zapret2, блобы копируются в /opt/zapret2/files/fake.'),
 			E('div', { 'class': 'cbi-value' }, [
 				E('label', { 'class': 'cbi-value-title' }, 'Стратегия'),
 				E('div', { 'class': 'cbi-value-field' }, selStrat)
@@ -61181,18 +61686,17 @@ return view.extend({
 				E('label', { 'class': 'cbi-value-title' }, 'Блоб Discord (ACTIVE_DISCORD)'),
 				E('div', { 'class': 'cbi-value-field' }, selDisc)
 			]),
-			E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;margin-top:12px' }, [ btnFetch, btnApply, btnOff ]),
-			note
+			E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;margin-top:12px' }, [ btnFetch, btnApply, btnOff ])
 		]));
 
 		wrap.appendChild(cards);
 		paint();
-		if (!isOn())
-			say('Поставьте Zapret2 на странице Zapret2, затем вернитесь сюда.', true);
+		if (!isInst())
+			say(st.note || 'Zapret2 ещё не установлен — нажмите «Установить».');
 		else if (st.note)
 			say(st.note);
 		else if (!strats.length)
-			say('Нажмите «Обновить из Flowseal», чтобы скачать стратегии.');
+			say('Стратегии не загружены. Нажмите «Обновить из Flowseal», если они нужны.');
 
 		return wrap;
 	},
@@ -76165,7 +76669,7 @@ var ROUTES = [
 	{ id: 'dashboard', title: 'Дашборд', sub: 'Состояние всех компонентов', icon: 'dashboard', group: 'Обзор' },
 	{ id: 'strategy', title: 'Zapret', sub: 'Стратегии, тесты и списки', icon: 'shield', group: 'Обход блокировок', dot: 'zapret' },
 	{ id: 'zapret2', title: 'Zapret2', sub: 'Установка и управление', icon: 'bolt', group: 'Обход блокировок', dot: 'zapret2' },
-	{ id: 'zapret2fs', title: 'Zapret2 Fs', sub: 'Стратегии Flowseal для Zapret2', icon: 'shield', group: 'Обход блокировок', dot: 'zapret2' },
+	{ id: 'zapret2fs', title: 'Zapret2 Fs', sub: 'Свой Zapret2: установка и обновление', icon: 'shield', group: 'Обход блокировок', dot: 'zapret2' },
 	{ id: 'steer', title: 'Steer', sub: 'Сервисы через WARP или VPN', icon: 'route', group: 'Обход блокировок', dot: 'steer' },
 	{ id: 'forkozz', title: 'Forkozz', sub: 'Сервисы через ваш VPN-сервер', icon: 'fork', group: 'Обход блокировок', dot: 'forkop' },
 	{ id: 'bytetube', title: 'ByeTube', sub: 'YouTube через ByeDPI', icon: 'play', group: 'Обход блокировок', dot: 'bytetube' },
