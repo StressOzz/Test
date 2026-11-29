@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.199
+# Version: 5.099
 ZM_VERSION_EOF
 set -e
 
@@ -51982,7 +51982,7 @@ return view.extend({
 						]),
 						isVpn ? vpnBadge() : badge(ts[1], ts[0])
 					]));
-				} else if (data.exit === 'vpn') mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'VPN' + (data.sub_label ? ' · ' + data.sub_label : '') + ' ', vpnBadge() ])));
+				} else if (data.exit === 'vpn') { var mvNode = (data.main_vpn && data.main_vpn.state && data.main_vpn.state.up && data.main_vpn.state.node) || (data.main_vpn && data.main_vpn.pinned) || ''; mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'VPN' + (data.sub_label ? ' · ' + data.sub_label : '') + (mvNode ? ' · ' + mvNode : '') + ' ', vpnBadge() ]))); }
 				else if (data.exit === 'warp') mainCard.appendChild(row('Сервисы идут через', badge(ts[1], warpName() + ' · ' + ts[0])));
 				else mainCard.appendChild(row('Сервисы идут через', badge('zm-warn', 'выберите VPN или WARP')));
 				var dAll = devAllCount();
@@ -52814,12 +52814,22 @@ return view.extend({
 			return items;
 		}
 
+		function chkClean(x) {
+			if (Array.isArray(x)) return x.map(chkClean);
+			if (typeof x !== 'string') return x;
+			return x.replace(/\s*—\s*masquerade не нужен.*$/, '');
+		}
+		function chkItemClean(i) { return [ i[0], chkClean(i[1]), chkClean(i[2]), chkClean(i[3]), i[4] ]; }
+		function chkUniq(items) {
+			var seen = {};
+			return items.filter(function(i) { var k = i[0] + '|' + JSON.stringify(i[1]) + '|' + JSON.stringify(i[2]); if (seen[k]) return false; seen[k] = true; return true; });
+		}
 		function chkGroups() {
 			var out = [], dl = diagRes ? chkDiagList() : [];
-			if (dl.length) out.push({ id: 'conn', title: 'Подключение', items: dl });
+			if (dl.length) out.push({ id: 'conn', title: 'Подключение', items: chkUniq(dl.map(chkItemClean)) });
 			(chkRes && chkRes.groups ? chkRes.groups : []).forEach(function(g) {
 				var its = (g.items || []).map(function(i) { return [ i.v, i.what, i.why || '', i.tip || '', '' ]; });
-				if (its.length) out.push({ id: g.id || 'g', title: g.title || 'Проверка', items: its });
+				if (its.length) out.push({ id: g.id || 'g', title: g.title || 'Проверка', items: chkUniq(its.map(chkItemClean)) });
 			});
 			return out;
 		}
@@ -52886,13 +52896,14 @@ return view.extend({
 			groups.forEach(function(g) {
 				var bad = g.items.filter(function(i) { return i[0] === 'fail'; }).length;
 				var warn = g.items.filter(function(i) { return i[0] === 'warn'; }).length;
-				var sec = E('div', { 'class': 'zm-chk-sec' + (chkOpen[g.id] === false ? ' zm-fold' : '') });
-				sec.appendChild(E('button', { 'class': 'zm-chk-sec-h', 'type': 'button', 'click': function() { chkOpen[g.id] = chkOpen[g.id] === false; renderCheck(); } }, [
+				var isOpen = chkOpen[g.id] !== undefined ? chkOpen[g.id] : (bad > 0 || warn > 0);
+				var sec = E('div', { 'class': 'zm-chk-sec' + (isOpen ? '' : ' zm-chk-closed') });
+				sec.appendChild(E('button', { 'class': 'zm-chk-sec-h', 'type': 'button', 'aria-expanded': isOpen ? 'true' : 'false', 'click': function() { chkOpen[g.id] = !isOpen; renderCheck(); } }, [
 					E('span', { 'class': 'zm-chk-sec-t' }, g.title),
 					E('span', { 'class': 'zm-chk-pill ' + (bad ? 'zm-bad' : warn ? 'zm-warn' : 'zm-ok') }, bad ? String(bad) : warn ? String(warn) : String(g.items.length)),
 					E('span', { 'class': 'zm-chk-caret' }, '›')
 				]));
-				if (chkOpen[g.id] !== false) {
+				if (isOpen) {
 					var box = E('div', { 'class': 'zm-chk-list' });
 					g.items.forEach(function(i) {
 						var body = [ E('span', {}, [].concat(i[1], i[2] ? ' — ' + i[2] : '')) ];
@@ -60807,7 +60818,10 @@ html.zm-theme-dark .zm-chk-pill.zm-bad { color: #f85149; }
 .zm-chk-sec-h { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .zm-chk-sec-t { flex: 1 1 auto; font-weight: 700; font-size: 13px; }
 .zm-chk-caret { opacity: .45; font-size: 15px; line-height: 1; transform: rotate(90deg); transition: transform .15s; }
-.zm-chk-sec.zm-fold .zm-chk-caret { transform: rotate(0deg); }
+.zm-chk-sec.zm-chk-closed .zm-chk-caret { transform: rotate(0deg); }
+.zm-chk-sec-h { min-height: 36px; }
+.zm-chk-sec-h .zm-chk-pill { flex: 0 0 34px; box-sizing: border-box; width: 34px; height: 22px; padding: 0; justify-content: center; }
+.zm-chk-sec-h .zm-chk-caret { flex: 0 0 12px; width: 12px; text-align: center; }
 .zm-chk-sec .zm-row.zm-chk { border-top: 1px solid rgba(127,127,127,.12); }
 .zm-chk-sec .zm-row.zm-chk:first-child { border-top: 0; }
 @media (max-width: 560px) { .zm-chk-when { margin-left: 0; flex: 1 1 100%; } }
