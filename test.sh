@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.090
+# Version: 5.099
 ZM_VERSION_EOF
 set -e
 
@@ -29196,6 +29196,9 @@ stl_engine_install() {
 	if [ -n "$p21" ] && ! _st_ver_lt "$ver" "$STL_LIB_VER" && stl_v2 && ! _stl_mod_x "$STL_LIB_MODS" && _stl_plug_known "$STL_LIB_MODS"; then
 		_stl_plug_add "$STL_LIB_MODS" >&2 || _stl_say "Плагин $STL_LIB_MODS (сетевой стек ядра) не встал — проверьте vless/hysteria2/proxy после установки"
 	fi
+	# Пакет ядра перезаписывает /etc/init.d/steer и стирает строку zm-nopq — возвращаем её до перезапуска,
+	# иначе демон поднимается без STEER_NOPQ=1 и ловит таймауты рукопожатия на ТСПУ
+	_st_nopq_want && _st_nopq_patch >/dev/null 2>&1
 	if [ -n "$was_on" ]; then stl_restart >/dev/null 2>&1; else stl_stop; fi
 	[ "$rc" = 0 ] || return 1
 	STL_VER_C=""
@@ -30098,6 +30101,8 @@ _st_install_steer() {
 	fi
 	for p in $STL_NEW; do _st_own "pkg $p"; done
 	_rb_rpcd_ensure
+	# Покрывает engine, engine_ver, первую установку и автообновление: если строка не легла, человек увидит предупреждение
+	_st_nopq_sync || :
 	return 0
 }
 
