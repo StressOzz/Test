@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.199
+# Version: 5.299
 ZM_VERSION_EOF
 set -e
 
@@ -33683,28 +33683,141 @@ _zm_excl_hits() {
 		}'
 }
 
+# UTF-8 BOM в начале файла мешает и определить формат подписки, и разобрать её через jq. Ядро steer 2.2.5
+# такие подписки читает, поэтому панель тоже не должна на нём спотыкаться: BOM снимаем при сохранении
+# и не учитываем при определении формата. Проверять байты через sed/tr нельзя — busybox их не понимает.
+_st_bom() { printf '\357\273\277'; }
+
+_st_bom_strip() {
+	local f="$1" t
+	[ -s "$f" ] || return 0
+	[ "$(head -c 3 "$f" 2>/dev/null)" = "$(_st_bom)" ] || return 0
+	t="$f.nobom.$$.$RANDOM"
+	tail -c +4 "$f" > "$t" 2>/dev/null && mv -f "$t" "$f"
+	rm -f "$t"
+	return 0
+}
+
+# Начало файла без BOM и пробелов — по нему отличаем подписку JSON (Xray/sing-box) от списка ссылок
+_st_json_head() {
+	local h b
+	b="$(_st_bom)"
+	h="$(head -c 260 "$1" 2>/dev/null | tr -d ' \t\r\n')"
+	case "$h" in "$b"*) h="${h#"$b"}" ;; esac
+	printf '%s' "$h"
+}
+
+# У каждой сборки списка узлов свой временный файл (PID+RANDOM в имени), публикация —
+# под коротким замком-каталогом. Общий sub.nodes.tmp использовать нельзя: панель
+# опрашивает статус параллельно с джобом обновления, оба процесса писали в один
+# и тот же файл. Проигравший `mv` падал с «No such file or directory», а
+# победитель мог опубликовать перемешанный список узлов.
+# 0 — замок взят этим процессом; 1 — не дождались (чужой замок свежий)
+_st_nodes_lock() {
+	local l="$1" n=0 st
+	[ -n "$l" ] || return 1
+	while ! mkdir "$l" 2>/dev/null; do
+		if [ -n "$(find "$l" -mmin +5 2>/dev/null)" ]; then
+			# протухший замок уводим переименованием: сработает ровно у одного процесса,
+			# иначе двое могли снести свежий замок друг друга
+			st="$l.stale.$$.$RANDOM"
+			mv "$l" "$st" 2>/dev/null && { rm -rf "$st"; continue; }
+			# увести не вышло (права) — не крутимся вхолостую, ждём как обычный замок
+		fi
+		[ "$n" -ge "${2:-1}" ] && return 1
+		n=$((n + 1))
+		sleep 1
+	done
+	return 0
+}
+
+# Недавний (меньше 5 минут) провал разбора при неизменной подписке: не долбим ядро
+_st_nodes_recent_fail() {
+	local m="$ST_SUB_NODES.meta"
+	[ -s "$m" ] || return 1
+	[ ! "$ST_SUB" -nt "$m" ] || return 1
+	[ -n "$(find "$m" -mmin -5 2>/dev/null)" ] || return 1
+	grep -q '^st=empty' "$m" 2>/dev/null || grep -q '^fail=\[{' -- "$m" 2>/dev/null
+}
+
+# Провал разбора старше 5 минут — пора попробовать снова (иначе список не восстановится)
+_st_nodes_retry_due() {
+	local m="$ST_SUB_NODES.meta"
+	[ -s "$m" ] || return 1
+	grep -q -e '^st=empty' -e '^fail=\[{' -- "$m" 2>/dev/null || return 1
+	[ -z "$(find "$m" -mmin -5 2>/dev/null)" ]
+}
+
+# Одна сборка: пишем в свой файл, публикуем только непустой список через rename
+_st_nodes_build() {
+	local tmp mt rc=1
+	tmp="$(mktemp "$ST_SUB_NODES.tmp.XXXXXX" 2>/dev/null)"
+	# $$ в подоболочке busybox ash совпадает с родительским — без mktemp добавляем RANDOM
+	[ -n "$tmp" ] || tmp="$ST_SUB_NODES.tmp.$$.$RANDOM$RANDOM"
+	mt="$tmp.meta"
+	stl_sub_nodes "$ST_SUB" "$tmp" "$mt"
+	# мета публикуется всегда: без mods= панель пересобирала бы список на каждом опросе
+	[ -s "$mt" ] || : > "$mt"
+	printf 'mods=%s\n' "$1" >> "$mt"
+	if [ -s "$tmp" ] && mv -f "$tmp" "$ST_SUB_NODES" 2>/dev/null; then rc=0; fi
+	# пустой разбор помечаем в мете: иначе ядро дёргалось бы на каждый опрос панели
+	if [ "$rc" = 0 ]; then printf 'st=ok\n' >> "$mt"; else printf 'st=empty\n' >> "$mt"; fi
+	mv -f "$mt" "$ST_SUB_NODES.meta" 2>/dev/null
+	rm -f "$tmp" "$mt"
+	return $rc
+}
+
+# Надо ли пересобирать список. 0 — надо: файла нет, подписка новее, сменились модули,
+# либо разбор провалился и с тех пор прошло больше 5 минут.
+_st_nodes_need() {
+	local mods="$1" m="$ST_SUB_NODES.meta"
+	if [ ! -s "$ST_SUB_NODES" ]; then
+		_st_nodes_recent_fail && return 1
+		return 0
+	fi
+	[ "$ST_SUB" -nt "$ST_SUB_NODES" ] && return 0
+	[ "$(sed -n 's/^mods=//p' "$m" 2>/dev/null)" = "$mods" ] || return 0
+	_st_nodes_retry_due
+}
+
 _st_nodes() {
-	local mods
+	local mods lock built=0 nrm
 	[ -s "$ST_SUB" ] || return 1
 	if [ ! -f "$ST_SUB.map" ]; then
-		if stl_sub_norm "$ST_SUB" "$ST_SUB.n"; then mv -f "$ST_SUB.n.map" "$ST_SUB.map"; mv -f "$ST_SUB.n" "$ST_SUB"; chmod 600 "$ST_SUB"; fi
-		rm -f "$ST_SUB.n" "$ST_SUB.n.map"
+		# своё имя на процесс: панель и джоб обновления заходят сюда одновременно
+		nrm="$ST_SUB.n.$$.$RANDOM"
+		if stl_sub_norm "$ST_SUB" "$nrm"; then
+			mv -f "$nrm.map" "$ST_SUB.map" 2>/dev/null; mv -f "$nrm" "$ST_SUB" 2>/dev/null; chmod 600 "$ST_SUB" 2>/dev/null
+		fi
+		rm -f "$nrm" "$nrm.map"
 	fi
 	if [ ! -s "$ST_SUB.map" ] && [ ! -f "$ST_SUB.map.jt" ] && command -v jq >/dev/null 2>&1; then
-		_st_json_map "$ST_SUB"; : > "$ST_SUB.map.jt"; [ -s "$ST_SUB.map" ] && rm -f "$ST_SUB_NODES"
+		_st_bom_strip "$ST_SUB"; _st_json_map "$ST_SUB"; : > "$ST_SUB.map.jt"; [ -s "$ST_SUB.map" ] && rm -f "$ST_SUB_NODES"
 	fi
-	mods="$(_stl_mods_present)$(_stl_insec "$ST_SUB" && echo insecure) n3"
-	if [ ! -s "$ST_SUB_NODES" ] || [ "$ST_SUB" -nt "$ST_SUB_NODES" ] || [ "$(sed -n 's/^mods=//p' "$ST_SUB_NODES.meta" 2>/dev/null)" != "$mods" ] ||
-		{ grep -q '^fail=\[{' "$ST_SUB_NODES.meta" 2>/dev/null && [ -z "$(find "$ST_SUB_NODES.meta" -mmin -5 2>/dev/null)" ]; }; then
+	mods="$(_stl_mods_present)$(_stl_insec "$ST_SUB" && echo insecure)"
+	mods="${mods% } n3"
+	if _st_nodes_need "$mods"; then
 		mkdir -p "$ST_DIR"
-		stl_sub_nodes "$ST_SUB" "$ST_SUB_NODES.tmp" "$ST_SUB_NODES.meta"
-		mv -f "$ST_SUB_NODES.tmp" "$ST_SUB_NODES"
-		echo "mods=$mods" >> "$ST_SUB_NODES.meta"
-		grep -q '^fail=\[{' "$ST_SUB_NODES.meta" && logger -t zapret-manager "Steer: не прочитались узлы подписки — $(sed -n 's/^fail=//p' "$ST_SUB_NODES.meta" | head -c 300)"
-		_st_sub_names_fix
+		lock="$ST_SUB_NODES.lock"
+		if _st_nodes_lock "$lock" 5; then
+			# пока ждали замок, список мог собрать другой процесс — проверяем ещё раз,
+			# иначе каждый ожидавший пересобирал бы всё заново
+			if _st_nodes_need "$mods"; then
+				find "$ST_DIR" -type f -name 'sub.nodes.tmp.*' -mmin +10 2>/dev/null | while IFS= read -r f; do rm -f "$f"; done
+				_st_nodes_build "$mods"; built=1
+			fi
+			rm -rf "$lock"
+		fi
+		if [ "$built" = 1 ]; then
+			grep -q '^fail=\[{' -- "$ST_SUB_NODES.meta" 2>/dev/null && logger -t zapret-manager "Steer: не прочитались узлы подписки — $(sed -n 's/^fail=//p' "$ST_SUB_NODES.meta" | head -c 300)"
+			_st_sub_names_fix
+		fi
 	fi
+	# пустой список не отдаём как успех: иначе вызывающий читает несуществующий файл
+	[ -s "$ST_SUB_NODES" ] || return 1
 	echo "$ST_SUB_NODES"
 }
+
 
 _st_key_in() { [ -s "$1" ] && ZM_W="$2" awk -F'\t' '$5 == ENVIRON["ZM_W"] { f = 1 } END { exit !f }' "$1"; }
 
@@ -33747,8 +33860,9 @@ _st_sub_names_fix() {
 		[ -n "$w" ] || continue
 		if _st_key_in "$t" "$w"; then printf '%s\n' "$w"
 		else ZM_W="$(printf '%s' "$w" | sed 's/[[:space:]]*$//')" awk -F'\t' 'index($5, ENVIRON["ZM_W"]) == 1 { print $5 }' "$t"; fi
-	done < "$ST_SUB_HIDE" | awk '!s[$0]++' > "$ST_SUB_HIDE.tmp"
-	if [ -s "$ST_SUB_HIDE.tmp" ]; then mv -f "$ST_SUB_HIDE.tmp" "$ST_SUB_HIDE"; else rm -f "$ST_SUB_HIDE.tmp" "$ST_SUB_HIDE"; fi
+	done < "$ST_SUB_HIDE" | awk '!s[$0]++' > "$ST_SUB_HIDE.tmp.$$"
+	if [ -s "$ST_SUB_HIDE.tmp.$$" ]; then mv -f "$ST_SUB_HIDE.tmp.$$" "$ST_SUB_HIDE" 2>/dev/null; else rm -f "$ST_SUB_HIDE.tmp.$$" "$ST_SUB_HIDE"; fi
+	rm -f "$ST_SUB_HIDE.tmp.$$"
 }
 
 _st_grp_has() { [ -n "$1" ] && [ -s "$ST_SUB_GRPS" ] && ZM_W="$1" awk -F'\t' '$1 == ENVIRON["ZM_W"] { f = 1 } END { exit !f }' "$ST_SUB_GRPS"; }
@@ -33782,7 +33896,7 @@ _st_grp_ids() {
 			while ((getline l < M) > 0) { nb = split(l, b, "\t"); K[b[1]] = b[2] "|" tolower(b[3]) "|" b[4]; if (nb >= 6) { P[b[1]] = b[5]; SN[b[1]] = tolower(b[6]) } }
 			ln = 0; js = 0
 			while ((getline l < S) > 0) {
-				ln++; if (ln == 1 && l ~ /^[ \t]*[[{]/) js = 1
+				ln++; if (ln == 1) { sub(/^\357\273\277/, "", l); if (l ~ /^[ \t]*[[{]/) js = 1 }
 				if (js || !(ln in K)) continue
 				pt = qv(l, "path"); if (pt == "") pt = qv(l, "serviceName"); sub(/\?.*$/, "", pt); gsub(/ /, "%20", pt); P[ln] = pt
 				sn = qv(l, "sni"); if (sn == "") sn = qv(l, "peer"); SN[ln] = tolower(sn)
@@ -33816,7 +33930,7 @@ _st_grp_ids() {
 # (так панель провайдера отдаёт группу приложениям без балансировщиков): её показываем, как любой узел
 _st_stub_ids() {
 	[ -s "$ST_SUB.map" ] && [ -s "$ST_SUB_GRPS" ] || return 0
-	head -c 256 "$ST_SUB" 2>/dev/null | tr -d ' \t\r\n' | grep -q '^[[{]' || return 0
+	_st_json_head "$ST_SUB" | grep -q '^[[{]' || return 0
 	# Копию прячем, только если тот же сервер (адрес, порт, путь, SNI) есть в списке под своим именем
 	LC_ALL=C awk -F'\t' -v G="$ST_SUB_GRPS" -v M="$ST_SUB.map" '
 		BEGIN {
@@ -33853,7 +33967,7 @@ _st_report() {
 	echo "Ядро steer: $(stl_version 2>/dev/null)  модули: $(_stl_mods_present)"
 	echo "Выбор узла: $([ -s "$ST_SUB_NODE" ] && echo "закреплён «$(head -n1 "$ST_SUB_NODE")»" || { g="$(_st_grp_cur)"; [ -n "$g" ] && echo "группа «$g»" || echo авто; })  автовыбор: $(_st_pick)  замер: $(_st_lat_mode)"
 	[ -s "$ST_SUB" ] || { echo "Подписки нет"; return 0; }
-	f="ссылки"; head -c 256 "$ST_SUB" | tr -d ' \t\r\n' | grep -q '^[[{]' && f="JSON (Xray)"; grep -qE '^proxies:' "$ST_SUB" && f="Clash YAML"
+	f="ссылки"; _st_json_head "$ST_SUB" | grep -q '^[[{]' && f="JSON (Xray)"; grep -qE '^proxies:' "$ST_SUB" && f="Clash YAML"
 	echo "Подписка: $([ -s "$ST_SUB_URL" ] && echo "по адресу" || echo "свои ссылки"), формат: $f, строк: $(grep -c . "$ST_SUB")"
 	[ -s "$ST_SUB.map" ] && echo "Протоколы в подписке: $(cut -f2 "$ST_SUB.map" | sort | uniq -c | awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $2, $1 }')"
 	t="$(_st_nodes)" || return 0
@@ -33881,7 +33995,8 @@ _st_report() {
 
 _st_grps_json() {
 	local t="$1" g ids sep=""
-	[ -s "$ST_SUB_GRPS" ] && [ -n "$t" ] && [ -s "$ST_SUB.map" ] || { printf '[]'; return 0; }
+	# без файла узлов awk напечатал бы "cannot open" прямо в лог панели
+	[ -s "$ST_SUB_GRPS" ] && [ -s "$t" ] || { printf '[]'; return 0; }
 	printf '['
 	# Все группы считаются одним проходом awk: sub.autogrp, sub.txt.map, sub.txt и sub.nodes читаются один раз
 	# (раньше _st_grp_ids на каждую из ~47 групп заново читала и парсила все файлы, это ~87% времени sub_status).
@@ -33929,7 +34044,7 @@ _st_grps_json() {
 			while ((getline l < M) > 0) { nb = split(l, b, "\t"); K[b[1]] = b[2] "|" tolower(b[3]) "|" b[4]; if (nb >= 6) { P[b[1]] = b[5]; SN[b[1]] = tolower(b[6]) } }
 			ln = 0; js = 0
 			while ((getline l < S) > 0) {
-				ln++; if (ln == 1 && l ~ /^[ \t]*[[{]/) js = 1
+				ln++; if (ln == 1) { sub(/^\357\273\277/, "", l); if (l ~ /^[ \t]*[[{]/) js = 1 }
 				if (js || !(ln in K)) continue
 				pt = qv(l, "path"); if (pt == "") pt = qv(l, "serviceName"); sub(/\?.*$/, "", pt); gsub(/ /, "%20", pt); P[ln] = pt
 				sn = qv(l, "sni"); if (sn == "") sn = qv(l, "peer"); SN[ln] = tolower(sn)
@@ -33965,6 +34080,7 @@ _st_autogrp_sync() {
 	rm -f "$t"
 	curl ${vm:+-4} -fsSL --compressed -m 25 --connect-timeout 10 --max-redirs 10 -b "" ${vm:+--interface $dv} -A "Happ/1.0.0" ${ST_SUB_RESOLVE:+$ST_SUB_RESOLVE} -o "$t" "$u" 2>/dev/null || rm -f "$t"
 	[ -n "$vm" ] && _st_sub_route_off
+	_st_bom_strip "$t"
 	if [ ! -s "$t" ]; then
 		rm -f "$t"
 		[ -n "$quiet" ] || [ ! -s "$ST_SUB_GRPS" ] || echo "   ! Подписку в формате Happ скачать не удалось — группы АВТО остались прежними"
@@ -34214,7 +34330,8 @@ _st_links_split() {
 # Карта узлов (номер, протокол, адрес, порт) для подписки JSON Xray: по ней работают группы АВТО и порядок узлов,
 # как у подписки из ссылок. Нужен jq; без него карта пустая, как раньше
 _st_json_map() {
-	head -c 256 "$1" 2>/dev/null | tr -d ' \t\r\n' | grep -q '^[[{]' || return 0
+	local j="$1.map.j.$$.$RANDOM"
+	_st_json_head "$1" | grep -q '^[[{]' || return 0
 	command -v jq >/dev/null 2>&1 || return 0
 	jq -r '(if type == "array" then . else [.] end) | [ .[] | select(type == "object") | (.outbounds // [])[] | select(type == "object")
 		| (if .protocol == "hysteria" then "hysteria2" else .protocol end) as $p
@@ -34227,15 +34344,16 @@ _st_json_map() {
 		   elif $n == "httpupgrade" then ($t.httpupgradeSettings.path // "") else "" end | tostring | (split("?") | .[0] // "") | split(" ") | join("%20")) as $path
 		| (($t.realitySettings.serverName // $t.tlsSettings.serverName // "") | tostring | ascii_downcase | split(" ") | join("") | split("\t") | join("")) as $sni
 		| { p: $p, h: (($s.address // "") | tostring | ascii_downcase), port: (($s.port // 0) | tostring), path: $path, sni: $sni } | select(.h != "") ]
-		| to_entries[] | "\(.key + 1)\t\(.value.p)\t\(.value.h)\t\(.value.port)\t\(.value.path)\t\(.value.sni)"' "$1" > "$1.map.j" 2>/dev/null &&
-		[ -s "$1.map.j" ] && mv -f "$1.map.j" "$1.map"
-	rm -f "$1.map.j"
+		| to_entries[] | "\(.key + 1)\t\(.value.p)\t\(.value.h)\t\(.value.port)\t\(.value.path)\t\(.value.sni)"' "$1" > "$j" 2>/dev/null &&
+		[ -s "$j" ] && mv -f "$j" "$1.map" 2>/dev/null
+	rm -f "$j"
 	return 0
 }
 
 _st_sub_take() {
 	rm -f "$ST_SUB.new" "$ST_SUB.new.map"
 	stl_sub_norm "$1" "$ST_SUB.new" || { rm -f "$ST_SUB.new" "$ST_SUB.new.map"; echo "ОШИБКА: в подписке пусто"; return 1; }
+	_st_bom_strip "$ST_SUB.new"
 	_st_json_map "$ST_SUB.new"
 	_st_need_mods "$ST_SUB.new" || { rm -f "$ST_SUB.new" "$ST_SUB.new.map"; return 1; }
 	_st_sub_check "$ST_SUB.new" || { rm -f "$ST_SUB.new" "$ST_SUB.new.map"; return 1; }
@@ -34506,7 +34624,7 @@ _st_sub_curl() {
 	# АВТО: его серверы, которых нет отдельными конфигами, становятся узлами «Группа · 1», «Группа · 2».
 	# Повторы убираются. Без регулярных выражений: jq в OpenWrt может быть собран без них
 	v=""
-	if [ "$6" = happ ] && command -v jq >/dev/null 2>&1 && head -c 256 "$t" | tr -d ' \t\r\n' | grep -q '^[[{]'; then
+	if [ "$6" = happ ] && command -v jq >/dev/null 2>&1 && _st_json_head "$t" | grep -q '^[[{]'; then
 		jq -c '
 			def trim: tostring | explode | until(length == 0 or .[0] > 32; .[1:]) | until(length == 0 or .[-1] > 32; .[:-1]) | implode;
 			def nobal: ((.routing.balancers // []) | if type == "array" then length else 0 end) == 0;
@@ -53550,16 +53668,17 @@ return view.extend({
 		   (переключение вкладок, перерисовка) не плодят параллельные backend.sh sub_status на роутере —
 		   они помечаются и выполняются одним догоняющим запросом. Ответ устаревшей секции отбрасывается,
 		   и блокировка не переносится на другую секцию. */
-		var subInFlight = 0, subPending = false, subErr = false;
+		var subInFlight = -1, subPending = false, subErr = false;
 		function loadSub() {
 			if (data.blocker) return;
-			if (subInFlight && subInFlight === secGen) { subPending = true; return; }
+			/* -1 = простой: secGen начинается с 0, поэтому 0 нельзя брать за «ничего не летит» */
+			if (subInFlight === secGen) { subPending = true; return; }
 			var g = secGen;
 			subInFlight = g;
 			subLoading = true;
 			function next() { if (subPending) { subPending = false; loadSub(); } }
 			stA('sub_status', '').then(function(res) {
-				if (subInFlight === g) subInFlight = 0;
+				if (subInFlight === g) subInFlight = -1;
 				if (g !== secGen) return next();
 				subLoading = false;
 				subErr = !!(res && res.error);
@@ -53576,7 +53695,7 @@ return view.extend({
 				renderSub();
 				next();
 			}).catch(function() {
-				if (subInFlight === g) subInFlight = 0;
+				if (subInFlight === g) subInFlight = -1;
 				if (g !== secGen) return next();
 				subLoading = false; subErr = true; renderSub();
 				next();
@@ -53833,6 +53952,8 @@ return view.extend({
 			if (!show) return;
 			subCard.appendChild(E('h3', {}, 'VPN: подписка или свои серверы'));
 			if (!subData) { subCard.appendChild(E('p', { 'class': 'zm-hint' }, subLoading ? 'Загружаем…' : (subErr ? 'Не удалось получить данные подписки: роутер отвечает слишком долго или занят. Откройте вкладку ещё раз.' : 'Нет данных'))); return; }
+			/* данные остались с прошлого раза, но обновить не вышло — говорим об этом, а не молчим */
+			if (subData && subErr) subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Роутер не ответил — ниже последние полученные данные. Откройте вкладку ещё раз, чтобы обновить.'));
 
 			if (!subData.has) {
 				subCard.appendChild(E('p', { 'class': 'zm-hint' }, (isMain() ? 'Выбранные сервисы пойдут через ваш VPN.' : 'Сервисы секции «' + secName(secCur) + '» пойдут через свой VPN — отдельный от других секций.') + ' Вставьте ссылку на подписку или ссылки на серверы — VLESS, Hysteria2, Trojan, Shadowsocks, VMess, SOCKS или HTTP, по одной на строку.'));
@@ -54269,7 +54390,7 @@ return view.extend({
 				if (id !== secCur) {
 					secCur = id; secGen++;
 					try { localStorage.setItem('zm.steer.sec', id); } catch (e) {}
-					pick = null; devPick = null; subData = null; lat = {}; probing = false; picking = false;
+					pick = null; devPick = null; subData = null; subErr = false; lat = {}; probing = false; picking = false;
 					hideMode = false; hidePick = mkHide(); autoPick = mkNoAuto(); pickWho = ''; linksOpen = false; subInput = '';
 					connPick = null; ifChoose = false; ifSel = null; nameDraft = null; wayOpen = false; warpPick = null; ownOpen = false; extPick = null;
 					customData = null; customDraft = null; customDirty = false; findRes = null;
