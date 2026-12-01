@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.099
+# Version: 5.199
 ZM_VERSION_EOF
 set -e
 
@@ -7679,7 +7679,8 @@ do_steer_apply() {
 	_st_installed || { echo "ОШИБКА: Steer ещё не установлен"; return 1; }
 	[ -n "$(_st_blocker)" ] && { echo "ОШИБКА: настройку ядра steer сейчас ведёт не Zapret Manager"; return 1; }
 	rm -f "$ST_OFF"
-	_st_nopq_sync
+	# Сбой короткого ClientHello не должен валить применение целиком (set -e): предупреждение уже показано внутри
+	_st_nopq_sync || :
 	_st_ifs_up
 	_st_apply || return 1
 	_st_lists_cron_sync >/dev/null 2>&1
@@ -32670,7 +32671,7 @@ do_steer_switch() {
 	[ -n "$(_st_blocker)" ] && { echo "ОШИБКА: настройку ядра steer сейчас ведёт не Zapret Manager"; return 1; }
 	_st_phase rules
 	_rb_say "Переключаем VPN: $(_st_node_label) — списки сервисов и правила не трогаем"
-	_st_nopq_sync
+	_st_nopq_sync || :
 	_st_spec_quick; rc=$?
 	if [ "$rc" = 2 ]; then
 		_rb_say "Списки ещё не собирались — применяем настройку целиком"
@@ -33879,16 +33880,73 @@ _st_report() {
 }
 
 _st_grps_json() {
-	local t="$1" g ids sep="" st
-	[ -s "$ST_SUB_GRPS" ] && [ -n "$t" ] || { printf '[]'; return 0; }
+	local t="$1" g ids sep=""
+	[ -s "$ST_SUB_GRPS" ] && [ -n "$t" ] && [ -s "$ST_SUB.map" ] || { printf '[]'; return 0; }
 	printf '['
-	while IFS="$(printf '\t')" read -r g _ _ || [ -n "$g" ]; do
-		[ -n "$g" ] || continue
-		ids="$(_st_grp_ids "$g" "$t" | tr '\n' ',' | sed 's/,$//')"
+	# Все группы считаются одним проходом awk: sub.autogrp, sub.txt.map, sub.txt и sub.nodes читаются один раз
+	# (раньше _st_grp_ids на каждую из ~47 групп заново читала и парсила все файлы, это ~87% времени sub_status).
+	# Логика сопоставления узлов с группой та же, что в _st_grp_ids; результат побайтово идентичен.
+	LC_ALL=C awk -F'\t' -v G="$ST_SUB_GRPS" -v M="$ST_SUB.map" -v S="$ST_SUB" '
+		function hx(c) { return index("0123456789abcdef", tolower(c)) - 1 }
+		function pdec(v,    o, i, n, a, b) {
+			o = ""; n = length(v)
+			for (i = 1; i <= n; i++) {
+				if (substr(v, i, 1) == "%" && i + 2 <= n) { a = hx(substr(v, i + 1, 1)); b = hx(substr(v, i + 2, 1)); if (a >= 0 && b >= 0) { o = o sprintf("%c", a * 16 + b); i += 2; continue } }
+				o = o substr(v, i, 1)
+			}
+			return o
+		}
+		function qv(l, k,    q, n, i, p) {
+			q = l; sub(/#.*$/, "", q); if (!index(q, "?")) return ""
+			sub(/^[^?]*\?/, "", q); n = split(q, p, "&")
+			for (i = 1; i <= n; i++) if (index(p[i], k "=") == 1) return pdec(substr(p[i], length(k) + 2))
+			return ""
+		}
+		# Состав группы (при повторе имени побеждает последняя строка, как и раньше)
+		function ids_of(gname,    nm, j, z, x, mp, ms, best, bs, cnt, sc, i, out) {
+			if (gname in CACHE) return CACHE[gname]
+			nm = split(GW[gname], W, " ")
+			split("", on)
+			for (j = 1; j <= nm; j++) {
+				split(W[j], z, "|"); x = z[1] "|" z[2] "|" z[3]; mp = z[4]; ms = tolower(z[5])
+				best = 0; bs = -1; cnt = 0
+				for (i = 1; i <= r; i++) {
+					if (lk[i] == "" || lk[i] != x || ar[i]) continue
+					if (mp != "" && pa[i] != "" && mp != pa[i]) continue
+					if (ms != "" && sa[i] != "" && ms != sa[i]) continue
+					cnt++; sc = ((mp != "" && mp == pa[i]) * 2 + (ms != "" && ms == sa[i])) * 2 + !gn[i]
+					if (sc > bs) { bs = sc; best = i }
+				}
+				if (best && (bs > 1 || cnt == 1)) on[best] = 1
+			}
+			out = ""
+			for (i = 1; i <= r; i++) if (on[i]) out = out (out == "" ? "" : ",") id[i]
+			CACHE[gname] = out
+			return out
+		}
+		BEGIN {
+			while ((getline l < G) > 0) { split(l, a, "\t"); GN[a[1]] = 1; GW[a[1]] = a[3]; ng++; GO[ng] = a[1] }
+			while ((getline l < M) > 0) { nb = split(l, b, "\t"); K[b[1]] = b[2] "|" tolower(b[3]) "|" b[4]; if (nb >= 6) { P[b[1]] = b[5]; SN[b[1]] = tolower(b[6]) } }
+			ln = 0; js = 0
+			while ((getline l < S) > 0) {
+				ln++; if (ln == 1 && l ~ /^[ \t]*[[{]/) js = 1
+				if (js || !(ln in K)) continue
+				pt = qv(l, "path"); if (pt == "") pt = qv(l, "serviceName"); sub(/\?.*$/, "", pt); gsub(/ /, "%20", pt); P[ln] = pt
+				sn = qv(l, "sni"); if (sn == "") sn = qv(l, "peer"); SN[ln] = tolower(sn)
+			}
+			close(S)
+		}
+		{
+			r++; id[r] = $1; lk[r] = ($9 in K) ? K[$9] : ""; pa[r] = P[$9]; sa[r] = SN[$9]
+			ar[r] = (index($5, "\342\254\207") || index($5, "\342\254\206")) ? 1 : 0
+			bn = $5; gn[r] = (($5 in GN) || (sub(/ \([0-9]+\)$/, "", bn) && (bn in GN))) ? 1 : 0
+		}
+		END { for (k = 1; k <= ng; k++) if (GO[k] != "") print GO[k] "\t" ids_of(GO[k]) }
+	' "$t" | while IFS="$(printf '\t')" read -r g ids; do
 		[ -n "$ids" ] || continue
 		printf '%s{"name":"%s","ids":[%s]}' "$sep" "$(esc "$g")" "$ids"
 		sep=","
-	done < "$ST_SUB_GRPS"
+	done
 	printf ']'
 }
 
@@ -53488,13 +53546,23 @@ return view.extend({
 		var probeAfterLoad = false;
 		var sortPing = false;
 		try { sortPing = localStorage.getItem('zm.steer.sort') === 'ping'; } catch (e) {}
+		/* Запрос статуса подписки. Не более одного запроса в полёте на секцию: повторные вызовы
+		   (переключение вкладок, перерисовка) не плодят параллельные backend.sh sub_status на роутере —
+		   они помечаются и выполняются одним догоняющим запросом. Ответ устаревшей секции отбрасывается,
+		   и блокировка не переносится на другую секцию. */
+		var subInFlight = 0, subPending = false, subErr = false;
 		function loadSub() {
 			if (data.blocker) return;
-			subLoading = true;
+			if (subInFlight && subInFlight === secGen) { subPending = true; return; }
 			var g = secGen;
+			subInFlight = g;
+			subLoading = true;
+			function next() { if (subPending) { subPending = false; loadSub(); } }
 			stA('sub_status', '').then(function(res) {
-				if (g !== secGen) return;
+				if (subInFlight === g) subInFlight = 0;
+				if (g !== secGen) return next();
 				subLoading = false;
+				subErr = !!(res && res.error);
 				if (probeAfterLoad && res && !res.error) {
 					probeAfterLoad = false;
 					if (res.has && res.ext && res.list && (res.list.nodes || []).length) setTimeout(function() { lat = {}; probeAll(); }, 300);
@@ -53506,7 +53574,13 @@ return view.extend({
 					if (old !== now) lat = {};
 				}
 				renderSub();
-			}).catch(function() { if (g !== secGen) return; subLoading = false; renderSub(); });
+				next();
+			}).catch(function() {
+				if (subInFlight === g) subInFlight = 0;
+				if (g !== secGen) return next();
+				subLoading = false; subErr = true; renderSub();
+				next();
+			});
 		}
 
 		function subAct(action, arg, toastText) {
@@ -53758,7 +53832,7 @@ return view.extend({
 			subCard.style.display = show ? '' : 'none';
 			if (!show) return;
 			subCard.appendChild(E('h3', {}, 'VPN: подписка или свои серверы'));
-			if (!subData) { subCard.appendChild(E('p', { 'class': 'zm-hint' }, subLoading ? 'Загружаем…' : 'Нет данных')); return; }
+			if (!subData) { subCard.appendChild(E('p', { 'class': 'zm-hint' }, subLoading ? 'Загружаем…' : (subErr ? 'Не удалось получить данные подписки: роутер отвечает слишком долго или занят. Откройте вкладку ещё раз.' : 'Нет данных'))); return; }
 
 			if (!subData.has) {
 				subCard.appendChild(E('p', { 'class': 'zm-hint' }, (isMain() ? 'Выбранные сервисы пойдут через ваш VPN.' : 'Сервисы секции «' + secName(secCur) + '» пойдут через свой VPN — отдельный от других секций.') + ' Вставьте ссылку на подписку или ссылки на серверы — VLESS, Hysteria2, Trojan, Shadowsocks, VMess, SOCKS или HTTP, по одной на строку.'));
