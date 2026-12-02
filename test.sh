@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.299
+# Version: 5.499
 ZM_VERSION_EOF
 set -e
 
@@ -51262,12 +51262,16 @@ function plural(n, one, few, many) {
 
 var DOHN = { cloudflare: 'Cloudflare', google: 'Google', quad9: 'Quad9 · Защита от угроз', xbox: 'XBOX', comss: 'Comss', dnsai: 'DNS-AI', bezmezhau: 'Bezmezhau', yandex: 'Яндекс', yandex_family: 'Яндекс · Семейный фильтр', yandex_safe: 'Яндекс · Защита от угроз', cloudflare_sec: 'Cloudflare · Защита от угроз', cloudflare_fam: 'Cloudflare · Семейный фильтр', quad9_open: 'Quad9 · Без фильтрации', controld_sec: 'Control D · Защита от угроз', controld_fam: 'Control D · Семейный фильтр', dns4eu_sec: 'DNS4EU · Защита от угроз', dns4eu_fam: 'DNS4EU · Семейный фильтр', geohide_eu: 'GeoHide EU', geohide_us: 'GeoHide US', malw: 'MALW', webshift: 'WebShift', dagami: 'Dagami', magicdns: 'MagicDNS', tamaev: 'tamaev-gifts.xyz', zombiez: 'zombiez.ru', wlrus: 'wlrus.cfd', magicinfo: 'magicinfo.art', quicbest: 'quic.best', controld: 'Control D', dns4eu: 'DNS4EU', multi: 'несколько серверов', other: 'свой сервер' };
 
+// Сравнение версий ядра. Приводим так же, как бэкенд (_st_ver_lt): «v2.2.6», «2.2.6-rc1», «2.2.6+build».
+function verNum(s) {
+	s = String(s == null ? '' : s).replace(/\s+/g, '').replace(/^[vV]/, '').split(/[-+_~]/)[0];
+	var p = s.split('.'), r = [];
+	for (var i = 0; i < 3; i++) r.push(parseInt(p[i], 10) || 0);
+	return r;
+}
 function verLt(a, b) {
-	var x = String(a).split('.'), y = String(b).split('.');
-	for (var i = 0; i < 3; i++) {
-		var p = parseInt(x[i], 10) || 0, q = parseInt(y[i], 10) || 0;
-		if (p !== q) return p < q;
-	}
+	var x = verNum(a), y = verNum(b);
+	for (var i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i];
 	return false;
 }
 
@@ -52051,7 +52055,9 @@ return view.extend({
 				? 'Торрент-клиенты идут мимо туннелей, через провайдера — даже на устройстве «целиком через Steer» и если раздача попала в список сервиса. Остальной трафик — как настроено.'
 				: tor === 'block'
 				? 'Торрент-клиентам туннели закрыты: соединение сразу отклоняется, и клиент ищет другой путь или пира. Напрямую торренты тоже не идут, если устройство целиком в туннеле.'
-				: 'Торренты идут туда же, куда весь трафик правила. Продавцы VPN блокируют подписку за торренты через их серверы — если устройство целиком в туннеле, выберите «Напрямую».') + need));
+				: 'Торренты идут туда же, куда весь трафик правила. Продавцы VPN блокируют подписку за торренты через их серверы — если устройство целиком в туннеле, выберите «Напрямую».')
+				+ (tor === 'allow' ? '' : ' Ядро узнаёт их по признакам трафика — рукопожатие BitTorrent, uTP, DHT, трекеры: шифрованный обмен без этих признаков может остаться незамеченным.')
+				+ need));
 			var qb = data.quic === 'block';
 			setCard.appendChild(seg('QUIC в туннелях', [
 				[ !qb, 'Разрешить', function() { if (v21) act('quic', 'allow', 'QUIC в туннелях разрешён'); } ],
@@ -54850,7 +54856,7 @@ return view.extend({
 				flowEl.innerHTML = '';
 				if (!s || s.error || !s.steer_installed || !FLOW_TXT[s.flow_mode] || s.steer_offload_fix || s.steer_offload_off || s.fw4_tpl === false) return;
 				if (!document.body.classList.contains('zmw-body')) flowEl.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, [
-					E('span', {}, 'Включён Flow Offloading (' + FLOW_TXT[s.flow_mode] + '), а поправка для Steer ' + (s.steer_offload_off ? 'отключена' : 'не применена') + ' — трафик секций Steer по кабелю может не идти.'),
+					E('span', {}, 'Включён Flow Offloading (' + FLOW_TXT[s.flow_mode] + '), а поправка для Steer ' + (s.steer_offload_off ? 'отключена' : 'не применена') + ' — трафик секций Steer по кабелю может не идти.' + (data.torrent && data.torrent !== 'allow' ? ' Пока поправка не применена, режим «' + (data.torrent === 'block' ? 'Не пускать' : 'Напрямую') + '» для торрентов может не сработать.' : '')),
 					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': flowApply }, 'Применить поправку')
 				]));
 				if (!ask) return;
