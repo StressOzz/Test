@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.499
+# Version: 5.105
 ZM_VERSION_EOF
 set -e
 
@@ -2143,15 +2143,45 @@ _zram_on() { grep -q '^/dev/zram' /proc/swaps 2>/dev/null; }
 
 _zm_job_skip() { case "$1" in versions|sysinfo|*_download|fk-guard) return 0 ;; esac; return 1; }
 
+# Перезапуск rpcd обрывает все сессии LuCI — человека выбрасывает на экран входа.
+# Поэтому сторож сначала даёт демону больше времени и просто перечитывает плагины
+# (reload сессии не трогает), а restart делает только когда без него нельзя:
+# демона нет вовсе или плагин панели не зарегистрировался после двух reload.
 _zm_rpcd_kick() {
-	local i=0
+	local i=0 bak retry=""
+	[ "${2:-}" = restart ] && retry=1
 	/etc/init.d/rpcd reload >/dev/null 2>&1
-	while [ "$i" -lt 8 ]; do
+	while [ "$i" -lt 12 ]; do
 		sleep 1; i=$((i + 1))
-		if [ -n "$1" ]; then eval "$1" >/dev/null 2>&1 && return 0
+		if [ -n "${1:-}" ]; then eval "$1" >/dev/null 2>&1 && return 0
 		else ubus -t 3 list zapret-manager >/dev/null 2>&1 && return 0; fi
 	done
-	/etc/init.d/rpcd restart >/dev/null 2>&1
+	/etc/init.d/rpcd reload >/dev/null 2>&1
+	sleep 2
+	if [ -n "${1:-}" ]; then eval "$1" >/dev/null 2>&1 && return 0
+	else ubus -t 3 list zapret-manager >/dev/null 2>&1 && return 0; fi
+	if [ -n "$retry" ] && pidof rpcd >/dev/null 2>&1; then
+		# Плагин так и не поднялся: reload не помог, нужен restart.
+		# Файлы сессий сохраняем в /tmp и возвращаем на место — вход в LuCI остаётся.
+		bak="/tmp/zm-sessions.$$"
+		rm -rf "$bak"
+		[ -d /var/run/rpcd/sessions ] && cp -a /var/run/rpcd/sessions "$bak" 2>/dev/null
+		logger -t zapret-manager "rpcd: перезапуск с сохранением сессий"
+		/etc/init.d/rpcd restart >/dev/null 2>&1
+		sleep 2
+		if [ -d "$bak" ]; then
+			mkdir -p /var/run/rpcd/sessions
+			cp -a "$bak/." /var/run/rpcd/sessions/ 2>/dev/null
+			rm -rf "$bak"
+		fi
+	elif ! pidof rpcd >/dev/null 2>&1; then
+		logger -t zapret-manager "rpcd не запущен — поднимаем"
+		/etc/init.d/rpcd restart >/dev/null 2>&1
+		sleep 2
+	fi
+	if [ -n "${1:-}" ]; then eval "$1" >/dev/null 2>&1 && return 0
+	else ubus -t 3 list zapret-manager >/dev/null 2>&1 && return 0; fi
+	logger -t zapret-manager "rpcd отвечает медленно — перезапуск не делаем, вход в LuCI сохранён"
 	return 1
 }
 
@@ -2608,13 +2638,27 @@ Z2_IDX_TTL=21600
 
 _z2_repo_url() { if [ "$PKG" = apk ]; then printf '%s\n' "$Z2_REPO_NEW"; else printf '%s\n' "$Z2_REPO_OLD"; fi; }
 
+_z2_idx_sane() {
+	# листинг каталога — это веб-страница; проверяем, что пришёл именно индекс
+	# пакетов, а не заглушка/страница ошибки
+	[ -s "$1" ] || return 1
+	grep -qiE 'href="[^"]+\.(apk|ipk)"' "$1" 2>/dev/null || return 1
+	! grep -qiE '<title>[^<]*(40[0-9]|50[0-9]|not found|forbidden|error)' "$1" 2>/dev/null
+}
+
 _z2_index() {
 	local idx="$JOBS_DIR/z2.index" ts="$JOBS_DIR/z2.index.ts" now age=999999999
+	local any="$ZM_FETCH_ANY" rc=1
 	mkdir -p "$JOBS_DIR" 2>/dev/null
 	now="$(date +%s)"
 	[ -s "$ts" ] && age=$(( now - $(sed -n '1p' "$ts" 2>/dev/null || echo 0) ))
 	if [ -s "$idx" ] && [ "$age" -lt "$Z2_IDX_TTL" ] 2>/dev/null; then cat "$idx"; return 0; fi
-	if _zm_fetch "$(_z2_repo_url)" "$idx.zm" 20 && _zm_dl_sane "$idx.zm"; then
+	# ZM_FETCH_ANY=1 обязателен: ответ — HTML-листинг, иначе загрузчик считает
+	# его «страницей вместо файла» и версия не определяется никогда
+	ZM_FETCH_ANY=1
+	_zm_fetch "$(_z2_repo_url)" "$idx.zm" 20 && _z2_idx_sane "$idx.zm" && rc=0
+	ZM_FETCH_ANY="$any"
+	if [ "$rc" = 0 ]; then
 		mv -f "$idx.zm" "$idx" && printf '%s\n' "$now" > "$ts"
 		cat "$idx"; return 0
 	fi
@@ -2623,18 +2667,42 @@ _z2_index() {
 	return 1
 }
 
-_z2_idx_ver() {
-	local f="$1" n
-	case "$PKG" in
-		apk)
-			n="$(_z2_index 2>/dev/null | tr '<' '\n' | sed -n "s/.*href=\"\($f-[0-9][^\"]*\.apk\)\".*/\1/p" | head -n1)"
-			n="${n#"$f"-}"
-			printf '%s' "${n%.apk}" ;;
-		*)
-			n="$(_z2_index 2>/dev/null | tr '<' '\n' | sed -n "s/.*href=\"\(${f}_[0-9][^\"]*\.ipk\)\".*/\1/p" | head -n1)"
-			n="${n#"$f"_}"
-			printf '%s' "${n%%_*}" ;;
+# имя файла -> версия ("zapret2-1.0.8-r1.apk) -> 1.0.8-r1", "zapret2_1.0.8-r1_aarch64....ipk" -> 1.0.8-r1")
+_z2_name_ver() {
+	local n="$1" f="$2" k="$3" v
+	case "$k" in
+		apk) v="${n#"$f"-}"; v="${v%.apk}" ;;
+		*)   v="${n#"$f"_}"; v="${v%%_*}" ;;
 	esac
+	[ -n "$v" ] && printf '%s' "$v"
+}
+
+# из индекса (stdin) выбрать файл НАИБОЛЬШЕЙ версии пакета $1 (apk|ipk — $2)
+_z2_idx_pick() {
+	local f="$1" k="$2" all n v max="" best=""
+	case "$k" in
+		apk) all="$(sed -n "s/.*href=\"\($f-[0-9][^\"]*\.apk\)\".*/\1/p")" ;;
+		*)   all="$(sed -n "s/.*href=\"\($f_[0-9][^\"]*\.ipk\)\".*/\1/p")" ;;
+	esac
+	[ -n "$all" ] || return 0
+	while IFS= read -r n; do
+		[ -n "$n" ] || continue
+		v="$(_z2_name_ver "$n" "$f" "$k")"
+		[ -n "$v" ] || continue
+		if [ -z "$max" ] || _z2_newer "$max" "$v"; then max="$v"; best="$n"; fi
+	done <<ZMEOF
+$all
+ZMEOF
+	[ -n "$best" ] && printf '%s' "$best"
+	return 0
+}
+
+_z2_idx_ver() {
+	local f="$1" k n
+	case "$PKG" in apk) k=apk ;; *) k=ipk ;; esac
+	n="$(_z2_index 2>/dev/null | _z2_idx_pick "$f" "$k")"
+	[ -n "$n" ] && _z2_name_ver "$n" "$f" "$k"
+	return 0
 }
 
 # "1.0.7-r2" -> "1.0.7.2": ревизия учитывается как ещё одно число
@@ -2676,10 +2744,11 @@ _z2_latest() {
 	return 0
 }
 
-# Фоновая проверка, если версия ещё ни разу не записана (не чаще раза в 30 минут)
+# Фоновая проверка: если версии ещё нет или кэш старше Z2_IDX_TTL
+# (не чаще раза в 30 минут)
 _z2_kick() {
-	local m="$JOBS_DIR/z2.kick"
-	[ -s "$ZM_STATE_DIR/z2.latest" ] && return 0
+	local m="$JOBS_DIR/z2.kick" c="$ZM_STATE_DIR/z2.latest"
+	if [ -s "$c" ] && [ -z "$(find "$c" -mmin +$((Z2_IDX_TTL / 60)) 2>/dev/null)" ]; then return 0; fi
 	[ -n "$(find "$m" -mmin -30 2>/dev/null)" ] && return 0
 	mkdir -p "$JOBS_DIR" 2>/dev/null; : > "$m" 2>/dev/null
 	( sleep 2; _z2_latest >/dev/null 2>&1 ) >/dev/null 2>&1 </dev/null &
@@ -5975,6 +6044,7 @@ _doh_provider_of() {
 		https://dns.wlrus.cfd/*) echo wlrus ;;
 		https://api.magicinfo.art/*) echo magicinfo ;;
 		https://w.quic.best/*) echo quicbest ;;
+		https://pereval.portbuddy.tech/*) echo pereval ;;
 		https://freedns.controld.com/p0) echo controld ;;
 		https://freedns.controld.com/p1) echo controld_sec ;;
 		https://freedns.controld.com/family) echo controld_fam ;;
@@ -6100,6 +6170,7 @@ _doh_url_of() {
 		wlrus)        echo "https://dns.wlrus.cfd/dns-query" ;;
 		magicinfo)    echo "https://api.magicinfo.art/dns-query" ;;
 		quicbest)     echo "https://w.quic.best/dns-query" ;;
+		pereval)      echo "https://pereval.portbuddy.tech/dns-query" ;;
 		controld)      echo "https://freedns.controld.com/p0" ;;
 		controld_sec)  echo "https://freedns.controld.com/p1" ;;
 		controld_fam)  echo "https://freedns.controld.com/family" ;;
@@ -6132,6 +6203,7 @@ _doh_name() {
 		yandex) echo "Яндекс" ;; yandex_family) echo "Яндекс · Семейный фильтр" ;; yandex_safe) echo "Яндекс · Защита от угроз" ;; geohide_eu) echo "GeoHide EU" ;;
 		geohide_us) echo "GeoHide US" ;; malw) echo MALW ;; webshift) echo WebShift ;; dagami) echo Dagami ;; magicdns) echo MagicDNS ;;
 		tamaev) echo tamaev-gifts.xyz ;; zombiez) echo zombiez.ru ;; wlrus) echo wlrus.cfd ;; magicinfo) echo magicinfo.art ;; quicbest) echo quic.best ;;
+		pereval) echo Pereval ;;
 		controld) echo "Control D" ;; dns4eu) echo DNS4EU ;;
 		https://*) _doh_own_title "$1" | grep . || printf '%s' "$1" | sed 's#^https://\([^/]*\).*#\1#' ;; *) echo "$1" ;;
 	esac
@@ -8887,7 +8959,7 @@ _tsc_vnum() { printf '%s' "$1" | sed 's/-r[0-9]*$//; s/[^0-9.].*$//'; }
 _st_lan_devs() {
 	local out d i outd
 	out="$(_zm_lan_devs)"
-	if [ -f "$TSC_ON" ]; then case " $out " in *" $TSC_DEV "*) ;; *) out="$out $TSC_DEV" ;; esac; fi
+	if [ -f "$TSC_ON" ] || [ -d "/sys/class/net/$TSC_DEV" ]; then case " $out " in *" $TSC_DEV "*) ;; *) out="$out $TSC_DEV" ;; esac; fi
 	outd=" $(_st_out_tun_devs | tr '\n' ' ') "
 	for d in $(_st_lan_extra); do
 		case "$outd" in *" $d "*) continue ;; esac
@@ -17986,6 +18058,12 @@ jobs_cancel() {
 	printf '{"ok":true,"stopped":[%s]}\n' "$list"
 }
 
+# Проверка «rpcd жив» с повторами: одна заминка на слабом роутере
+# ещё не повод считать демон зависшим и трогать сессии.
+_rpcd_sess_probe() {
+	ubus -t 15 call session access '{"ubus_rpc_session":"00000000000000000000000000000000","scope":"ubus","object":"session","function":"access"}' >/dev/null 2>&1
+}
+
 rpcd_watch() {
 	local rc mark="/tmp/zm-rpcd-slow"
 	if ! pidof rpcd >/dev/null 2>&1; then
@@ -17994,6 +18072,10 @@ rpcd_watch() {
 		return 0
 	fi
 	if ! ubus -t 5 list session >/dev/null 2>&1; then
+		sleep 2
+		ubus -t 10 list session >/dev/null 2>&1 && { rm -f "$mark"; _rpcd_plugin_watch; return 0; }
+		sleep 2
+		ubus -t 10 list session >/dev/null 2>&1 && { rm -f "$mark"; _rpcd_plugin_watch; return 0; }
 		if [ -n "$(find "$mark" -mmin -5 2>/dev/null)" ]; then
 			logger -t zapret-manager "rpcd не отвечает второй раз подряд — перезапускаем"
 			rm -f "$mark"
@@ -18001,8 +18083,12 @@ rpcd_watch() {
 		else touch "$mark"; fi
 		return 0
 	fi
-	ubus -t 15 call session access '{"ubus_rpc_session":"00000000000000000000000000000000","scope":"ubus","object":"session","function":"access"}' >/dev/null 2>&1
+	_rpcd_sess_probe
 	rc=$?
+	# Одна заминка — ещё не повод: на слабом роутере rpcd может быть занят
+	# долгим запросом панели. Даём ему ещё два подхода.
+	if [ "$rc" = 7 ]; then sleep 2; _rpcd_sess_probe; rc=$?; fi
+	if [ "$rc" = 7 ]; then sleep 3; _rpcd_sess_probe; rc=$?; fi
 	if [ "$rc" = 7 ]; then
 		if [ -n "$(find "$mark" -mmin -5 2>/dev/null)" ]; then
 			logger -t zapret-manager "rpcd завис второй раз подряд — перезапускаем, чтобы вернуть вход в LuCI"
@@ -18038,7 +18124,7 @@ _rpcd_plugin_watch() {
 		echo "$sig.m" > "$stamp"
 		logger -t zapret-manager "rpcd держит старый список методов панели — перечитываем плагины rpcd"
 	fi
-	_zm_rpcd_kick '_rpcd_plugin_state /usr/libexec/rpcd/zapret-manager'
+	_zm_rpcd_kick '_rpcd_plugin_state /usr/libexec/rpcd/zapret-manager' restart
 	return 0
 }
 
@@ -19566,6 +19652,30 @@ _tsc_ver() {
 
 _tsc_json() { _tsc_api status || _zm_tmo 8 tailscale status --json 2>/dev/null; }
 
+# Пиры Tailscale и сколько из них уже в правилах Steer — по кэшу вкладки
+# «Устройства». Сам tailscaled здесь не дёргаем: статус спрашивают часто.
+_tsc_steer_peers() {
+	local tab now t n=0 m=0 f ip
+	tab="$(printf '\t')"
+	[ -s "$ST_DIR/ts.peers" ] || { echo "0 0"; return 0; }
+	now="$(date +%s 2>/dev/null)"; [ -n "$now" ] || now=0
+	read -r t < "$ST_DIR/ts.peers.age" 2>/dev/null
+	case "$t" in ''|*[!0-9]*) t=0 ;; esac
+	[ "$((now - t))" -lt 300 ] || { echo "0 0"; return 0; }
+	while IFS="$tab" read -r ip _ _ _; do
+		case "$ip" in
+			100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) ;;
+			*) continue ;;
+		esac
+		n=$((n + 1))
+		for f in "$ST_DIR/devices" "$ST_DIR"/sec/*/devices; do
+			[ -s "$f" ] || continue
+			awk -F'\t' -v k="$ip" '$2 == k { e = 1 } END { exit !e }' "$f" && { m=$((m + 1)); break; }
+		done
+	done < "$ST_DIR/ts.peers"
+	echo "${n:-0} ${m:-0}"
+}
+
 _tsc_free_kb() { df -k /overlay 2>/dev/null | awk 'NR == 2 { print $4; exit }'; }
 
 _tsc_port() { local p; p="$(uci -q get tailscale.settings.port)"; case "$p" in ''|*[!0-9]*) echo 41641 ;; *) echo "$p" ;; esac; }
@@ -20340,6 +20450,10 @@ tsc_status() {
 	printf '"luci_app":%s,"latest":"%s","newer":%s,"source":"%s",' "$(_tsc_luci_app && echo true || echo false)" "$(esc "$(_tsc_vnum "$lat")")" \
 		"$([ -n "$lat" ] && [ -n "$vcur" ] && _st_ver_lt "$vcur" "$(_tsc_vnum "$lat")" && echo true || echo false)" "$(esc "$(cat "$TSC_SRC" 2>/dev/null)")"
 	printf '"server":"%s","server_kind":"%s","admin":"%s","has_key":%s,' "$(esc "$(_tsc_srv)")" "$(_tsc_kind)" "$(esc "$(_tsc_admin)")" "$([ -s "$TSC_KEY" ] && echo true || echo false)"
+	local pc
+	pc="$(_tsc_steer_peers 2>/dev/null)"
+	[ -n "$pc" ] || pc="0 0"
+	printf '"peers":%s,"peers_steer":%s,' "${pc%% *}" "${pc##* }"
 	printf '"stopped":%s,' "$([ -f "$TSC_STOP" ] && echo true || echo false)"
 	printf '"stgws":%s,"tg_rules":%s,"zapret":%s,"zapret_inst":%s,"steer":%s,"steer_inst":%s,"steer_dns":"%s","free_kb":%s,"need_kb":%s,"job":%s}\n' \
 		"$tg" "${tgr:-0}" "$zr" "$([ -f /etc/init.d/zapret ] && echo true || echo false)" "$st_on" "$(_st_installed && echo true || echo false)" "$(esc "$(_st_dnsmode 2>/dev/null)")" "${free:-0}" "$TSC_NEED_KB" \
@@ -20873,11 +20987,11 @@ _do_install_zapret2_core() {
 
 	local main_file luci_file
 	if [ "$PKG" = "apk" ]; then
-		main_file=$(grep -oE 'zapret2-[0-9][^"]*\.apk' index.html | head -n1)
-		luci_file=$(grep -oE 'luci-app-zapret2-[0-9][^"]*\.apk' index.html | head -n1)
+		main_file=$(_z2_idx_pick zapret2 apk < index.html)
+		luci_file=$(_z2_idx_pick luci-app-zapret2 apk < index.html)
 	else
-		main_file=$(grep -oE 'zapret2_[0-9][^"]*_aarch64_cortex-a53\.ipk' index.html | head -n1)
-		luci_file=$(grep -oE 'luci-app-zapret2_[0-9][^"]*_all\.ipk' index.html | head -n1)
+		main_file=$(_z2_idx_pick zapret2 ipk < index.html)
+		luci_file=$(_z2_idx_pick luci-app-zapret2 ipk < index.html)
 	fi
 	[ -z "$main_file" ] && { echo "ОШИБКА: пакет zapret2 не найден в репозитории"; return 1; }
 
@@ -29352,6 +29466,9 @@ _stl_tun_json() {
 _stl_vpn_outs() {
 	local tab k p b c d n o="" m="" v6=',"ipv6":"off"'
 	[ -n "$ZM_STL_NOV6T" ] && v6=""
+	# Список протоколов подписки обычно приходит из backend.sh. Если его нет (источник
+	# подтянули отдельно), не отбрасываем все tun-строки разом — этим правилам не на чем держаться.
+	[ -n "$STL_VPN_PROTOS" ] || STL_VPN_PROTOS="vless hysteria2 trojan shadowsocks socks http vmess"
 	tab="$(printf '\t')"
 	n="$(grep -c "^tun$tab" "$1")"
 	while IFS="$tab" read -r k p b c; do
@@ -29508,7 +29625,8 @@ _stl_spec() {
 				dvs="$dvs $b"
 				_stl_client "$b"
 				[ "$a" = byp ] || xc="$xc $STL_CID"
-				drules="$drules${drules:+,}{\"name\":$(_stl_js "$(_stl_ident "${a}_$b")"),\"for\":[\"$STL_CID\"],\"to\":\"all\",\"out\":\"$dout\",\"scope\":\"device\"$([ "$a" = byp ] || _stl_tq "" "$dout")}" ;;
+				[ "$a" = byp ] || _stl_devdns "" "$dout"
+				drules="$drules${drules:+,}{\"name\":$(_stl_js "$(_stl_ident "${a}_$b")"),\"for\":[\"$STL_CID\"],\"to\":\"all\",\"out\":\"$dout\",\"scope\":\"device\"$STL_DDN$([ "$a" = byp ] || _stl_tq "" "$dout")}" ;;
 			sdev)
 				[ "$b" = all ] || continue
 				dout=""; for t in $so; do [ "${t%%:*}" = "$a" ] && dout="${t#*:}"; done
@@ -29518,7 +29636,8 @@ _stl_spec() {
 				dvs="$dvs $c"
 				_stl_client "$c"
 				xc="$xc $STL_CID"
-				drules="$drules${drules:+,}{\"name\":$(_stl_js "$(_stl_ident "${a}_all_$c")"),\"for\":[\"$STL_CID\"],\"to\":\"all\",\"out\":\"$dout\",\"scope\":\"device\"$(_stl_tq "" "$dout")}" ;;
+				_stl_devdns "$a" "$dout"
+				drules="$drules${drules:+,}{\"name\":$(_stl_js "$(_stl_ident "${a}_all_$c")"),\"for\":[\"$STL_CID\"],\"to\":\"all\",\"out\":\"$dout\",\"scope\":\"device\"$STL_DDN$(_stl_tq "" "$dout")}" ;;
 		esac
 	done < "$mf"
 	_stl_rule
@@ -30017,8 +30136,240 @@ _st_devs_fit() {
 	[ "$have" = "$want" ]
 }
 
+# ---- Устройства Tailscale ------------------------------------------------------
+# Список пиров берём у tailscaled и держим в кэше: вкладка обновляется часто, а
+# сокет на каждый запрос дёргать незачем.
+ST_TS_CACHE="$ST_DIR/ts.peers"
+ST_TS_AGE="$ST_DIR/ts.peers.age"
+ST_TS_STATE="$ST_DIR/ts.state"
+ST_TS_GRACE="$ST_DIR/ts.grace"
+ST_TS_TTL=60
+# Пока tailscaled молчит, не дёргаем его на каждый запрос: вкладка устройств и
+# применение правил спрашивают список часто, а каждый висящий вызов — 10 секунд.
+ST_TS_ERR="$ST_DIR/ts.peers.err"
+ST_TS_ERR_TTL=300
+# Сколько держим правило устройства, которое в сети есть, но давно офлайн:
+# телефон в кармане или выключенный ноутбук — это не «призрак».
+ST_TS_OFF="$ST_DIR/ts.offline"
+
+_st_ts_bin() {
+	local b
+	b="$(command -v tailscale 2>/dev/null)"
+	[ -n "$b" ] || { [ -x /usr/sbin/tailscale ] && b=/usr/sbin/tailscale; }
+	[ -n "$b" ] || return 1
+	printf '%s' "$b"
+}
+
+# адрес из диапазона Tailscale 100.64.0.0/10
+_st_ts_ip() {
+	case "$1" in
+		100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+	esac
+	return 1
+}
+
+# сколько устройство может не выходить на связь, прежде чем убрать его из правил
+_st_ts_grace() {
+	local g
+	g="$(cat "$ST_TS_GRACE" 2>/dev/null)"
+	case "$g" in ''|*[!0-9]*) g=900 ;; esac
+	[ "$g" -ge 60 ] && [ "$g" -le 86400 ] 2>/dev/null || g=900
+	printf '%s' "$g"
+}
+
+# сколько держать правило устройства, которое в сети Tailscale есть, но давно офлайн.
+# По умолчанию неделя: спящий телефон не должен терять правила к утру.
+_st_ts_off_ttl() {
+	local o
+	o="$(cat "$ST_TS_OFF" 2>/dev/null)"
+	case "$o" in ''|*[!0-9]*) o=604800 ;; esac
+	[ "$o" -ge 300 ] && [ "$o" -le 2592000 ] 2>/dev/null || o=604800
+	printf '%s' "$o"
+}
+
+# ip \t имя \t система \t online|offline
+# Последний удачный список пиров — для интерфейса. tailscaled молчит, но вкладка лучше
+# покажет прошлое состояние, чем пустую таблицу. Код возврата остаётся 1, поэтому
+# _st_ts_sync по-прежнему ничего не трогает.
+_st_ts_stale() {
+	[ -s "$ST_TS_CACHE" ] || return 0
+	cat "$ST_TS_CACHE"
+}
+
+_st_ts_peers() {
+	local b now t age=999999 raw sf=0 rc=0
+	b="$(_st_ts_bin)" || return 1
+	now="$(date +%s 2>/dev/null)"; [ -n "$now" ] || now=0
+	if [ -s "$ST_TS_CACHE" ] && [ -s "$ST_TS_AGE" ]; then
+		read -r t < "$ST_TS_AGE"
+		case "$t" in ''|*[!0-9]*) t=0 ;; esac
+		age=$((now - t))
+		# Часы могли уйти назад (роутер без RTC после перезагрузки): тогда age < 0
+		# и «свежий» кэш залип бы навсегда. Отрицательный возраст — просрочен.
+		if [ "$age" -ge 0 ] && [ "$age" -lt "$ST_TS_TTL" ]; then cat "$ST_TS_CACHE"; return 0; fi
+	fi
+	# недавно уже не получилось — не тратим ещё десять секунд на тот же висяк
+	if [ -s "$ST_TS_ERR" ]; then
+		read -r t < "$ST_TS_ERR"
+		case "$t" in ''|*[!0-9]*) t=0 ;; esac
+		[ "$((now - t))" -lt "$ST_TS_ERR_TTL" ] && { _st_ts_stale; return 1; }
+	fi
+	raw="$(_zm_tmo 10 "$b" status --peers 2>/dev/null)"; rc=$?
+	# 124 — это сработавший таймаут: tailscaled висит, второй такой же вызов не нужен.
+	# Любой другой отказ (старая сборка не знает --peers) — повод попробовать без флага.
+	if [ "$rc" = 124 ]; then
+		printf '%s\n' "$now" > "$ST_TS_ERR" 2>/dev/null
+		_st_ts_stale
+		return 1
+	fi
+	if [ "$rc" != 0 ] || ! printf '%s\n' "$raw" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[[:space:]]'; then
+		# версии без --peers: полный список, но первая строка — сам роутер
+		sf=1
+		raw="$(_zm_tmo 10 "$b" status 2>/dev/null)"; rc=$?
+		if [ "$rc" = 124 ] || ! printf '%s\n' "$raw" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[[:space:]]'; then
+			printf '%s\n' "$now" > "$ST_TS_ERR" 2>/dev/null
+			_st_ts_stale
+			return 1
+		fi
+	fi
+	mkdir -p "$ST_DIR" 2>/dev/null
+	printf '%s\n' "$raw" | awk -v sf="$sf" '
+		/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[[:space:]]/ {
+			if (sf && !seen) { seen = 1; next }
+			# Колонки разделены пробелами переменной ширины, а имя может содержать пробел
+			# (например, «iPhone 12 Pro»). Владелец (адрес с @) — единственное надёжное поле-якорь:
+			# левее — имя, сразу за ним — ОС, дальше — статус.
+			ow = 0
+			for (i = 3; i <= NF; i++) if ($i ~ /@/ || $i ~ /^tag:/) { ow = i; break }
+			if (ow) { nm = $2; for (i = 3; i < ow; i++) nm = nm " " $i; os = $(ow + 1); so = ow + 2 }
+			else { nm = $2; os = $4; so = 5 }
+			if (nm == "" || nm == "-") nm = $1
+			if (os == "-" || os ~ /^offline/) os = ""
+			# Статус — всё, что правее ОС. Старые сборки печатают просто "offline",
+			# новые — "offline, last seen 2h ago": ловим слово offline с любой пунктуацией.
+			off = 0
+			for (i = so; i <= NF; i++) if ($i ~ /^offline[,;]?$/) off = 1
+			if (!off && $4 ~ /^offline[,;]?$/) off = 1
+			printf "%s\t%s\t%s\t%s\n", $1, nm, os, (off ? "offline" : "online")
+		}' > "$ST_TS_CACHE.$$" 2>/dev/null
+	[ -f "$ST_TS_CACHE.$$" ] || return 1
+	mv -f "$ST_TS_CACHE.$$" "$ST_TS_CACHE"
+	rm -f "$ST_TS_ERR" 2>/dev/null
+	printf '%s\n' "$now" > "$ST_TS_AGE"
+	cat "$ST_TS_CACHE"
+}
+
+_st_ts_last() {
+	[ -s "$ST_TS_STATE" ] || return 0
+	awk -F'\t' -v k="$1" '$1 == k { print $2; exit }' "$ST_TS_STATE" 2>/dev/null
+}
+
+# вычеркнуть устройство из таблицы (строки «режим \t ключ \t имя»)
+_st_ts_del() {
+	local f="$1" k="$2" t="$1.zmts.$$"
+	# Строку печатаем как есть: имя устройства может содержать пробелы, а
+	# print $1, $2, $3 обрезал бы всё, что правее ключа.
+	awk -F'\t' -v k="$k" '$2 != k { print }' "$f" > "$t" 2>/dev/null || { rm -f "$t"; return 1; }
+	if [ -s "$t" ]; then mv -f "$t" "$f"; else rm -f "$t" "$f"; fi
+	return 0
+}
+
+# Убираем из правил устройства, которых нет в сети дольше грейс-периода.
+# Без свежего ответа tailscaled ничего не трогаем — иначе выключенный или
+# разлогиненный Tailscale вычистил бы все правила разом.
+_st_ts_sync() {
+	local tab now g og f k last on lst ttl tmp="$ST_DIR/ts.sync.$$"
+	tab="$(printf '\t')"
+	_st_ts_peers > "$tmp.peers" 2>/dev/null || { rm -f "$tmp.peers"; return 0; }
+	[ -s "$tmp.peers" ] || { rm -f "$tmp.peers"; return 0; }
+	now="$(date +%s 2>/dev/null)"; [ -n "$now" ] || { rm -f "$tmp.peers"; return 0; }
+	g="$(_st_ts_grace)"
+	og="$(_st_ts_off_ttl)"
+	: > "$tmp.state"
+	while IFS="$tab" read -r k _ _ on; do
+		[ -n "$k" ] || continue
+		_st_ts_ip "$k" || continue
+		last="$(_st_ts_last "$k")"
+		[ "$on" = online ] && last="$now"
+		[ -n "$last" ] || last="$now"
+		printf '%s\t%s\t%s\t1\n' "$k" "$last" "$([ "$on" = online ] && echo 1 || echo 0)" >> "$tmp.state"
+	done < "$tmp.peers"
+	# отметки для устройств, которых сейчас нет среди пиров, переносим как есть
+	for f in "$ST_DEVS" "$ST_SEC_DIR"/*/devices; do
+		[ -s "$f" ] || continue
+		cut -f2 "$f" 2>/dev/null | sort -u | while IFS= read -r k; do
+			_st_ts_ip "$k" || continue
+			[ -n "$(awk -F'\t' -v k="$k" '$1 == k { print $1; exit }' "$tmp.state")" ] && continue
+			last="$(_st_ts_last "$k")"
+			# Отметки нет — запись попала в таблицу давно и ни разу не трекалась.
+			# Отсчёт грейса начинаем сейчас, иначе такой «призрак» не удаляется никогда.
+			[ -n "$last" ] || last="$now"
+			printf '%s\t%s\t0\t0\n' "$k" "$last" >> "$tmp.state"
+		done
+	done
+	for f in "$ST_DEVS" "$ST_SEC_DIR"/*/devices; do
+		[ -s "$f" ] || continue
+		cut -f2 "$f" 2>/dev/null | sort -u | while IFS= read -r k; do
+			_st_ts_ip "$k" || continue
+			on="$(awk -F'\t' -v k="$k" '$1 == k { print $3; exit }' "$tmp.state")"
+			[ "$on" = 1 ] && continue
+			last="$(awk -F'\t' -v k="$k" '$1 == k { print $2; exit }' "$tmp.state")"
+			[ -n "$last" ] || continue
+			# Пропал из tailnet — короткий грейс. Есть в списке, но офлайн — длинный:
+			# иначе уснувший телефон терял бы правила. Старое состояние без четвёртого
+			# поля считаем «ещё в списке», чтобы обновление ничего не сносило пачкой.
+			lst="$(awk -F'\t' -v k="$k" '$1 == k { print ($4 == "" ? "1" : $4); exit }' "$tmp.state")"
+			if [ "$lst" = 1 ]; then ttl="$og"; else ttl="$g"; fi
+			[ "$((now - last))" -ge "$ttl" ] 2>/dev/null || continue
+			_st_ts_del "$f" "$k"
+		done
+	done
+	[ -s "$tmp.state" ] && mv -f "$tmp.state" "$ST_TS_STATE" || rm -f "$tmp.state"
+	rm -f "$tmp.peers"
+	return 0
+}
+
+# сколько пиров и сколько из них уже в правилах (для страницы Tailscale)
+_st_ts_counts() {
+	local tab ip f n=0 m=0
+	tab="$(printf '\t')"
+	mkdir -p "$ST_RUN" 2>/dev/null
+	_st_ts_peers > "$ST_RUN/ts.cnt.$$" 2>/dev/null || { rm -f "$ST_RUN/ts.cnt.$$"; echo "0 0"; return 1; }
+	while IFS="$tab" read -r ip _ _ _; do
+		[ -n "$ip" ] || continue
+		_st_ts_ip "$ip" || continue
+		n=$((n + 1))
+		for f in "$ST_DEVS" "$ST_SEC_DIR"/*/devices; do
+			[ -s "$f" ] || continue
+			if awk -F'\t' -v k="$ip" '$2 == k { e = 1 } END { exit !e }' "$f"; then m=$((m + 1)); break; fi
+		done
+	done < "$ST_RUN/ts.cnt.$$"
+	rm -f "$ST_RUN/ts.cnt.$$"
+	echo "$n $m"
+}
+
+# DNS для правила «весь трафик устройства через выход». Без него телефон в
+# туннеле продолжает спрашивать свой резолвер — и сайты у него не открываются.
+# Результат кладём в STL_DDN: вызывать нужно без $( ), иначе _stl_dns_need
+# обновит список в подоболочке и апстрим не попадёт в спеку.
+_stl_devdns() {
+	STL_DDN=""
+	[ -z "${ZM_STL_NODNS:-}" ] || return 0
+	[ "$(_st_dnsmode)" = tun ] || return 0
+	local dnt="$1" o="$2"
+	case "$o" in
+		""|"$ST_DIRECT_OUT") return 0 ;;
+		"$STL_WARP_OUT") dnt=w ;;
+		*) dnt="${dnt#s}" ;;
+	esac
+	_stl_dns_need "$dnt" "$o"
+	STL_DDN=",\"dns\":\"zm_tun$dnt\""
+	return 0
+}
+
 steer_devices() {
-	local lan t="$ST_RUN/devs.$$"
+	local lan t="$ST_RUN/devs.$$" tsj tab
+	tab="$(printf '\t')"
 	mkdir -p "$ST_RUN"
 	lan=" $(_st_lan_devs) "
 	{
@@ -30029,15 +30380,24 @@ steer_devices() {
 			END { for (k in h) if (x[k, "mac"] != "") { split(x[k, "mac"], m, " "); print "S", tolower(m[1]), (x[k, "ip"] == "" ? "-" : x[k, "ip"]), (x[k, "name"] == "" ? "*" : x[k, "name"]) } }'
 		[ -f /proc/net/arp ] && awk -v lan="$lan" 'NR > 1 && $3 != "0x0" && index(lan, " " $6 " ") { print "A", tolower($4), $1, "*" }' /proc/net/arp
 	} > "$t" 2>/dev/null
-	awk -v q='"' -v nf="$OW_NAMES" 'function j(v,  o, i, c) { o = ""; for (i = 1; i <= length(v); i++) { c = substr(v, i, 1); if (c == "\\" || c == q) o = o "\\" c; else if (c ~ /[\t\r\n]/) o = o " "; else o = o c } return o }
-		BEGIN { while ((getline l < nf) > 0) { split(l, a, "\t"); if (a[2] != "") lb[tolower(a[1])] = a[2] } }
+	# Пиры Tailscale отдаём отдельным списком: у них нет MAC, склеивать не с чем.
+	: > "$ST_RUN/tsj.$$"
+	_st_ts_peers 2>/dev/null > "$ST_RUN/ts.$$"
+	while IFS="$tab" read -r ip nm os st; do
+		[ -n "$ip" ] || continue
+		_st_ts_ip "$ip" || continue
+		printf '{"ip":"%s","name":"%s","os":"%s","online":%s}\n' "$ip" "$(esc "$nm")" "$(esc "$os")" "$([ "$st" = online ] && echo true || echo false)" >> "$ST_RUN/tsj.$$"
+	done < "$ST_RUN/ts.$$"
+	awk -v q='"' -v nf="$OW_NAMES" -v ts="$ST_RUN/tsj.$$" 'function j(v,  o, i, c) { o = ""; for (i = 1; i <= length(v); i++) { c = substr(v, i, 1); if (c == "\\" || c == q) o = o "\\" c; else if (c ~ /[\t\r\n]/) o = o " "; else o = o c } return o }
+		BEGIN { while ((getline l < nf) > 0) { split(l, a, "\t"); if (a[2] != "") lb[tolower(a[1])] = a[2] }
+			while ((getline l < ts) > 0) tsv = tsv (tsv == "" ? "" : ",") l }
 		$2 !~ /^[0-9a-f][0-9a-f](:[0-9a-f][0-9a-f]){5}$/ || $2 == "00:00:00:00:00:00" { next }
 		$3 != "-" && $3 !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { $3 = "-" }
 		{ m = $2; if (!(m in seen)) { seen[m] = 1; ord[++n] = m }
 		  if ($3 != "-" && (ip[m] == "" || $1 == "L")) ip[m] = $3
 		  if ($4 != "*" && $4 != "" && (nm[m] == "" || $1 == "S")) nm[m] = $4 }
-		END { printf "{\"devices\":["; for (i = 1; i <= n; i++) { m = ord[i]; printf "%s{\"mac\":\"%s\",\"ip\":\"%s\",\"name\":\"%s\"}", (i > 1 ? "," : ""), m, ip[m], j(m in lb ? lb[m] : nm[m]) }; printf "]}\n" }' "$t"
-	rm -f "$t"
+		END { printf "{\"devices\":["; for (i = 1; i <= n; i++) { m = ord[i]; printf "%s{\"mac\":\"%s\",\"ip\":\"%s\",\"name\":\"%s\"}", (i > 1 ? "," : ""), m, ip[m], j(m in lb ? lb[m] : nm[m]) }; printf "],\"ts\":[%s]}\n", tsv }' "$t"
+	rm -f "$t" "$ST_RUN/ts.$$" "$ST_RUN/tsj.$$"
 }
 
 _st_devs_save() {
@@ -31839,6 +32199,7 @@ _st_cat_fresh() {
 _st_apply0() {
 	local sel
 	_st_tun_hook
+	_st_ts_sync 2>/dev/null
 	rm -f "$ST_RUN"/dl.*
 	if [ ! -f "$ST_CAT_OFF" ] && _st_cat_fresh; then
 		_rb_say "Каталог списков $(sed -n 's/^version=//p' "$ST_CAT_META" 2>/dev/null) свежий (наборов $(sed -n 's/^sets=//p' "$ST_CAT_META" 2>/dev/null)) — не перекачиваем"
@@ -32593,6 +32954,7 @@ do_steer_wfix() {
 
 _st_spec_quick0() {
 	local m="$ST_RUN/model" f
+	_st_ts_sync 2>/dev/null
 	[ -f "$ST_DIR/model.svc" ] && _st_owns "steer-spec" && stl_running || return 2
 	for f in $(awk -F'\t' '$1 == "srs" || $1 == "dom" || $1 == "pfx" { print $2 }' "$ST_DIR/model.svc"); do [ -s "$f" ] || return 2; done
 	_st_secs_fit || return 2
@@ -36444,6 +36806,8 @@ _st_src_dev() {
 _st_lan_ip() {
 	case "$1" in
 		10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|169.254.*|127.*|fe80:*|fd*|fc*) return 0 ;;
+		# адреса Tailscale — тоже своя сеть: такой трафик через туннель не гоняем
+		100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
 	esac
 	return 1
 }
@@ -38008,7 +38372,7 @@ watch_status() {
 	grep -qxF "$(_watch_line)" "$CRON_FILE" 2>/dev/null && cron=true
 	[ -f "$JOBS_DIR/watch.last" ] && last="$(date -r "$JOBS_DIR/watch.last" +%s 2>/dev/null || echo 0)"
 	_wi() { items="$items$sep{\"id\":\"$1\",\"title\":\"$(esc "$2")\",\"what\":\"$(esc "$3")\",\"active\":$4}"; sep=","; }
-	_wi rpcd "Вход в LuCI и Web UI" "rpcd завис или не видит панель — перезапускает его. Без этого после такого сбоя войти получится только после перезагрузки роутера" true
+	_wi rpcd "Вход в LuCI и Web UI" "rpcd завис или не видит панель — сначала даёт демону время и перечитывает плагины без разрыва сессий, перезапускает только если это не помогло. Без него после такого сбоя войти получится только после перезагрузки роутера" true
 	_wi recover "Возврат после оборванных операций" "Тест стратегий, смена DNS или сети оборвались (перезагрузка, пропало питание) — возвращает прежние настройки" true
 	b=false; _ab_on && b=true
 	_wi adblock "Блокировка рекламы после перезагрузки" "Списки dnsmasq живут в памяти: после перезагрузки сторож подключает их снова. Без него реклама не блокируется, пока не нажмёте «Применить» на вкладке" "$b"
@@ -38865,6 +39229,7 @@ dns.zombiez.ru
 dns.wlrus.cfd
 api.magicinfo.art
 w.quic.best
+pereval.portbuddy.tech
 freedns.controld.com
 unfiltered.joindns4.eu
 protective.joindns4.eu
@@ -48762,7 +49127,8 @@ var PROVIDERS = [
 	{ id: 'zombiez', label: 'zombiez.ru', url: 'https://dns.zombiez.ru/dns-query', k: 'geo' },
 	{ id: 'wlrus', label: 'wlrus.cfd', url: 'https://dns.wlrus.cfd/dns-query', k: 'geo' },
 	{ id: 'magicinfo', label: 'magicinfo.art', url: 'https://api.magicinfo.art/dns-query', k: 'geo' },
-	{ id: 'quicbest', label: 'quic.best', url: 'https://w.quic.best/dns-query', k: 'geo' }
+	{ id: 'quicbest', label: 'quic.best', url: 'https://w.quic.best/dns-query', k: 'geo' },
+	{ id: 'pereval', label: 'Pereval', url: 'https://pereval.portbuddy.tech/dns-query', k: 'geo' }
 ];
 function bootLuci(url) {
 	var out = '';
@@ -48800,7 +49166,7 @@ var VAR_TEXT = { plain: 'только шифрование', safe: 'блокир
 
 var GROUPS = [
 	{ title: 'Без подмены', hint: 'только шифрование; у Cloudflare, Quad9, Control D, DNS4EU и Яндекса есть варианты «Защита от угроз» и «Семейный фильтр»', ids: [ 'google', 'cloudflare', 'quad9', 'controld', 'dns4eu', 'yandex' ] },
-	{ title: 'С обходом геоблокировок', hint: 'открывают сервисы, закрытые для России', ids: [ 'xbox', 'comss', 'dnsai', 'bezmezhau', 'geohide', 'malw', 'webshift', 'dagami', 'magicdns', 'tamaev', 'zombiez', 'wlrus', 'magicinfo', 'quicbest' ] }
+	{ title: 'С обходом геоблокировок', hint: 'открывают сервисы, закрытые для России', ids: [ 'xbox', 'comss', 'dnsai', 'bezmezhau', 'geohide', 'malw', 'webshift', 'dagami', 'magicdns', 'tamaev', 'zombiez', 'wlrus', 'magicinfo', 'quicbest', 'pereval' ] }
 ];
 function famIds(key) { return FAMS[key] ? FAMS[key].ids : [ key ]; }
 function groupIds(g) { var out = []; g.ids.forEach(function(t) { out = out.concat(famIds(t)); }); return out; }
@@ -51145,7 +51511,13 @@ return view.extend({
 			if (data.stgws) bypassCard.appendChild(bRow('sTGWS (Telegram)', data.tg_rules >= 2 ? badge('zm-ok', 'работает') : badge('zm-warn', 'подключается'),
 				'Telegram с телефона идёт через мост sTGWS. Правила восстанавливаются сами после перезапуска sTGWS.'));
 			if (stInst) bypassCard.appendChild(bRow('Steer', data.steer ? badge('zm-ok', 'подключён') : badge('zm-off', 'не включён'),
-				data.steer ? 'Телефон уже в правилах Steer. ' + dnsNeed : ''));
+				data.steer ? ((data.peers_steer || 0) > 0
+					? 'Устройств Tailscale в правилах Steer: ' + data.peers_steer + '. Отметьте нужные в Steer → «Устройства» — MAC вводить не нужно. ' + dnsNeed
+					: (data.peers || 0) > 0
+						? 'Устройства в сети Tailscale: ' + data.peers + ', в правилах Steer их пока нет — откройте Steer → «Устройства» и отметьте телефон. ' + dnsNeed
+						: ((data.stopped ? 'Tailscale остановлен' : 'Список устройств Tailscale пуст')
+							+ ' — отметьте нужные в Steer → «Устройства», MAC вводить не нужно. ' + dnsNeed))
+				: ''));
 			if (data.fk) bypassCard.appendChild(bRow('Forkozz', data.fk_ok ? badge('zm-ok', 'подключён') : badge('zm-warn', 'не подключён'),
 				data.fk_ok ? 'Устройства Tailscale добавлены к домашней сети Forkozz. ' + dnsNeed
 					: E('span', {}, [ 'Forkozz пока не берёт трафик телефона. ', btn('cbi-button-action', 'Подключить', function() { job('repair', 'Подключаем Forkozz — ход работы в окне вывода'); }) ])));
@@ -51260,28 +51632,50 @@ function plural(n, one, few, many) {
 	return many;
 }
 
-var DOHN = { cloudflare: 'Cloudflare', google: 'Google', quad9: 'Quad9 · Защита от угроз', xbox: 'XBOX', comss: 'Comss', dnsai: 'DNS-AI', bezmezhau: 'Bezmezhau', yandex: 'Яндекс', yandex_family: 'Яндекс · Семейный фильтр', yandex_safe: 'Яндекс · Защита от угроз', cloudflare_sec: 'Cloudflare · Защита от угроз', cloudflare_fam: 'Cloudflare · Семейный фильтр', quad9_open: 'Quad9 · Без фильтрации', controld_sec: 'Control D · Защита от угроз', controld_fam: 'Control D · Семейный фильтр', dns4eu_sec: 'DNS4EU · Защита от угроз', dns4eu_fam: 'DNS4EU · Семейный фильтр', geohide_eu: 'GeoHide EU', geohide_us: 'GeoHide US', malw: 'MALW', webshift: 'WebShift', dagami: 'Dagami', magicdns: 'MagicDNS', tamaev: 'tamaev-gifts.xyz', zombiez: 'zombiez.ru', wlrus: 'wlrus.cfd', magicinfo: 'magicinfo.art', quicbest: 'quic.best', controld: 'Control D', dns4eu: 'DNS4EU', multi: 'несколько серверов', other: 'свой сервер' };
+var DOHN = { cloudflare: 'Cloudflare', google: 'Google', quad9: 'Quad9 · Защита от угроз', xbox: 'XBOX', comss: 'Comss', dnsai: 'DNS-AI', bezmezhau: 'Bezmezhau', yandex: 'Яндекс', yandex_family: 'Яндекс · Семейный фильтр', yandex_safe: 'Яндекс · Защита от угроз', cloudflare_sec: 'Cloudflare · Защита от угроз', cloudflare_fam: 'Cloudflare · Семейный фильтр', quad9_open: 'Quad9 · Без фильтрации', controld_sec: 'Control D · Защита от угроз', controld_fam: 'Control D · Семейный фильтр', dns4eu_sec: 'DNS4EU · Защита от угроз', dns4eu_fam: 'DNS4EU · Семейный фильтр', geohide_eu: 'GeoHide EU', geohide_us: 'GeoHide US', malw: 'MALW', webshift: 'WebShift', dagami: 'Dagami', magicdns: 'MagicDNS', tamaev: 'tamaev-gifts.xyz', zombiez: 'zombiez.ru', wlrus: 'wlrus.cfd', magicinfo: 'magicinfo.art', quicbest: 'quic.best', pereval: 'Pereval', controld: 'Control D', dns4eu: 'DNS4EU', multi: 'несколько серверов', other: 'свой сервер' };
 
 // Сравнение версий ядра. Приводим так же, как бэкенд (_st_ver_lt): «v2.2.6», «2.2.6-rc1», «2.2.6+build».
 function verNum(s) {
 	s = String(s == null ? '' : s).replace(/\s+/g, '').replace(/^[vV]/, '').split(/[-+_~]/)[0];
-	var p = s.split('.'), r = [];
-	for (var i = 0; i < 3; i++) r.push(parseInt(p[i], 10) || 0);
-	return r;
+	return s.split('.').map(function(p) { return parseInt(p, 10) || 0; });
 }
 function verLt(a, b) {
-	var x = verNum(a), y = verNum(b);
-	for (var i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i];
+	var x = verNum(a), y = verNum(b), n = Math.max(x.length, y.length);
+	for (var i = 0; i < n; i++) { var p = x[i] || 0, q = y[i] || 0; if (p !== q) return p < q; }
 	return false;
 }
 
 return view.extend({
 	load: function() {
 		zm.injectCss();
-		return zm.steerStatus().catch(function() { return {}; });
+		/* Раньше страница ждала ответа ядра steer (до 10 с) и всё это время висела
+		   пустой. Теперь вкладка рисуется сразу, а статус подтягивается следом. */
+		return Promise.resolve(null);
+	},
+
+	/* Каркас вкладки. Показываем сразу, статус читаем один раз в фоне: второй
+	   steer_status подряд только добавил бы роутеру работы. */
+	renderPending: function() {
+		var self = this, tries = 0;
+		var shell = E('div', { 'class': 'zm-wrap' }, [
+			E('div', { 'class': 'zm-card' }, [
+				E('h3', {}, 'Steer'),
+				E('div', { 'class': 'zm-chk-bar' }, [ E('i', {}) ]),
+				E('p', { 'class': 'zm-hint' }, 'Читаю состояние Steer…')
+			])
+		]);
+		function swap(res) {
+			if (!shell.parentNode) { if (tries++ < 40) setTimeout(function() { swap(res); }, 50); return; }
+			var node = null;
+			try { node = self.render(res || {}); } catch (e) { node = null; }
+			if (node) shell.parentNode.replaceChild(node, shell);
+		}
+		zm.steerStatus().catch(function() { return {}; }).then(swap);
+		return shell;
 	},
 
 	render: function(data) {
+		if (!data) return this.renderPending();
 		data = data || {};
 		var wrap = E('div', { 'class': 'zm-wrap' });
 		var hostsWarn = zm.hostsWarn('Steer');
@@ -51291,10 +51685,10 @@ return view.extend({
 		function awgLoad(force) {
 			if (awgBusy || (!force && awgData && Date.now() - awgAt < 20000)) return;
 			awgBusy = true;
-			zm.awgStatus().then(function(r) { awgBusy = false; awgData = r || {}; awgAt = Date.now(); renderWarp(); renderConn(); }).catch(function() { awgBusy = false; awgData = awgData || { ifaces: [] }; renderWarp(); renderConn(); });
+			qcall(function() { return zm.awgStatus(); }).then(function(r) { awgBusy = false; awgData = r || {}; awgAt = Date.now(); renderWarp(); renderConn(); }).catch(function() { awgBusy = false; awgData = awgData || { ifaces: [] }; renderWarp(); renderConn(); });
 		}
 		var tunData = null, tunAt = 0, tunBusy = false;
-		function tunFetch() { return zm.steerAction('tun_list', '').then(function(r) { return r && Array.isArray(r.tuns) ? r : { tuns: [] }; }, function() { return { tuns: [] }; }); }
+		function tunFetch() { return qcall(function() { return zm.steerAction('tun_list', ''); }).then(function(r) { return r && Array.isArray(r.tuns) ? r : { tuns: [] }; }, function() { return { tuns: [] }; }); }
 		function tunLoad(force) {
 			if (tunBusy || (!force && tunData && Date.now() - tunAt < 20000)) return;
 			tunBusy = true;
@@ -51424,8 +51818,24 @@ return view.extend({
 		function secObj(id) { return secList().filter(function(s) { return s.id === id; })[0] || null; }
 		function isMain() { return secCur === 'main'; }
 		function secFix() { if (secCur !== 'main' && !secObj(secCur)) { secCur = 'main'; try { localStorage.setItem('zm.steer.sec', secCur); } catch (e) {} } }
-		function stA(action, arg) { return zm.steerAction(action, (SEC_BOUND[action] && !isMain() ? '~' + secCur + '~' : '') + (arg || '')); }
-		function stC(action, arg) { return zm.steerAction(action, (isMain() ? '' : '~' + secCur + '~') + (arg || '')); }
+		/* Очередь запросов к роутеру: в полёте всегда не больше одного.
+		   Раньше вкладка на старте выпускала пачку (статус, два list_get, sub_status,
+		   systemStatus) и вдобавок сама запускала диагностику с curl по всем туннелям.
+		   На слабом роутере rpcd захлёбывался, сторож решал, что он завис, и перезапускал
+		   его — человека выбрасывало на экран входа. */
+		var qTail = null;
+		function qcall(fn) {
+			var p = (qTail || Promise.resolve()).then(fn, fn);
+			qTail = new Promise(function(done) {
+				var fin = false, tm = setTimeout(function() { if (!fin) { fin = true; done(); } }, 30000);
+				var rel = function() { if (fin) return; fin = true; clearTimeout(tm); done(); };
+				p.then(rel, rel);
+			});
+			return p;
+		}
+		function stA(action, arg) { var a = (SEC_BOUND[action] && !isMain() ? '~' + secCur + '~' : '') + (arg || ''); return qcall(function() { return zm.steerAction(action, a); }); }
+		function stC(action, arg) { var a = (isMain() ? '' : '~' + secCur + '~') + (arg || ''); return qcall(function() { return zm.steerAction(action, a); }); }
+		function stStatus() { return qcall(function() { return zm.steerStatus(); }); }
 		function secName(id) {
 			if (!id || id === 'main') return data.main_name || 'Основная';
 			var s = secObj(id);
@@ -51610,14 +52020,14 @@ return view.extend({
 		function warpUsers() { return secIds().filter(function(id) { return id === 'main' ? data.exit !== 'vpn' && data.exit !== 'iface' : (secObj(id) || {}).kind === 'warp'; }); }
 		function warpName() { return data.warp_mode === 'iface' && data.warp_iface ? data.warp_iface : data.warp_mode === 'own' ? 'Свой WARP' : 'WARP'; }
 
-		var devCard = E('div', { 'class': 'zm-card' }), devList = null, devLoading = false, devPick = null;
+		var devCard = E('div', { 'class': 'zm-card' }), devList = null, devTs = [], devLoading = false, devPick = null;
 		var MAC_RE = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/i, IP4_RE = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 		function loadDevs() {
 			if (devLoading) return;
 			devLoading = true;
 			renderDevs();
 			zm.steerAction('devices', '').then(function(r) {
-				devLoading = false; devList = (r && r.devices) || []; renderDevs(); renderRoute();
+				devLoading = false; devList = (r && r.devices) || []; devTs = (r && r.ts) || []; renderDevs(); renderRoute();
 			}).catch(function() { devLoading = false; devList = devList || []; renderDevs(); });
 		}
 		function devSaved() {
@@ -51655,6 +52065,13 @@ return view.extend({
 				if (d.ip) known[d.ip] = k;
 				rows.push({ key: k, name: d.name || '', ip: d.ip || '', mac: k });
 			});
+			// устройства Tailscale: MAC нет, адрес 100.x — уже готовый ключ правила
+			(devTs || []).forEach(function(p) {
+				var k = String(p.ip || '').toLowerCase();
+				if (!k || known[k]) return;
+				known[k] = true;
+				rows.push({ key: k, name: p.name || '', ip: k, mac: '', ts: true, online: !!p.online });
+			});
 			Object.keys(cur).forEach(function(k) {
 				if (known[k] === true) return;
 				known[k] = true;
@@ -51677,7 +52094,7 @@ return view.extend({
 				var g = E('div', { 'class': 'zm-nodes' });
 				rows.forEach(function(r) {
 					var on = !!(cur[r.key] && cur[r.key].mode === mode), mine = cur[r.key] && cur[r.key].mode !== mode;
-					var tags = [ r.ip, r.mac && r.mac !== r.ip ? r.mac : '' ].filter(Boolean).join(' · ') + (r.manual ? ' · добавлено вручную' : '');
+					var tags = [ r.ip, r.mac && r.mac !== r.ip ? r.mac : '' ].filter(Boolean).join(' · ') + (r.ts ? ' · Tailscale · ' + (r.online ? 'онлайн' : 'офлайн') : '') + (r.manual ? ' · добавлено вручную' : '');
 					if (mine) tags += ' · ' + MODE_TAG[cur[r.key].mode];
 					else if (!on && other[r.key]) tags += ' · ' + other[r.key];
 					g.appendChild(E('div', { 'class': 'zm-node' + (on ? ' zm-active' : ''), 'click': function() { setMode(r, mode); } }, [
@@ -51697,7 +52114,7 @@ return view.extend({
 			var fall = data.onfail === 'drop' ? 'интернета у них не будет, пока он не вернётся' : 'пойдут напрямую';
 			if (hasSecs()) devCard.appendChild(E('p', { 'class': 'zm-hint' }, [ 'Секция ', E('b', {}, sname), ' · выход: ' + (ex === 'none' ? 'не подключён' : via) ]));
 			devCard.appendChild(E('h3', {}, [ main ? 'Весь трафик устройства через Steer ' : 'Весь трафик устройства через секцию ', cnt('all', 'zm-ok') ]));
-			devCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Весь трафик выбранных устройств идёт через ' + via + ', а не только выбранные сервисы. Локальная сеть — напрямую. Если туннель упал — ' + fall + '.' +
+			devCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Весь трафик выбранных устройств идёт через ' + via + ', а не только выбранные сервисы. Локальная сеть — напрямую. Если туннель упал — ' + fall + '. Это же способ пустить через Steer одно устройство, не трогая остальные. Устройства из сети Tailscale показаны здесь сами (по адресу 100.x); если устройство не выходило на связь дольше 15 минут, оно убирается из правил.' +
 				(hasSecs() ? ' Устройство с таким выбором в нескольких секциях пойдёт через первую из них.' : '')));
 			devCard.appendChild(grid('all'));
 			if (main) {
@@ -51953,9 +52370,9 @@ return view.extend({
 
 		var lanInfo = null, lanLoading = false;
 		function loadLan() {
-			if (lanLoading) return;
+			if (lanLoading) return null;
 			lanLoading = true;
-			zm.steerAction('lan_list', '').then(function(r) {
+			return qcall(function() { return zm.steerAction('lan_list', ''); }).then(function(r) {
 				lanLoading = false;
 				if (r && !r.error && Array.isArray(r.items)) { lanInfo = r; renderSet(); }
 			}).catch(function() { lanLoading = false; });
@@ -52046,6 +52463,15 @@ return view.extend({
 				: 'Адрес сервиса живёт в туннеле столько, сколько разрешает DNS-ответ (часто минуту). Если приложение подвисает — поставьте 5 или 15 минут.'));
 			var v21 = !data.version || !verLt(String(data.version), '2.1.0'), need = v21 ? '' : data.pin ? ' В закреплённом ядре steer ' + data.version + ' этого нет — есть в последней версии («Сменить версию» в карточке Steer).' : ' Нужно ядро steer 2.1 — обновите его в карточке ядра.';
 			var tor = data.torrent || 'allow';
+			// Ядро steer 2.2.6 отвергает torrent/quic у правила, чей список собран из srs (проверено
+			// на живом ядре), и разрешает их только с domains_file, prefixes_file и to: all.
+			// Подсказываем это, иначе «Не пускать» выглядит рабочим, а на сервисах из наборов молчит.
+			var srsLim = (tor !== 'allow' || data.quic === 'block')
+				? ' Правила из наборов (srs) этот режим пока не получают: ядро steer принимает его только у правил с доменами, префиксами и у устройств целиком.'
+				: '';
+			var srsLimQ = data.quic === 'block'
+				? ' Правила из наборов (srs) — то же ограничение: режим к ним пока не применяется.'
+				: '';
 			setCard.appendChild(seg('Торренты', [
 				[ tor === 'allow', 'Как весь трафик', function() { if (v21) act('torrent', 'allow', 'Торренты идут так же, как остальной трафик'); } ],
 				[ tor === 'direct', 'Напрямую', function() { if (v21) act('torrent', 'direct', 'Торренты пойдут напрямую, мимо туннелей'); else zm.toast('Нужно ядро steer 2.1', 'warning'); } ],
@@ -52057,7 +52483,7 @@ return view.extend({
 				? 'Торрент-клиентам туннели закрыты: соединение сразу отклоняется, и клиент ищет другой путь или пира. Напрямую торренты тоже не идут, если устройство целиком в туннеле.'
 				: 'Торренты идут туда же, куда весь трафик правила. Продавцы VPN блокируют подписку за торренты через их серверы — если устройство целиком в туннеле, выберите «Напрямую».')
 				+ (tor === 'allow' ? '' : ' Ядро узнаёт их по признакам трафика — рукопожатие BitTorrent, uTP, DHT, трекеры: шифрованный обмен без этих признаков может остаться незамеченным.')
-				+ need));
+				+ need + srsLim));
 			var qb = data.quic === 'block';
 			setCard.appendChild(seg('QUIC в туннелях', [
 				[ !qb, 'Разрешить', function() { if (v21) act('quic', 'allow', 'QUIC в туннелях разрешён'); } ],
@@ -52065,7 +52491,7 @@ return view.extend({
 			]));
 			setCard.appendChild(E('p', { 'class': 'zm-hint' }, (qb
 				? 'QUIC (HTTP/3, UDP) сервисов в туннели не пускается — браузеры и приложения сразу переходят на обычный HTTPS. Видео и сайты через туннель открываются без задержки на попытку QUIC.'
-				: 'Помогает, если туннель плохо возит UDP: Tor и прокси без UDP, провайдер режет UDP. Тогда YouTube и сайты сначала пробуют QUIC и открываются с задержкой — «Запретить» её убирает.') + need));
+				: 'Помогает, если туннель плохо возит UDP: Tor и прокси без UDP, провайдер режет UDP. Тогда YouTube и сайты сначала пробуют QUIC и открываются с задержкой — «Запретить» её убирает.') + need + srsLimQ));
 			var nq = data.nopq || {}, nqm = nq.mode === 'on' || nq.mode === 'off' ? nq.mode : 'auto';
 			setCard.appendChild(seg('ClientHello', [
 				[ nqm === 'auto', 'Авто', function() { if (nqm !== 'auto') act('nopq', 'auto', 'ClientHello: Авто'); } ],
@@ -52769,7 +53195,7 @@ return view.extend({
 			var gen = secGen;
 			customLoading = true;
 			renderCustom();
-			stC('list_get', 'custom').then(function(res) {
+			return stC('list_get', 'custom').then(function(res) {
 				if (gen !== secGen) return;
 				customLoading = false;
 				if (res.error) { customData = null; renderCustom(); zm.toast(res.error, 'error'); return; }
@@ -52864,7 +53290,7 @@ return view.extend({
 		function loadExcl() {
 			exclLoading = true;
 			renderExcl();
-			zm.steerAction('list_get', 'exclude').then(function(res) {
+			return qcall(function() { return zm.steerAction('list_get', 'exclude'); }).then(function(res) {
 				exclLoading = false;
 				if (res.error) { exclData = null; renderExcl(); zm.toast(res.error, 'error'); return; }
 				exclData = res;
@@ -53031,14 +53457,14 @@ return view.extend({
 			if (diagBusy || chkBusy) return;
 			diagBusy = true; chkBusy = true; chkRes = null;
 			renderCheck();
-			zm.steerAction('diag', '').catch(function() { return {}; }).then(function(d) {
+			qcall(function() { return zm.steerAction('diag', ''); }).catch(function() { return {}; }).then(function(d) {
 				diagRes = d || {};
-				return zm.steerAction('checkall', '').catch(function() { return null; });
+				return qcall(function() { return zm.steerAction('checkall', ''); }).catch(function() { return null; });
 			}).then(function(c) {
 				chkRes = c && c.groups && c.groups.length ? c : null;
 				chkBusy = false; diagBusy = false;
 				renderCheck();
-				zm.steerStatus().then(function(r) { if (r) { data = r; renderMain(); renderSet(); } }).catch(function() {});
+				stStatus().then(function(r) { if (r) { data = r; renderMain(); renderSet(); } }).catch(function() {});
 				if (!quiet) {
 					var t = chkTally();
 					zm.toast('Проверка закончена — ' + (t.fail ? 'есть поломка' : t.warn ? 'есть замечания' : 'всё в порядке'), (t.fail || t.warn) ? 'warning' : 'info');
@@ -53676,13 +54102,14 @@ return view.extend({
 		   и блокировка не переносится на другую секцию. */
 		var subInFlight = -1, subPending = false, subErr = false;
 		function loadSub() {
-			if (data.blocker) return;
+			if (data.blocker) return null;
 			/* -1 = простой: secGen начинается с 0, поэтому 0 нельзя брать за «ничего не летит» */
-			if (subInFlight === secGen) { subPending = true; return; }
-			var g = secGen;
+			if (subInFlight === secGen) { subPending = true; return null; }
+			var g = secGen, done = null;
+			var p = new Promise(function(r) { done = r; });
 			subInFlight = g;
 			subLoading = true;
-			function next() { if (subPending) { subPending = false; loadSub(); } }
+			function next() { if (done) { var d = done; done = null; d(); } if (subPending) { subPending = false; loadSub(); } }
 			stA('sub_status', '').then(function(res) {
 				if (subInFlight === g) subInFlight = -1;
 				if (g !== secGen) return next();
@@ -53706,6 +54133,7 @@ return view.extend({
 				subLoading = false; subErr = true; renderSub();
 				next();
 			});
+			return p;
 		}
 
 		function subAct(action, arg, toastText) {
@@ -54850,18 +55278,37 @@ return view.extend({
 				flowCheck(false);
 			}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
 		}
+		/* Последовательный запуск стартовых запросов: следующий шаг уходит только
+		   после ответа на предыдущий (или через 30 с, чтобы очередь не залипла). */
+		function startSequence() {
+			var steps = [ function() { return flowCheck(true); } ];
+			if (!data.blocker) {
+				steps.push(loadCustom);
+				steps.push(loadExcl);
+				if (subShow()) steps.push(loadSub);
+			}
+			var i = 0;
+			(function next() {
+				if (i >= steps.length) return;
+				var step = steps[i++], p = null, fired = false;
+				try { p = step(); } catch (e) { p = null; }
+				var go = function() { if (fired) return; fired = true; setTimeout(next, 150); };
+				if (p && typeof p.then === 'function') p.then(go, go); else go();
+				setTimeout(go, 30000);
+			})();
+		}
 		function flowCheck(ask) {
-			if (!data.installed || data.blocker) { flowEl.innerHTML = ''; return; }
-			zm.systemStatus().then(function(s) {
+			if (!data.installed || data.blocker) { flowEl.innerHTML = ''; return null; }
+			return qcall(function() { return zm.systemStatus(); }).then(function(s) {
 				flowEl.innerHTML = '';
 				if (!s || s.error || !s.steer_installed || !FLOW_TXT[s.flow_mode] || s.steer_offload_fix || s.steer_offload_off || s.fw4_tpl === false) return;
 				if (!document.body.classList.contains('zmw-body')) flowEl.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, [
-					E('span', {}, 'Включён Flow Offloading (' + FLOW_TXT[s.flow_mode] + '), а поправка для Steer ' + (s.steer_offload_off ? 'отключена' : 'не применена') + ' — трафик секций Steer по кабелю может не идти.' + (data.torrent && data.torrent !== 'allow' ? ' Пока поправка не применена, режим «' + (data.torrent === 'block' ? 'Не пускать' : 'Напрямую') + '» для торрентов может не сработать.' : '')),
+					E('span', {}, 'Включён Flow Offloading (' + FLOW_TXT[s.flow_mode] + '), а поправка для Steer не применена — трафик секций Steer по кабелю может не идти.' + (data.torrent && data.torrent !== 'allow' ? ' Пока поправка не применена, режим «' + (data.torrent === 'block' ? 'Не пускать' : 'Напрямую') + '» для торрентов может не сработать.' : '')),
 					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': flowApply }, 'Применить поправку')
 				]));
 				if (!ask) return;
 				return zm.warnOnce('ask_steer_flow', function() { return zm.dialog({
-					title: 'Поправка для Steer ' + (s.steer_offload_off ? 'отключена' : 'не применена'),
+					title: 'Поправка для Steer не применена',
 					intro: 'На роутере включён Flow Offloading (' + FLOW_TXT[s.flow_mode] + '): установленные соединения ускоряются мимо правил роутера.',
 					blocks: [
 						{ type: 'note', kind: 'warn', text: 'Без поправки трафик секций Steer (VPN, WARP, туннели) по кабелю может перестать идти — сайты не откроются, хотя по Wi‑Fi всё будет работать.' },
@@ -54873,11 +55320,16 @@ return view.extend({
 		}
 		[ zm.rebootSlot(), mainCard, hostsWarn, flowEl, logEl, dnsCard, secCard, tabBar, panes.conn, panes.svc, panes.dev, panes.byp, panes.set ].forEach(function(n) { wrap.appendChild(n); });
 		renderAll();
-		flowCheck(true);
-		if (!data.blocker) { loadCustom(); loadExcl(); if (subShow()) loadSub(); }
+		/* Раньше здесь одним залпом уходили systemStatus, два list_get и sub_status,
+		   а сразу за ними сама запускалась диагностика — она гоняет curl через все
+		   WARP-интерфейсы и туннели. На слабом роутере rpcd был занят десятки секунд,
+		   сторож решал, что он завис, и перезапускал его — человека выбрасывало на
+		   экран входа. Теперь запросы идут строго по одному, а проверка — по кнопке. */
+		startSequence();
 
 		if (data.running) { lastAction = data.phase === 'remove' ? 'remove' : [ 'install', 'pkgs', 'awg', 'keys', 'tunnel' ].indexOf(data.phase) >= 0 ? 'install' : 'apply'; follow(); }
-		else if (data.installed && !data.stopped && (parseInt(data.channels, 10) || 0) > 0) runDiag(true);
+		/* Диагностика больше не запускается сама при открытии вкладки: она гоняет curl
+		   через все WARP-интерфейсы и туннели — это десятки секунд работы rpcd. */
 		if (data.lists && data.lists.busy) followLists();
 		return wrap;
 	}
