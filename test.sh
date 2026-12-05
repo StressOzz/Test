@@ -4684,7 +4684,7 @@ tg_status() {
 		if [ -n "$v" ]; then mt_link="ee$secret_mt$(_tg_hex "$v")"; else mt_link="dd$secret_mt"; fi
 	fi
 
-	local mt_l go_l rs_l rs_sok=false rs_son=false rs_shost="" rs_sport="" rs_slan=false
+	local mt_l go_l rs_l rs_sok=false rs_son=false rs_shost="" rs_sport="" rs_slan=false tx_nft tx_land
 	if [ "$rs" = installed ]; then
 		_tg_rs_socks_ok "$rs_ver" && rs_sok=true
 		set -- $(_tg_rs_socks_cfg)
@@ -4692,8 +4692,10 @@ tg_status() {
 		rs_shost="$2"; rs_sport="$3"
 		case "$rs_shost" in 127.*|::1|localhost) ;; *) rs_slan=true ;; esac
 	fi
+	tx_nft="$(command -v nft >/dev/null 2>&1 && echo true || echo false)"
+	tx_land="$(set -- $(_zm_lan_devs); echo "$1")"
 	mt_l="$(_tg_latest mt)"; mt_l="$(_tg_mt_show "$(_tg_mt_base "${mt_l%% *}")" "${mt_l##* }")"; go_l="$(_ver_norm "$(_tg_latest go)")"; rs_l="$(_ver_norm "$(_tg_latest rs)")"
-	printf '{"mtproto":"%s","mtproto_running":%s,"mtproto_version":"%s","mtproto_latest":"%s","mtproto_newer":%s,"socks5":"%s","socks5_running":%s,"socks5_version":"%s","socks5_latest":"%s","socks5_newer":%s,"rust":"%s","rust_running":%s,"rust_version":"%s","rust_latest":"%s","rust_newer":%s,"rust_uci":%s,"rust_enabled":%s,"rust_port":"%s","rust_host":"%s","lan_ip":"%s","secret_mtproto":"%s","secret_rust":"%s","mtproto_port":"%s","mtproto_host":"%s","link_mtproto":"%s","socks5_port":"%s","rust_key":"%s","socks5_args":"%s","rust_args":"%s","args_def":{"socks5":"%s","rust":"%s"},"rust_socks":{"ok":%s,"on":%s,"host":"%s","port":"%s","lan":%s},"auto":%s,"ext":%s}\n' \
+	printf '{"mtproto":"%s","mtproto_running":%s,"mtproto_version":"%s","mtproto_latest":"%s","mtproto_newer":%s,"socks5":"%s","socks5_running":%s,"socks5_version":"%s","socks5_latest":"%s","socks5_newer":%s,"rust":"%s","rust_running":%s,"rust_version":"%s","rust_latest":"%s","rust_newer":%s,"rust_uci":%s,"rust_enabled":%s,"rust_port":"%s","rust_host":"%s","lan_ip":"%s","secret_mtproto":"%s","secret_rust":"%s","mtproto_port":"%s","mtproto_host":"%s","link_mtproto":"%s","socks5_port":"%s","rust_key":"%s","socks5_args":"%s","rust_args":"%s","args_def":{"socks5":"%s","rust":"%s"},"rust_socks":{"ok":%s,"on":%s,"host":"%s","port":"%s","lan":%s},"auto":%s,"ext":%s,"nft":%s,"lan_dev":"%s"}\n' \
 		"$mt" "$mt_running" "$(esc "$mt_ver")" "$(esc "$mt_l")" "$(_tg_newer "$mt_ver" "$mt_l" && echo true || echo false)" \
 		"$go" "$go_running" "$(esc "$go_ver")" "$(esc "$go_l")" "$(_tg_newer "$go_ver" "$go_l" && echo true || echo false)" \
 		"$rs" "$rs_running" "$(esc "$rs_ver")" "$(esc "$rs_l")" "$(_tg_newer "$rs_ver" "$rs_l" && echo true || echo false)" \
@@ -4702,7 +4704,7 @@ tg_status() {
 		"$(esc "$mt_port")" "$(esc "$mt_host")" "$(esc "$mt_link")" "$(esc "$go_port")" "$(_tg_rs_uci || esc "$(_tg_rs_init_secret)")" \
 		"$(esc "$(_tg_args_of socks5)")" "$(_tg_rs_uci || esc "$(_tg_args_of rust)")" "$(esc "$TG_ARGS_DEF_GO")" "$(esc "$TG_ARGS_DEF_RS")" \
 		"$rs_sok" "$rs_son" "$(esc "$rs_shost")" "$(esc "$rs_sport")" "$rs_slan" \
-		"$(_tg_auto_json)" "$(_tg_ext_json)"
+		"$(_tg_auto_json)" "$(_tg_ext_json)" "$tx_nft" "$(esc "$tx_land")"
 }
 
 TG_CONF_MT="/etc/tg-ws-proxy/config.conf"
@@ -4765,6 +4767,8 @@ TG_ARGS_DEF_RS="--default-domains --cf-balance --cf-priority --cf-disable-tls"
 TG_ARGS_OLD_RS="--default-domains --cf-balance --cf-priority"
 # --cf-disable-tls появился в tg-ws-proxy-rs 2.4.2 — более старая программа с ним не запустится
 TG_RS_TLSOFF_MIN="2.4.2"
+# --transparent — прозрачный режим (перехват Telegram с LAN-устройств) появился в tg-ws-proxy-rs 2.8.0
+TG_RS_TX_MIN="2.8.0"
 _tg_args_of() {
 	local init
 	init="$(_tg_auto_init "$1")" || return 0
@@ -5572,7 +5576,7 @@ MIXOMO_WARP_CONF="/root/WARP.conf"
 MIXOMO_EXCL="$MIHOMO_DIR/.zm_exclude"
 MIXOMO_HIDE="$MIHOMO_DIR/.zm_hide"
 MIXOMO_WARP_PRIMARY="https://santa-atmo.ru/warp/warp.php"
-MIXOMO_AWG_JC=4
+MIXOMO_AWG_JC=16
 MIXOMO_AWG_JMIN=40
 MIXOMO_AWG_JMAX=70
 MIXOMO_AWG_H1=1
@@ -6486,8 +6490,21 @@ STL_LEGACY="2.0.5"
 STL_PIN="$ST_DIR/engine.pin"
 # С ядра 2.3.0 плагины протоколов собраны под ABI 1.6 и требуют net1 не ниже 1.7.0. Старый net1
 # с новыми плагинами не поднимется: vless, hysteria2, proxy, warpbox и xsteer молча не поедут.
+#
+# Это НЕ пин версии: номер для установки выбирает само ядро (`steer plugin ensure net1`), а панель
+# по этим двум числам решает только одно — звать ensure или нет. Поэтому новые версии net1
+# (1.8, 2.0, ...) проходят проверку сами собой и панель к ним не лезет.
+#
+# Источник истины — version.json (`products.steer.net1_min` и `products.steer.net1_core`): он
+# обновляется без перевыпуска панели. Значения ниже — запасные, работают без сети, на старом
+# version.json без этих полей и при ZM_STL_NOREQ=1.
 STL_NET1_VER="1.7.0"
 STL_NET1_CORE="2.3.0"
+# Отметка «ensure net1 уже отработал на этом ядре», строка "<ядро> <версия net1|->".
+# Нужна ровно для одного случая: версию плагина не разобрать (новый формат манифеста в будущих
+# ядрах). Без неё панель считает net1 устаревшим каждый прогон и висит в ensure по 5 минут
+# на роутере без интернета.
+STL_NET1_OK="$ST_DIR/net1.ok"
 # С ядра 2.3.0 пакет ядра сам снимает старые пакеты модулей и переводит их выходы на плагины
 # в одной транзакции — сносить ядро перед установкой больше не нужно и вредно.
 STL_INPLACE_CORE="2.3.0"
@@ -6607,6 +6624,26 @@ _stl_rel() {
 	[ -s "$f" ] && { echo "$f"; return 0; }
 	return 1
 }
+
+# Порог из version.json по имени поля в products.steer. Молча отдаёт 1, если сети нет, файла нет,
+# поля нет или в нём мусор — вызывающий обязан иметь запасное значение. Так обновление требований
+# к плагинам не требует перевыпуска панели, а офлайн и старый version.json ничего не ломают.
+_stl_rel_num() {
+	local f v n
+	[ -n "$ZM_STL_NOREQ" ] && return 1
+	f="$(_stl_rel 2>/dev/null)" || return 1
+	[ -n "$f" ] || return 1
+	v="$(jsonfilter -i "$f" -e "@.products.steer.$1" 2>/dev/null)"
+	n="$(_stl_ver_norm "$v" 2>/dev/null)" || return 1
+	[ -n "$n" ] || return 1
+	printf '%s' "$n"
+}
+
+# Нижняя граница версии net1: ниже неё плагины протоколов на этом ядре не поднимутся.
+_stl_net1_min() { _stl_rel_num net1_min || printf '%s' "$STL_NET1_VER"; }
+
+# С какого ядра действует требование к net1: на более старых ядрах плагин не трогаем вовсе.
+_stl_net1_core() { _stl_rel_num net1_core || printf '%s' "$STL_NET1_CORE"; }
 
 _stl_pin() { local v; v="$(head -n1 "$STL_PIN" 2>/dev/null)"; _stl_ver_ok "$v" && echo "$v"; }
 
@@ -10521,7 +10558,7 @@ tg_args_migrate() {
 }
 
 tg_args_set() {
-	local id="$1" args init was="" port t bad="" out
+	local id="$1" args init was="" port t bad="" out txh=""
 	case "$id" in socks5|rust) ;; *) echo '{"error":"параметры запуска меняются только у SOCKS5 (Go) и Rust"}'; return 1 ;; esac
 	init="$(_tg_auto_init "$id")"
 	[ -f "$init" ] || { echo '{"error":"прокси не установлен"}'; return 1; }
@@ -10565,7 +10602,10 @@ tg_args_set() {
 	out="$(_tg_args_probe "$id")"
 	_tg_bk restore
 	"$init" restart >/dev/null 2>&1
-	printf '{"error":"С новыми параметрами прокси не запустился — вернули прежние, прокси работает как раньше","log":"%s"}\n' "$(esc_ml "$out")"
+	case " $args " in *" --transparent "*)
+		txh=" Флаг --transparent требует tg-ws-proxy-rs $TG_RS_TX_MIN и новее — проверьте версию прокси, nft и iproute2" ;;
+	esac
+	printf '{"error":"С новыми параметрами прокси не запустился — вернули прежние, прокси работает как раньше.%s","log":"%s"}\n' "$(esc "$txh")" "$(esc_ml "$out")"
 	return 1
 }
 
@@ -29181,11 +29221,37 @@ _stl_plug_ver() {
 # ABI net1 1.6. Возвращает 0, если плагин надо обновить, — в том числе когда версию не узнать:
 # лучше лишний раз позвать ensure, чем оставить vless и hysteria2 неработающими.
 _stl_net1_need() {
-	local core="$1" cur
+	local core="$1" cur min
 	_stl_ver_ok "$core" || return 1
-	_st_ver_lt "$core" "$STL_NET1_CORE" && return 1
+	_st_ver_lt "$core" "$(_stl_net1_core)" && return 1
 	cur="$(_stl_plug_ver "$STL_LIB_MODS")"
-	[ -n "$cur" ] && ! _st_ver_lt "$cur" "$STL_NET1_VER" && return 1
+	# Версия не разобралась. Если ensure на этом ядре уже отработал — второй раз не лезем:
+	# определить всё равно нечего, а прогон на роутере без сети упрётся в пятиминутный таймаут.
+	if [ -z "$cur" ]; then
+		_stl_net1_ok "$core" && return 1
+		return 0
+	fi
+	min="$(_stl_net1_min)"
+	_st_ver_lt "$cur" "$min" || return 1
+	return 0
+}
+
+# Отметка об успешном ensure: "<ядро> <версия net1|->". Ключ — версия ядра, поэтому смена ядра
+# отметку не подхватывает и проверка делается заново.
+_stl_net1_ok() {
+	local c
+	[ -s "$STL_NET1_OK" ] || return 1
+	c="$(head -n1 "$STL_NET1_OK" 2>/dev/null)"
+	c="${c%% *}"
+	[ -n "$c" ] && [ "$c" = "$1" ]
+}
+
+_stl_net1_mark() {
+	mkdir -p "$ST_DIR" 2>/dev/null
+	# Через временный файл: параллельный прогон не должен прочитать половину строки.
+	printf '%s %s\n' "$1" "${2:--}" > "$STL_NET1_OK.$$" 2>/dev/null &&
+		mv -f "$STL_NET1_OK.$$" "$STL_NET1_OK" 2>/dev/null
+	rm -f "$STL_NET1_OK.$$" 2>/dev/null
 	return 0
 }
 
@@ -29256,14 +29322,14 @@ _stl_purge() {
 		return 1
 	fi
 	stl_leftovers >/dev/null 2>&1
-	rm -f "$ST_DIR/core.arch"
+	rm -f "$ST_DIR/core.arch" "$STL_NET1_OK"
 	[ -f "$ST_OWNED" ] && sed -i '/^pkg \(steer\|libsteer\)[a-z0-9-]*$/d' "$ST_OWNED"
 	[ -f /etc/apk/world ] && _stl_world_drop steer steer-core steer-extended libsteer libsteer-wolfssl $(for m in $STL_MODS warpbox; do printf 'steer-%s ' "$m"; done)
 	return 0
 }
 
 stl_engine_install() {
-	local ver="$1" arch m p n f mods="" pkgs files="" old="" back="" legacy="" keep="$STL_TMP/spec.keep" was_on="" rc p21="" plug="" STL_CORE_ARCH=""
+	local ver="$1" arch m p n f mods="" pkgs files="" old="" back="" legacy="" keep="$STL_TMP/spec.keep" was_on="" rc p21="" plug="" minv="" STL_CORE_ARCH=""
 	shift
 	_stl_ver_ok "$ver" || { echo "ОШИБКА: версия ядра steer $ver — нужна 2.0.0 или новее"; return 1; }
 	arch="$(_rb_arch)"
@@ -29405,8 +29471,10 @@ stl_engine_install() {
 		elif _stl_net1_need "$ver"; then
 			# Плагин уже стоит — _stl_plug_add его пропустит, а свежему ядру нужен net1 новее.
 			# Без этого vless и hysteria2 после обновления ядра молча не поднимаются.
-			_stl_say "Плагин $STL_LIB_MODS старше $STL_NET1_VER, а ядру $ver нужен $STL_NET1_VER — обновляем"
-			if ! { _stl_plug_ensure "$STL_LIB_MODS" && ! _stl_net1_need "$ver"; }; then
+			minv="$(_stl_net1_min)"
+			_stl_say "Плагин $STL_LIB_MODS старше $minv, а ядру $ver нужен $minv — обновляем"
+			_stl_plug_ensure "$STL_LIB_MODS" && _stl_net1_mark "$ver" "$(_stl_plug_ver "$STL_LIB_MODS")"
+			if _stl_net1_need "$ver"; then
 				_stl_say "Плагин $STL_LIB_MODS обновить не удалось — vless и hysteria2 на ядре $ver могут не подняться; обновите плагины в разделе Steer"
 			fi
 		fi
@@ -62039,6 +62107,18 @@ html.zm-theme-dark .zm-toast-warning .zm-toast-icon { color: #9a6700; }
 .zm-tg-args-pre { font-family: ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 12.5px; opacity: .65; white-space: nowrap; }
 .zm-tg-args-in { flex: 1 1 260px; min-width: 0; width: auto !important; }
 .zm-tg-args-hint { margin: 2px 0 0 !important; }
+.zm-tg-tx { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(110,118,129,.28); background: rgba(110,118,129,.05); cursor: pointer; outline: none; transition: border-color .15s, background .15s, box-shadow .15s; }
+.zm-tg-tx:hover { border-color: rgba(26,163,255,.5); }
+.zm-tg-tx:focus-visible { box-shadow: 0 0 0 3px rgba(26,163,255,.35); }
+.zm-tg-tx .zm-switch { margin-top: 1px; }
+.zm-tg-tx-text { min-width: 0; flex: 1 1 auto; }
+.zm-tg-tx-label { font-weight: 600; font-size: 13.5px; line-height: 1.35; }
+.zm-tg-tx .zm-hint { margin: 3px 0 0; }
+.zm-tg-tx .zm-tg-chips { margin-top: 7px; }
+.zm-tg-tx.zm-tg-tx-on { border-color: #1aa3ff; box-shadow: inset 0 0 0 1px #1aa3ff; background: rgba(26,163,255,.07); }
+.zm-tg-tx-add { cursor: pointer; }
+.zm-tg-tx-add:hover { text-decoration: underline; }
+@media (max-width: 600px) { .zm-tg-tx { padding: 11px 12px; } }
 .zm-tg-edit-msg { min-height: 20px; }
 .zm-tg-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 10px; border-radius: 999px; font-size: 12px; line-height: 1.5; }
 .zm-tg-chip-ok { background: rgba(26,127,55,.12); color: #1a7f37; }
@@ -67755,6 +67835,28 @@ return view.extend({
 		function chip(cls, text) { return E('span', { 'class': 'zm-tg-chip ' + cls }, text); }
 		function hasArgs(v, st) { return (v.id === 'socks5' || v.id === 'rust') && !st.uci; }
 		function argsNorm(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
+		/* Прозрачный режим Rust: --transparent появился в tg-ws-proxy-rs 2.8.0 */
+		var TG_TX_FLAG = '--transparent', TG_TX_IF = '--transparent-interface', TG_TX_MIN = '2.8.0';
+		function verLess(a, b) {
+			var x = String(a == null ? '' : a).replace(/^[vV]/, '').split(/[-+_]/)[0].split('.'), y = String(b).split('.'), i, p, q;
+			for (i = 0; i < Math.max(x.length, y.length); i++) {
+				p = parseInt(x[i], 10) || 0; q = parseInt(y[i], 10) || 0;
+				if (p !== q) return p < q;
+			}
+			return false;
+		}
+		function argsHas(s, flag) { return (' ' + argsNorm(s) + ' ').indexOf(' ' + flag + ' ') >= 0; }
+		function argsFlag(s, flag, on) {
+			var toks = argsNorm(s) ? argsNorm(s).split(' ') : [], out = [], i, t;
+			for (i = 0; i < toks.length; i++) {
+				t = toks[i];
+				if (t === flag) continue;
+				if (!on && flag === TG_TX_FLAG && (t === TG_TX_IF || t.indexOf(TG_TX_IF + '=') === 0)) { if (t === TG_TX_IF) i++; continue; }
+				out.push(t);
+			}
+			if (on) out.push(flag);
+			return out.join(' ');
+		}
 		function argsCheck(s) {
 			var a = argsNorm(s), toks = a ? a.split(' ') : [], i, t;
 			if (a.length > 512) return { ok: false, text: 'Слишком длинно — не больше 512 знаков', args: a };
@@ -67769,8 +67871,32 @@ return view.extend({
 		function editPanel(v, st) {
 			var dr = editDraft[v.id] || (editDraft[v.id] = { port: String(st.port || v.port), key: st.key || '', args: st.args || '', busy: false, net: null });
 			var withArgs = hasArgs(v, st);
+			var txOk = withArgs && v.id === 'rust';
+			var txOn = txOk && argsHas(dr.args, TG_TX_FLAG);
+			var txSw = null, txBox = null;
 			var argsIn = withArgs ? E('input', { 'type': 'text', 'class': 'cbi-input-text zm-tg-edit-in zm-tg-args-in', 'value': dr.args, 'spellcheck': 'false', 'autocapitalize': 'off', 'autocomplete': 'off', 'aria-label': 'Параметры после порта' }) : null;
 			var argsPre = E('span', { 'class': 'zm-tg-args-pre' }), argsMsg = E('div', { 'class': 'zm-tg-edit-msg' });
+			if (txOk) {
+				var txChips = E('div', { 'class': 'zm-tg-chips' }), txLan = (data && data.lan_dev) || '';
+				if (st.version && verLess(st.version, TG_TX_MIN)) txChips.appendChild(chip('zm-tg-chip-wait', '⚠ нужна версия ' + TG_TX_MIN + ' и новее — у вас ' + st.version));
+				if (data && data.nft === false) txChips.appendChild(chip('zm-tg-chip-bad', '✕ нет nft — режим не заработает'));
+				if (txLan && txLan !== 'br-lan') txChips.appendChild(E('span', { 'class': 'zm-tg-chip zm-tg-chip-wait zm-tg-tx-add', 'title': 'Подставить интерфейс вашей LAN', 'click': function(ev) {
+					ev.stopPropagation();
+					if (argsHas(dr.args, TG_TX_IF)) return;
+					dr.args = (argsNorm(dr.args) ? argsNorm(dr.args) + ' ' : '') + TG_TX_IF + ' ' + txLan;
+					argsIn.value = dr.args; paint();
+				} }, '+ ' + TG_TX_IF + ' ' + txLan));
+				txSw = E('div', { 'class': 'zm-switch' + (txOn ? ' zm-switch-on' : '') }, [ E('span') ]);
+				txBox = E('div', {
+					'class': 'zm-tg-tx' + (txOn ? ' zm-tg-tx-on' : ''), 'role': 'switch', 'aria-checked': txOn ? 'true' : 'false', 'tabindex': '0',
+					'click': function() { setTx(!argsHas(dr.args, TG_TX_FLAG)); },
+					'keydown': function(ev) { if (ev.key === ' ' || ev.key === 'Enter') { ev.preventDefault(); setTx(!argsHas(dr.args, TG_TX_FLAG)); } }
+				}, [ txSw, E('div', { 'class': 'zm-tg-tx-text' }, [
+					E('div', { 'class': 'zm-tg-tx-label' }, 'Прозрачный режим'),
+					E('div', { 'class': 'zm-hint' }, 'Telegram на устройствах LAN работает напрямую — прокси сам перехватывает его соединения и уводит в туннель. В параметры добавится ' + TG_TX_FLAG + ', интерфейс по умолчанию — br-lan.'),
+					txChips
+				]) ]);
+			}
 			var portIn = E('input', { 'type': 'text', 'inputmode': 'numeric', 'class': 'cbi-input-text zm-tg-edit-in zm-tg-edit-port', 'value': dr.port, 'maxlength': '5', 'aria-label': 'Порт' });
 			var keyIn = v.kind === 'proto' ? E('input', { 'type': 'text', 'class': 'cbi-input-text zm-tg-edit-in zm-tg-edit-key', 'value': dr.key, 'spellcheck': 'false', 'autocapitalize': 'off', 'autocomplete': 'off', 'aria-label': 'Ключ' }) : null;
 			if (keyIn) zm.secretIn(keyIn);
@@ -67788,6 +67914,12 @@ return view.extend({
 				else if (st.secret && st.secret.length > 34 && st.secret.slice(0, 2) === 'ee') sec = 'ee' + k + st.secret.slice(34);
 				return 'tg://proxy?server=' + host + '&port=' + p + '&secret=' + sec;
 			}
+			function setTx(on) {
+				if (!txOk) return;
+				var next = argsFlag(dr.args, TG_TX_FLAG, on);
+				if (next !== argsNorm(dr.args)) { dr.args = next; argsIn.value = next; }
+				paint();
+			}
 			function paint() {
 				var pc = portCheck(v, st, dr.port), kc = keyIn ? keyCheck(v, dr.key) : { ok: true };
 				portMsg.innerHTML = '';
@@ -67799,6 +67931,12 @@ return view.extend({
 				if (keyIn) {
 					keyMsg.innerHTML = '';
 					keyMsg.appendChild(chip(kc.ok ? 'zm-tg-chip-ok' : 'zm-tg-chip-bad', (kc.ok ? '✓ ' : '✕ ') + kc.text));
+				}
+				if (txBox) {
+					var txNow = argsHas(dr.args, TG_TX_FLAG);
+					txSw.classList.toggle('zm-switch-on', txNow);
+					txBox.classList.toggle('zm-tg-tx-on', txNow);
+					txBox.setAttribute('aria-checked', txNow ? 'true' : 'false');
 				}
 				var ac = withArgs ? argsCheck(dr.args) : { ok: true, args: '' };
 				if (withArgs) {
@@ -67878,6 +68016,7 @@ return view.extend({
 					keyMsg
 				])
 			]));
+			if (txBox) rows.push(txBox);
 			if (argsIn) rows.push(E('div', { 'class': 'zm-tg-edit-row zm-tg-args-row' }, [
 				E('label', { 'class': 'zm-tg-edit-label' }, 'Параметры после порта'),
 				E('div', { 'class': 'zm-tg-edit-field' }, [
@@ -68404,6 +68543,8 @@ return view.extend({
 					st.installed ? E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Порт'), E('span', {}, [ String(st.port || v.port) ]) ]) : E([]),
 					st.installed && hasArgs(v, st) && argsNorm(st.args) !== argsNorm(st.argsDef) ? E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Параметры'),
 						E('span', { 'class': 'zm-tg-key', 'title': st.args || 'без параметров' }, [ st.args ? 'свои' : 'без параметров' ]) ]) : E([]),
+					st.installed && v.id === 'rust' && !st.uci && argsHas(st.args, TG_TX_FLAG) ? E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Режим'),
+						E('span', {}, [ chip('zm-tg-chip-ok', '✓ прозрачный') ]) ]) : E([]),
 					st.installed && st.secret ? E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Ключ'),
 						zm.secretBox(E('span', { 'class': 'zm-tg-key' }, [ st.secret.length > 22 ? st.secret.slice(0, 10) + '…' + st.secret.slice(-8) : st.secret ]), st.secret) ]) : E([]),
 					pkgNote || E([]),
@@ -78913,6 +79054,10 @@ html[data-theme="dark"] #zmw-view .zm-tile.zm-active::before { color: #a594ff; }
 html[data-theme="retro"] #zmw-view .zm-tg-link-card { background: #ffffff; color: #000000; border: 2px solid; border-color: #808080 #ffffff #ffffff #808080; border-radius: 0; }
 #zmw-view .zm-tg-link-box { background: var(--console); color: #86efac; border-radius: 12px; font-family: var(--mono); font-size: 13.5px; }
 #zmw-view .zm-tg-edit { background: var(--surface-2); border: 1px solid var(--border, rgba(100,116,139,.22)); border-radius: 14px; }
+#zmw-view .zm-tg-tx { background: var(--surface-2); border-color: var(--border, rgba(100,116,139,.22)); border-radius: 14px; }
+#zmw-view .zm-tg-tx:hover { border-color: var(--a1); }
+#zmw-view .zm-tg-tx.zm-tg-tx-on { border-color: var(--a1); box-shadow: inset 0 0 0 1px var(--a1); background: var(--grad-soft); }
+#zmw-view .zm-tg-tx:focus-visible { box-shadow: 0 0 0 3px var(--ring); }
 #zmw-view .zm-tg-chip-ok { background: var(--ok-bg); color: var(--ok); }
 #zmw-view .zm-tg-chip-bad { background: var(--bad-bg); color: var(--bad); }
 #zmw-view .zm-tg-chip-wait { background: var(--warn-bg); color: var(--warn); }
