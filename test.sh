@@ -20899,6 +20899,96 @@ do_install_zapret2() {
 	return $rc
 }
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Стратегии «из коробки» после установки Zapret: основная v7 → YouTube Yv37 → googlevideo gVideo12.
+# Порядок неслучайный: strategy_set_v и strategy_set_youtube переписывают блок NFQWS_OPT
+# целиком, поэтому YouTube и gVideo ставятся после основной, а gVideo — самым последним:
+# он вставляет свой профиль в начало блока.
+# Списки живут на GitHub и меняются: если нужного номера там ещё нет, берём ближайший
+# с меньшим номером — установка не останется совсем без YouTube.
+# ─────────────────────────────────────────────────────────────────────────────
+ZM_DEF_V="v7"
+ZM_DEF_YV="Yv37"
+ZM_DEF_GV="12"
+
+# ближайший из имеющихся номеров: точный → наибольший меньше нужного → самый младший
+_zl_nearest() {
+	awk -v w="$1" '
+		/^[0-9]+$/ { n = $1 + 0; v[++k] = n; if (k == 1 || n < lo) lo = n }
+		END {
+			if (!k) exit
+			near = -1
+			for (i = 1; i <= k; i++) {
+				if (v[i] == w) { print w + 0; exit }
+				if (v[i] < w && v[i] > near) near = v[i]
+			}
+			print (near >= 0 ? near : lo)
+		}'
+}
+
+_zl_yv_pick() {
+	local f n
+	f="$(_yv_file)"
+	[ -s "$f" ] || return 0
+	n="$(sed -n 's/^#[[:space:]]*Yv\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$f" | _zl_nearest "$1")"
+	[ -n "$n" ] && printf 'Yv%s\n' "$n"
+	return 0
+}
+
+_zl_gv_pick() {
+	local n
+	n="$(_gv_ids 2>/dev/null | _zl_nearest "$1")"
+	[ -n "$n" ] && printf '%s\n' "$n"
+	return 0
+}
+
+# YouTube + gVideo. Вызывать внутри _zc_lift, после основной стратегии и перед _zc_drop.
+_zl_default_extras() {
+	local yv gv bad=""
+	# без списков вариант не выбрать — пробуем скачать; без сети остаются прежние списки
+	[ -s "$(_yv_file)" ] || do_yv_download >/dev/null 2>&1
+	_str_path StrGVideo >/dev/null 2>&1
+
+	ZM_NO_RESTART=1                  # один перезапуск в конце, а не после каждого блока
+
+	if [ -f "$YV_OFF_FLAG" ]; then
+		echo "   · YouTube помечен выключенным — не трогаем"
+	else
+		yv="$(_zl_yv_pick "${ZM_DEF_YV#Yv}")"
+		if [ -z "$yv" ]; then
+			echo "!! Список стратегий YouTube не загрузился — оставлен базовый Yv08"
+		else
+			[ "$yv" = "$ZM_DEF_YV" ] || echo "   · В списке нет $ZM_DEF_YV — ставим ближайший $yv"
+			case "$(strategy_set_youtube "$yv" 2>/dev/null)" in
+				*'"ok":true'*) echo "   ✓ YouTube — $yv" ;;
+				*) bad=1; echo "!! Стратегия YouTube $yv не применилась" ;;
+			esac
+		fi
+	fi
+	ZM_NO_RESTART=""
+
+	# gVideo уже выбран раньше — это не «по умолчанию», оставляем как есть
+	gv="$(_zo_gv_want)"
+	if [ -n "$gv" ]; then
+		echo "   · Обход googlevideo уже настроен (gVideo$gv) — оставляем"
+		gv=""
+	elif [ -z "$(_gv_ids 2>/dev/null)" ]; then
+		echo "!! Список gVideo не загрузился — обход googlevideo.com не добавлен"
+	else
+		gv="$(_zl_gv_pick "$ZM_DEF_GV")"
+	fi
+	if [ -n "$gv" ]; then
+		[ "$gv" = "$ZM_DEF_GV" ] || echo "   · В списке нет gVideo$ZM_DEF_GV — ставим ближайший gVideo$gv"
+		case "$(zapret_opt_set "gv:$gv" 2>/dev/null)" in
+			*'"error"'*) bad=1; echo "!! Обход googlevideo gVideo$gv не применился" ;;
+			*) echo "   ✓ Обход googlevideo — gVideo$gv" ;;
+		esac
+	else
+		zapret_restart              # иначе правки YouTube останутся без перезапуска
+	fi
+	[ -z "$bad" ]
+}
+
 do_install_zapret_full() {
 	local r bad=""
 	do_install_zapret || return 1
@@ -20907,15 +20997,17 @@ do_install_zapret_full() {
 	if _nochange_strategy; then echo "==> Стратегия помечена #nochange — оставляем её как есть"
 	else
 		_zc_lift
-		echo "==> Применяем базовую стратегию v7"
-		r="$(strategy_set_v v7 2>/dev/null)"
-		case "$r" in *'"error"'*) bad=1; echo "!! Базовая стратегия v7 не применилась: $(printf '%s' "$r" | jsonfilter -e '@.error' 2>/dev/null)" ;; esac
-	fi
+		echo "==> Применяем базовую стратегию $ZM_DEF_V"
+		r="$(strategy_set_v "$ZM_DEF_V" 2>/dev/null)"
+		case "$r" in *'"error"'*) bad=1; echo "!! Базовая стратегия $ZM_DEF_V не применилась: $(printf '%s' "$r" | jsonfilter -e '@.error' 2>/dev/null)" ;; esac
 
-	if ! _nochange_strategy; then
 		echo "==> Настраиваем игровую стратегию Gv1"
 		r="$(game_set 1 2>/dev/null)"
 		case "$r" in *'"error"'*) bad=1; echo "!! Игровая стратегия Gv1 не применилась: $(printf '%s' "$r" | jsonfilter -e '@.error' 2>/dev/null)" ;; esac
+
+		# YouTube и обход googlevideo — после основной и игровой: они переписывают тот же блок NFQWS_OPT
+		echo "==> Настраиваем YouTube ($ZM_DEF_YV) и обход googlevideo (gVideo$ZM_DEF_GV)"
+		_zl_default_extras || bad=1
 	fi
 	_zc_drop
 
@@ -77661,6 +77753,9 @@ function boot() {
    Проведите по нему мышкой (или пальцем) — снег разлетается пылью, а в валу
    остаётся расчищенная ложбинка: чем быстрее жест, тем шире и глубже след.
    Дальше снег снова потихоньку заметает прореху.
+   Вал не обваливается рывком: лопата снимает почти одинаковую глубину
+   независимо от высоты намёта, а видимая кромка оседает плавно и тем
+   медленнее, чем выше шапка.
    Цвет подстраивается под тему: на тёмной снег светится, на светлой снежинки
    тёмно-синие (не чёрные) — так их видно и на белом фоне, и на цветных плитках.
    Выключается в «Оформление → Фон и плавность». */
@@ -77709,7 +77804,7 @@ var ZMSNOW = (function () {
 		for (i = 1; i <= 9; i++) SPR[i] = sprite(i);
 	}
 	function st(nb) {
-		var s = { nb: nb, acc: new Float32Array(nb), bump: new Float32Array(nb), pv: 0, path: null, pk: '', line: null, grad: null, gk: '', any: false }, i, u;
+		var s = { nb: nb, acc: new Float32Array(nb), bump: new Float32Array(nb), vis: new Float32Array(nb), tgt: new Float32Array(nb), pv: 0, path: null, pk: '', line: null, grad: null, gk: '', any: false }, i, u;
 		/* acc стартует с нуля: пока ни одна снежинка не упала, сугроба нет.
 		   bump — заранее нарисованный рельеф: пологие дюны поверх мелкой ряби,
 		   чтобы на большой высоте вал выглядел как настоящий намёт, а не как забор */
@@ -77761,6 +77856,39 @@ var ZMSNOW = (function () {
 		r = cap * (1 - Math.exp(-v / KK)) * s.bump[i];
 		return r > cap ? cap : r;
 	}
+	/* видимая высота — то, что реально нарисовано. acc меняется мгновенно
+	   (лопата срезала — и всё), а глаз должен видеть, как вал оседает: vis догоняет acc по кадрам */
+	function vht(s, i) {
+		if (!s) return 0;
+		if (i < 0) i = 0; else if (i >= s.nb) i = s.nb - 1;
+		return s.vis[i];
+	}
+	/* осадка видимой кромки. Физическая высота меняется мгновенно,
+	   поэтому наметаем быстро, а таем плавно и вдобавок ограничиваем скорость
+	   оседания: даже большой срез не схлопывается за один кадр, но кромка
+	   и не отстаёт от лопаты — догоняет её за доли секунды */
+	function smooth(dt) {
+		var s = SILL, i, n, v, up, dn, d, t, lim;
+		if (!s) return;
+		if (!(dt > 0)) dt = .016;
+		n = s.nb;
+		t = s.tgt;
+		up = 1 - Math.exp(-dt / .06);
+		dn = 1 - Math.exp(-dt / .12);
+		lim = 1100 * dt;                  /* px за кадр — предел скорости оседания */
+		for (i = 0; i < n; i++) t[i] = hgt(s, i, CAP);
+		for (i = 0; i < n; i++) {
+			v = t[i];
+			d = v - s.vis[i];
+			if (d > .04) { s.vis[i] += d * up; s.pv++; }
+			else if (d < -.04) {
+				d *= dn;
+				if (d < -lim) d = -lim;
+				s.vis[i] += d;
+				s.pv++;
+			} else if (d !== 0) s.vis[i] = v;
+		}
+	}
 	/* лопата: снять с колонки заданную долю её высоты.
 	   Считаем обратным ходом от формулы высоты, поэтому срез получается ровный
 	   при любой высоте вала — и на 10 px, и на 400 px */
@@ -77774,7 +77902,10 @@ var ZMSNOW = (function () {
 		h1 = 1 - Math.exp(-v / KK);
 		h2 = h1 * (1 - (frac > .96 ? .96 : frac));
 		/* у самого основания лопата не «подъедает» остаток, а чистит до нуля */
-		if (h2 < .07) {
+		/* у самого основания лопата не «подъедает» остаток, а чистит до нуля —
+		   но только когда под ней уже совсем тонкий слой: доля от потолка здесь не годится,
+		   иначе высокий вал обнулялся бы задолго до земли */
+		if (h2 * CAP < 6) {
 			a[i] = 0;
 		} else {
 			nv = -KK * Math.log(1 - h2);
@@ -77800,15 +77931,19 @@ var ZMSNOW = (function () {
 	}
 	/* один взмах в точке: гауссов профиль по колонкам.
 	   Чем выше сугроб, тем шире берёт лопата; чем быстрее жест, тем глубже срез */
-	function carve(x, y, dist) {
-		var s = SILL, cw, k, rad, frac, hh, i, i0, i1, dd, wg, hit = 0;
+	function carve(x, y, dist, power) {
+		var s = SILL, cw, k, rad, frac, hh, bite, i, i0, i1, dd, wg, hit = 0;
 		if (!s || !s.any) return;
 		cw = W / s.nb;
 		k = x / cw;
 		hh = hgt(s, Math.floor(k), CAP);
 		rad = Math.min(130, 40 + hh * .16) / cw;
-		frac = .05 + dist / 87;
-		if (frac > .9) frac = .9;
+		/* лопата снимает примерно одинаковую глубину за шаг, а не долю высоты:
+		   на высоком валу тот же жест убирает меньше снега, поэтому сугроб не
+		   обваливается целиком, когда мышка идёт по его низу */
+		bite = (5 + dist * .55) * (power || 1);
+		frac = bite / (hh > 26 ? hh : 26);
+		if (frac > .45) frac = .45;
 		i0 = Math.max(0, Math.floor(k - rad * 2.2));
 		i1 = Math.min(s.nb - 1, Math.ceil(k + rad * 2.2));
 		for (i = i0; i <= i1; i++) {
@@ -77821,7 +77956,7 @@ var ZMSNOW = (function () {
 	}
 	function crestAt(x) {
 		if (!SILL) return H;
-		return H - hgt(SILL, Math.floor(x / Math.max(1, W) * SILL.nb), CAP);
+		return H - vht(SILL, Math.floor(x / Math.max(1, W) * SILL.nb));
 	}
 	function pointerOut() { PX = -1; PY = -1; }
 	function onPointer(e) {
@@ -77853,7 +77988,7 @@ var ZMSNOW = (function () {
 		y = e.clientY;
 		if (x < 0 || x > W || y < 0 || y > H) return;
 		if (y < crestAt(x) - 6) return;
-		carve(x, y, 90);           /* клик — копнуть разом */
+		carve(x, y, 90, 1.8);      /* клик — копнуть разом, без мгновенного обвала */
 		PX = x;
 		PY = y;
 	}
@@ -77861,9 +77996,9 @@ var ZMSNOW = (function () {
 	   поэтому у бортов нет косых срезов и полоса доходит до самого края */
 	function shape(s, y, cap, x0, x1) {
 		var n = s.nb, step = (x1 - x0) / n, i, a = [], p, ln, mx, my, last;
-		a.push([ x0, y - Math.max(.9, hgt(s, 0, cap)) ]);
-		for (i = 0; i < n; i++) a.push([ x0 + step * (i + .5), y - hgt(s, i, cap) ]);
-		a.push([ x1, y - Math.max(.9, hgt(s, n - 1, cap)) ]);
+		a.push([ x0, y - Math.max(.9, vht(s, 0)) ]);
+		for (i = 0; i < n; i++) a.push([ x0 + step * (i + .5), y - vht(s, i) ]);
+		a.push([ x1, y - Math.max(.9, vht(s, n - 1)) ]);
 		last = a.length - 1;
 		p = new Path2D();
 		ln = new Path2D();
@@ -77937,13 +78072,14 @@ var ZMSNOW = (function () {
 				if (f.x < -16) f.x = W + 12;
 				else if (f.x > W + 16) f.x = -12;
 				k = Math.floor(f.x / Math.max(1, W) * SILL.nb);
-				top = H - hgt(SILL, k, CAP);
+				top = H - vht(SILL, k);
 				if (f.y >= top) {
 					dep(SILL, k, .32 + f.depth * .62);
 					seed(f, 0);
 				}
 			}
 			relax(dt);
+			smooth(dt);
 		}
 		for (i = PUFF.length - 1; i >= 0; i--) {
 			p = PUFF[i];
@@ -77958,7 +78094,7 @@ var ZMSNOW = (function () {
 	function caps() {
 		var y, key, i, hmax = 0, h;
 		if (!SILL || !P2D || !SILL.any) return;
-		for (i = 0; i < SILL.nb; i++) { h = hgt(SILL, i, CAP); if (h > hmax) hmax = h; }
+		for (i = 0; i < SILL.nb; i++) { h = SILL.vis[i]; if (h > hmax) hmax = h; }
 		if (hmax < .4) return;
 		y = H - 1;
 		key = W + ':' + y + ':' + SILL.pv + ':' + Math.round(CAP);
