@@ -76271,8 +76271,8 @@ function lookPage() {
 				E('div', { 'class': 'zm-lk-bgpick' }, [ E('div', { 'class': 'zm-lk-bgname' }, [ ak ? 'Сейчас: ' + ANIMS.filter(function (a) { return a.id === ak; })[0].name : 'Сейчас: фон выключен' ]), lpk.el, lrr.el,
 					E('button', { 'type': 'button', 'class': 'cbi-button', 'disabled': ak ? null : '', 'click': function () { bgoEnter(); } }, [ 'Скрыть панель — оставить только фон' ]) ])
 			]));
-			kids.push(lookCard('Снег за окном', 'Зимнее оформление для любой темы: снег идёт за окном и ложится сугробом полосой вдоль нижнего края окна. Включён по умолчанию — выключить можно только здесь.', [
-				lookSw(!!L.snow, 'Снег', L.snow ? 'Идёт и ложится снежным валом внизу окна. Выключите, если мешает или экономите заряд' : 'Выключен — панель выглядит как обычно', function () { lookSet('snow', L.snow ? 0 : 1); paint(); })
+			kids.push(lookCard('Снег за окном', 'Зимнее оформление для любой темы: снег идёт за окном и наметает сугроб вдоль нижнего края. За несколько минут вал поднимается до середины экрана — проведите по нему мышкой, чтобы расчистить. Включён по умолчанию — выключить можно только здесь.', [
+				lookSw(!!L.snow, 'Снег', L.snow ? 'Наметает сугроб внизу окна; проведите по нему мышкой — расчищает. Выключите, если мешает или экономите заряд' : 'Выключен — панель выглядит как обычно', function () { lookSet('snow', L.snow ? 0 : 1); paint(); })
 			]));
 			kids.push(lookCard('Плавность', 'Эти настройки ваши личные: они не входят в тему и не сбрасываются при её смене.', [
 				lookRow('Кадров в секунду', lookSeg([ [ 15, '15' ], [ 30, '30' ], [ 60, '60' ] ], L.fps, function (v) { lookSet('fps', +v); paint(); })),
@@ -77354,17 +77354,22 @@ function boot() {
 	});
 }
 
-/* ===== ZMSNOW: зимний снег — падает за окном и ложится только на дно браузера =====
+/* ===== ZMSNOW: зимний снег — падает за окном и наметает сугроб внизу =====
    Снежинки просто летят вниз: ни на карточках, ни на вкладках, ни на меню ничего
-   не оседает. Сугроб копится одной полосой вдоль нижней кромки окна, во всю ширину,
-   от левой стенки до правой. В начале его нет совсем — он нарастает с нуля.
+   не оседает. Внизу окна растёт один сугроб во всю ширину: он нарастает с нуля
+   и за несколько минут поднимается до середины экрана.
+   Проведите по нему мышкой (или пальцем) — снег разлетается пылью, а в валу
+   остаётся расчищенная ложбинка: чем быстрее жест, тем шире и глубже след.
+   Дальше снег снова потихоньку заметает прореху.
    Цвет подстраивается под тему: на тёмной снег светится, на светлой снежинки
    тёмно-синие (не чёрные) — так их видно и на белом фоне, и на цветных плитках.
    Выключается в «Оформление → Фон и плавность». */
 var ZMSNOW = (function () {
 	var CV = null, CX = null, RAF = 0, LAST = 0, TW = 0;
 	var W = 0, H = 0, D = 1, MODE = 'dark', DIRTY = true, RTM = 0;
-	var FLAKES = [], SILL = null, SPR = {}, CAP = 11;
+	var FLAKES = [], SILL = null, SPR = {}, PUFF = [];
+	var CAP = 400, KK = 40;                 /* CAP — предел высоты, KK — скорость насыщения */
+	var PX = -1, PY = -1;                   /* последняя точка «лопаты» */
 	var P2D = typeof window.Path2D === 'function';
 
 	function rnd(a, b) { return a + Math.random() * (b - a); }
@@ -77404,9 +77409,14 @@ var ZMSNOW = (function () {
 		for (i = 1; i <= 9; i++) SPR[i] = sprite(i);
 	}
 	function st(nb) {
-		var s = { nb: nb, acc: new Float32Array(nb), bump: new Float32Array(nb), pv: 0, path: null, pk: '', line: null, grad: null, gk: '', any: false }, i;
-		/* acc стартует с нуля: пока ни одна снежинка не упала, сугроба нет */
-		for (i = 0; i < nb; i++) s.bump[i] = rnd(.7, 1.12);
+		var s = { nb: nb, acc: new Float32Array(nb), bump: new Float32Array(nb), pv: 0, path: null, pk: '', line: null, grad: null, gk: '', any: false }, i, u;
+		/* acc стартует с нуля: пока ни одна снежинка не упала, сугроба нет.
+		   bump — заранее нарисованный рельеф: пологие дюны поверх мелкой ряби,
+		   чтобы на большой высоте вал выглядел как настоящий намёт, а не как забор */
+		for (i = 0; i < nb; i++) {
+			u = i / nb;
+			s.bump[i] = 1 + .085 * Math.sin(u * 17.3 + .7) + .055 * Math.sin(u * 41.9 + 2.3) + .03 * Math.sin(u * 83.7 + 4.1) + rnd(-.012, .012);
+		}
 		return s;
 	}
 	function seed(f, fresh) {
@@ -77439,14 +77449,113 @@ var ZMSNOW = (function () {
 		s.pv++;
 		s.any = true;
 	}
+	/* высота колонки: плавно насыщается у потолка и повторяет рельеф из bump */
 	function hgt(s, i, cap) {
-		var a = s.acc, v;
+		var a, v, r;
 		if (!s) return 0;
 		if (i < 0) i = 0; else if (i >= s.nb) i = s.nb - 1;
+		a = s.acc;
 		v = a[i];
 		if (i > 0) v += a[i - 1] * .4;
 		if (i < s.nb - 1) v += a[i + 1] * .4;
-		return cap * (1 - Math.exp(-v / 2.6)) * s.bump[i];
+		r = cap * (1 - Math.exp(-v / KK)) * s.bump[i];
+		return r > cap ? cap : r;
+	}
+	/* лопата: снять с колонки заданную долю её высоты.
+	   Считаем обратным ходом от формулы высоты, поэтому срез получается ровный
+	   при любой высоте вала — и на 10 px, и на 400 px */
+	function shave(i, frac) {
+		var s = SILL, a, v, h1, h2, nv;
+		if (!s || frac <= 0) return false;
+		if (i < 0) i = 0; else if (i >= s.nb) i = s.nb - 1;
+		a = s.acc;
+		v = a[i] + (i > 0 ? a[i - 1] * .4 : 0) + (i < s.nb - 1 ? a[i + 1] * .4 : 0);
+		if (v <= .02) return false;
+		h1 = 1 - Math.exp(-v / KK);
+		h2 = h1 * (1 - (frac > .96 ? .96 : frac));
+		/* у самого основания лопата не «подъедает» остаток, а чистит до нуля */
+		if (h2 < .07) {
+			a[i] = 0;
+		} else {
+			nv = -KK * Math.log(1 - h2);
+			a[i] = a[i] - (v - nv);
+			if (a[i] < 0) a[i] = 0;
+		}
+		s.pv++;
+		return true;
+	}
+	/* снежная пыль из-под лопаты */
+	function puff(x, y, f) {
+		var n = 2 + Math.round(f * 7), i, p;
+		for (i = 0; i < n; i++) {
+			PUFF.push({
+				x: x + rnd(-14, 14), y: y + rnd(-8, 8),
+				vx: rnd(-110, 110) * (.45 + f),
+				vy: rnd(-150, -18) * (.45 + f),
+				sz: rnd(1.1, 3) * (.65 + f * .8),
+				lf: rnd(.45, .95), t: 0
+			});
+		}
+		if (PUFF.length > 160) PUFF.splice(0, PUFF.length - 160);
+	}
+	/* один взмах в точке: гауссов профиль по колонкам.
+	   Чем выше сугроб, тем шире берёт лопата; чем быстрее жест, тем глубже срез */
+	function carve(x, y, dist) {
+		var s = SILL, cw, k, rad, frac, hh, i, i0, i1, dd, wg, hit = 0;
+		if (!s || !s.any) return;
+		cw = W / s.nb;
+		k = x / cw;
+		hh = hgt(s, Math.floor(k), CAP);
+		rad = Math.min(130, 40 + hh * .16) / cw;
+		frac = .05 + dist / 87;
+		if (frac > .9) frac = .9;
+		i0 = Math.max(0, Math.floor(k - rad * 2.2));
+		i1 = Math.min(s.nb - 1, Math.ceil(k + rad * 2.2));
+		for (i = i0; i <= i1; i++) {
+			dd = (i + .5 - k) / rad;
+			wg = Math.exp(-dd * dd * 1.6);
+			if (wg < .05) continue;
+			if (shave(i, frac * wg)) hit++;
+		}
+		if (hit) puff(x, y, frac);
+	}
+	function crestAt(x) {
+		if (!SILL) return H;
+		return H - hgt(SILL, Math.floor(x / Math.max(1, W) * SILL.nb), CAP);
+	}
+	function pointerOut() { PX = -1; PY = -1; }
+	function onPointer(e) {
+		var x, y, d, steps, i, px, py;
+		if (!CV || !SILL || !SILL.any) { pointerOut(); return; }
+		if (e.pointerType && e.pointerType !== 'mouse' && e.pointerType !== 'pen' && e.pointerType !== 'touch') return;
+		x = e.clientX;
+		y = e.clientY;
+		if (x < 0 || x > W || y < 0 || y > H) { pointerOut(); return; }
+		/* выше кромки — снега нет, лопате нечего делать */
+		if (y < crestAt(x) - 6) { pointerOut(); return; }
+		if (PX < 0) { PX = x; PY = y; return; }
+		d = Math.sqrt((x - PX) * (x - PX) + (y - PY) * (y - PY));
+		if (d < .6) return;
+		/* быстрый жест за один кадр перескакивает десятки пикселей — режем по отрезку */
+		steps = Math.max(1, Math.ceil(d / 16));
+		for (i = 1; i <= steps; i++) {
+			px = PX + (x - PX) * i / steps;
+			py = PY + (y - PY) * i / steps;
+			carve(px, py, d / steps);
+		}
+		PX = x;
+		PY = y;
+	}
+	function onDown(e) {
+		var x, y;
+		if (!CV || !SILL || !SILL.any) return;
+		x = e.clientX;
+		y = e.clientY;
+		if (x < 0 || x > W || y < 0 || y > H) return;
+		if (y < crestAt(x) - 6) return;
+		carve(x, y, 90);           /* клик — копнуть разом */
+		PX = x;
+		PY = y;
 	}
 	/* кромка сугроба: крайние точки лежат ровно на стенках окна (x0 и x1),
 	   поэтому у бортов нет косых срезов и полоса доходит до самого края */
@@ -77478,22 +77587,24 @@ var ZMSNOW = (function () {
 		p.closePath();
 		return p;
 	}
-	function grad(s, y, cap) {
-		var k = MODE + '|' + y + '|' + cap, g;
+	/* градиент считается по фактической высоте, а не по потолку:
+	   иначе у низкого сугроба кромка красилась бы «серединой» перелива */
+	function grad(s, y, h) {
+		var k = MODE + '|' + y + '|' + Math.round(h), g, top;
 		if (s.gk === k && s.grad) return s.grad;
-		g = CX.createLinearGradient(0, y - cap - 3, 0, y + 2);
+		top = y - (h < 8 ? 8 : h) * 1.06;
+		g = CX.createLinearGradient(0, top, 0, y + 2);
 		if (MODE === 'light') {
-			/* белый снег с холодным синеватым подтоном — не сливается со светлым фоном */
 			g.addColorStop(0, 'rgba(255,255,255,1)');
 			g.addColorStop(.38, 'rgba(248,252,255,1)');
-			g.addColorStop(.66, 'rgba(219,232,248,1)');
-			g.addColorStop(.86, 'rgba(186,206,234,.98)');
-			g.addColorStop(1, 'rgba(163,190,226,.96)');
+			g.addColorStop(.66, 'rgba(222,234,249,1)');
+			g.addColorStop(.86, 'rgba(192,211,237,.99)');
+			g.addColorStop(1, 'rgba(170,195,229,.97)');
 		} else {
-			g.addColorStop(0, 'rgba(255,255,255,.98)');
-			g.addColorStop(.45, 'rgba(246,251,255,.96)');
-			g.addColorStop(.8, 'rgba(226,240,255,.9)');
-			g.addColorStop(1, 'rgba(203,226,255,.8)');
+			g.addColorStop(0, 'rgba(255,255,255,.99)');
+			g.addColorStop(.42, 'rgba(247,251,255,.97)');
+			g.addColorStop(.74, 'rgba(228,241,255,.93)');
+			g.addColorStop(1, 'rgba(205,227,255,.84)');
 		}
 		s.grad = g;
 		s.gk = k;
@@ -77505,7 +77616,8 @@ var ZMSNOW = (function () {
 		if (!SILL) return;
 		a = SILL.acc;
 		n = SILL.nb;
-		k = Math.min(.3, dt * .35);
+		/* совсем мягко: расчищенная ложбинка должна жить, а не зарастать на глазах */
+		k = Math.min(.1, dt * .1);
 		for (i = 1; i < n - 1; i++) {
 			c = a[i];
 			a[i] = c + ((a[i - 1] + a[i + 1]) * .5 - c) * k;
@@ -77513,46 +77625,70 @@ var ZMSNOW = (function () {
 		}
 	}
 	function update(dt) {
-		var w = wind(), i, f, k, top;
-		if (!SILL) return;
-		for (i = 0; i < FLAKES.length; i++) {
-			f = FLAKES[i];
-			f.py = f.y;
-			f.ph += f.sp * dt * 1.7;
-			f.tp += dt * 2.4;
-			f.x += (w * f.depth * .9 + Math.cos(f.ph) * f.sw * 15 * f.depth) * dt;
-			f.y += f.vy * dt;
-			if (f.x < -16) f.x = W + 12;
-			else if (f.x > W + 16) f.x = -12;
-			k = Math.floor(f.x / Math.max(1, W) * SILL.nb);
-			top = H - hgt(SILL, k, CAP);
-			if (f.y >= top) {
-				dep(SILL, k, .32 + f.depth * .62);
-				seed(f, 0);
+		var w = wind(), i, f, k, top, p;
+		if (SILL) {
+			for (i = 0; i < FLAKES.length; i++) {
+				f = FLAKES[i];
+				f.py = f.y;
+				f.ph += f.sp * dt * 1.7;
+				f.tp += dt * 2.4;
+				f.x += (w * f.depth * .9 + Math.cos(f.ph) * f.sw * 15 * f.depth) * dt;
+				f.y += f.vy * dt;
+				if (f.x < -16) f.x = W + 12;
+				else if (f.x > W + 16) f.x = -12;
+				k = Math.floor(f.x / Math.max(1, W) * SILL.nb);
+				top = H - hgt(SILL, k, CAP);
+				if (f.y >= top) {
+					dep(SILL, k, .32 + f.depth * .62);
+					seed(f, 0);
+				}
 			}
+			relax(dt);
 		}
-		relax(dt);
+		for (i = PUFF.length - 1; i >= 0; i--) {
+			p = PUFF[i];
+			p.t += dt;
+			if (p.t >= p.lf) { PUFF.splice(i, 1); continue; }
+			p.vy += 520 * dt;
+			p.vx *= 1 - (dt * 1.7 > .9 ? .9 : dt * 1.7);
+			p.x += p.vx * dt;
+			p.y += p.vy * dt;
+		}
 	}
 	function caps() {
-		var y, key;
+		var y, key, i, hmax = 0, h;
 		if (!SILL || !P2D || !SILL.any) return;
+		for (i = 0; i < SILL.nb; i++) { h = hgt(SILL, i, CAP); if (h > hmax) hmax = h; }
+		if (hmax < .4) return;
 		y = H - 1;
-		key = W + ':' + y + ':' + SILL.pv;
+		key = W + ':' + y + ':' + SILL.pv + ':' + Math.round(CAP);
 		if (SILL.pk !== key) { SILL.path = shape(SILL, y, CAP, 0, W); SILL.pk = key; }
 		if (MODE === 'light') {
 			/* мягкая холодная тень над гребёнкой — чтобы сугроб читался на белом */
 			CX.save();
-			CX.shadowColor = 'rgba(96,130,182,.55)';
+			CX.shadowColor = 'rgba(96,130,182,.5)';
 			CX.shadowBlur = 8;
 			CX.shadowOffsetY = -1;
 			CX.fillStyle = 'rgba(255,255,255,.99)';
 			CX.fill(SILL.path);
 			CX.restore();
 		}
-		CX.fillStyle = grad(SILL, y, CAP);
+		CX.fillStyle = grad(SILL, y, hmax);
 		CX.fill(SILL.path);
+		/* объём: мягкая тень сразу под кромкой, тем заметнее, чем выше вал */
+		if (hmax > 5) {
+			CX.save();
+			CX.clip(SILL.path);
+			CX.strokeStyle = MODE === 'light' ? 'rgba(108,142,193,.26)' : 'rgba(6,14,30,.45)';
+			CX.lineWidth = Math.min(12, 2 + hmax * .04);
+			CX.shadowColor = MODE === 'light' ? 'rgba(96,130,182,.75)' : 'rgba(4,10,24,.85)';
+			CX.shadowBlur = Math.min(34, 9 + hmax * .08);
+			CX.shadowOffsetY = Math.min(14, 3 + hmax * .035);
+			CX.stroke(SILL.line);
+			CX.restore();
+		}
 		if (SILL.line) {
-			CX.strokeStyle = MODE === 'light' ? 'rgba(120,152,198,.85)' : 'rgba(255,255,255,.6)';
+			CX.strokeStyle = MODE === 'light' ? 'rgba(120,152,198,.85)' : 'rgba(255,255,255,.62)';
 			CX.lineWidth = .9;
 			CX.stroke(SILL.line);
 		}
@@ -77569,10 +77705,24 @@ var ZMSNOW = (function () {
 		}
 		CX.globalAlpha = 1;
 	}
+	function dust() {
+		var i, p, sz, sp, a;
+		for (i = 0; i < PUFF.length; i++) {
+			p = PUFF[i];
+			a = 1 - p.t / p.lf;
+			sz = p.sz * (1 + (1 - a) * 1.5);
+			sp = SPR[Math.max(1, Math.min(9, Math.round(sz)))];
+			if (!sp) continue;
+			CX.globalAlpha = a * a * (MODE === 'light' ? .62 : .8);
+			CX.drawImage(sp, p.x - sz / 2, p.y - sz / 2, sz, sz);
+		}
+		CX.globalAlpha = 1;
+	}
 	function render() {
 		CX.clearRect(0, 0, W, H);
 		DIRTY = false;
 		caps();
+		dust();
 		falls();
 	}
 	function frame(ts) {
@@ -77583,6 +77733,7 @@ var ZMSNOW = (function () {
 		RAF = requestAnimationFrame(frame);
 		if (LAST && ts - LAST < 1000 / (LOOK.fps || 30) - 1.5) return;
 		var dt = LAST ? Math.min(.08, (ts - LAST) / 1000) : .033;
+		if (!(dt > 0)) dt = .016;          /* защита от скачка метки времени */
 		LAST = ts;
 		TW += dt;
 		update(dt);
@@ -77598,12 +77749,16 @@ var ZMSNOW = (function () {
 		D = LOOK.dpr === 2 ? Math.min(window.devicePixelRatio || 1, 2) : 1;
 		W = window.innerWidth;
 		H = window.innerHeight;
+		CAP = Math.max(16, H * .5);        /* потолок — середина экрана */
+		KK = CAP * .12;                    /* насыщение: тем медленнее, чем выше потолок */
 		CV.width = Math.round(W * D);
 		CV.height = Math.round(H * D);
 		CV.style.width = W + 'px';
 		CV.style.height = H + 'px';
 		CX.setTransform(D, 0, 0, D, 0, 0);
 		sprites();
+		pointerOut();
+		PUFF.length = 0;
 		SILL = st(Math.max(10, Math.round(W / 13)));
 		fill();
 	}
@@ -77657,6 +77812,11 @@ var ZMSNOW = (function () {
 		window.addEventListener('resize', onResize);
 		document.addEventListener('visibilitychange', vis);
 		window.addEventListener('focus', vis);
+		window.addEventListener('pointermove', onPointer, true);
+		window.addEventListener('pointerdown', onDown, true);
+		window.addEventListener('pointerup', pointerOut, true);
+		window.addEventListener('pointercancel', pointerOut, true);
+		window.addEventListener('blur', pointerOut);
 		document.documentElement.classList.add('zm-snow-on');
 	}
 	function stop() {
@@ -77665,11 +77825,17 @@ var ZMSNOW = (function () {
 		window.removeEventListener('resize', onResize);
 		document.removeEventListener('visibilitychange', vis);
 		window.removeEventListener('focus', vis);
+		window.removeEventListener('pointermove', onPointer, true);
+		window.removeEventListener('pointerdown', onDown, true);
+		window.removeEventListener('pointerup', pointerOut, true);
+		window.removeEventListener('pointercancel', pointerOut, true);
+		window.removeEventListener('blur', pointerOut);
 		if (RTM) { clearTimeout(RTM); RTM = 0; }
 		if (CV && CV.parentNode) CV.parentNode.removeChild(CV);
 		CV = null;
 		CX = null;
 		FLAKES = [];
+		PUFF = [];
 		SILL = null;
 		SPR = {};
 		try { document.documentElement.classList.remove('zm-snow-on'); } catch (e) {}
