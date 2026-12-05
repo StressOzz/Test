@@ -77363,7 +77363,7 @@ function boot() {
    Выключается в «Оформление → Фон и плавность». */
 var ZMSNOW = (function () {
 	var CV = null, CX = null, RAF = 0, LAST = 0, TW = 0;
-	var W = 0, H = 0, D = 1, MODE = 'dark', DIRTY = true;
+	var W = 0, H = 0, D = 1, MODE = 'dark', DIRTY = true, RTM = 0;
 	var FLAKES = [], SILL = null, SPR = {}, CAP = 11;
 	var P2D = typeof window.Path2D === 'function';
 
@@ -77607,19 +77607,39 @@ var ZMSNOW = (function () {
 		SILL = st(Math.max(10, Math.round(W / 13)));
 		fill();
 	}
-	function recolor() {
-		var m = 'dark', bg = '', mm, i;
+	/* Тема определяется по атрибутам, а не по цвету фона: у светлых тем фон часто
+	   задан градиентом (background-image), и background-color остаётся прозрачным —
+	   раньше из-за этого тема считалась тёмной и снежинки не перекрашивались.
+	   applyTheme() ставит data-theme и класс zm-theme-dark до вызова recolor(). */
+	function themeMode() {
+		var h = document.documentElement, t = '', m = null, bg = '', mm, th = null;
+		try { t = h.getAttribute('data-theme') || ''; } catch (e) {}
+		try {
+			if (h.classList.contains('zm-theme-dark')) return 'dark';
+			if (t && typeof themeById === 'function') { th = themeById(t); if (th) return th.dark ? 'dark' : 'light'; }
+			if (h.getAttribute('data-darkmode') === 'true') return 'dark';
+			if (t) return 'light';
+		} catch (e) {}
 		try { bg = getComputedStyle(document.body).backgroundColor || ''; } catch (e) {}
-		if (!bg || /rgba\(0, 0, 0, 0\)|transparent/.test(bg)) { try { bg = getComputedStyle(document.documentElement).backgroundColor || ''; } catch (e) {} }
+		if (!bg || /rgba\(0, 0, 0, 0\)|transparent/.test(bg)) { try { bg = getComputedStyle(h).backgroundColor || ''; } catch (e) {} }
 		mm = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(bg || '');
 		if (mm) m = (+mm[1] * 299 + +mm[2] * 587 + +mm[3] * 114) / 1000 > 140 ? 'light' : 'dark';
-		try { if (document.documentElement.classList.contains('zm-theme-dark')) m = 'dark'; } catch (e) {}
+		return m || 'dark';
+	}
+	function applyMode(m) {
+		var i;
 		if (m === MODE) return;
 		MODE = m;
 		if (!CV) return;
 		sprites();
 		if (SILL) { SILL.pk = ''; SILL.gk = ''; }
 		for (i = 0; i < FLAKES.length; i++) FLAKES[i].al = (MODE === 'light' ? .5 : .28) + FLAKES[i].depth * .5;
+	}
+	function recolor() {
+		applyMode(themeMode());
+		/* страховка: если тема доставит атрибуты следующим тиком, перепроверим */
+		if (RTM) clearTimeout(RTM);
+		RTM = setTimeout(function () { RTM = 0; applyMode(themeMode()); }, 320);
 	}
 	function start() {
 		if (CV) return;
@@ -77645,6 +77665,7 @@ var ZMSNOW = (function () {
 		window.removeEventListener('resize', onResize);
 		document.removeEventListener('visibilitychange', vis);
 		window.removeEventListener('focus', vis);
+		if (RTM) { clearTimeout(RTM); RTM = 0; }
 		if (CV && CV.parentNode) CV.parentNode.removeChild(CV);
 		CV = null;
 		CX = null;
