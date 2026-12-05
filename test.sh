@@ -3762,6 +3762,15 @@ _fw4_offload_mode() {
 FT_STEER_OFF="$ZM_STATE_DIR/ft.steer.off"
 _ft_steer_applied() { grep -q 'ct mark and 0x0ff00000 == 0x0 .*flow offload @ft;' "$FW4_TPL" 2>/dev/null; }
 
+# Ядро steer 2.3.0+ держит torrent-потоки вне flow offload само: правит правило fw4 точечно и
+# возвращает его при остановке или удалении. Глобальная поправка шаблона такой версии не нужна —
+# и предупреждать о ней человека не надо.
+_stl_fo_native() {
+	command -v steer >/dev/null 2>&1 || return 1
+	local v="${STL_VER_C:-$(stl_version 2>/dev/null)}"
+	_stl_ver_ok "$v" && ! _st_ver_lt "$v" "$STL_FO_NATIVE"
+}
+
 FT_ZAPRET_OFF="$ZM_STATE_DIR/ft.zapret.off"
 _ft_steer_sync() {
 	local want=0
@@ -3787,11 +3796,11 @@ _flow_offloading_fix_applied() {
 _expert_mode() { [ -f "$EXPERT_MODE_FILE" ] && echo true || echo false; }
 
 system_status() {
-	printf '{"quic_blocked":%s,"ipv6_enabled":%s,"flow_offloading_fix":%s,"flow_mode":"%s","fw4_tpl":%s,"steer_installed":%s,"steer_offload_fix":%s,"steer_offload_off":%s,"zapret_fix_off":%s,"zapret_installed":%s,"watch_off":%s,"expert_mode":%s,"pkg":"%s",%s,"zm_total":%s}\n' \
+	printf '{"quic_blocked":%s,"ipv6_enabled":%s,"flow_offloading_fix":%s,"flow_mode":"%s","fw4_tpl":%s,"steer_installed":%s,"steer_offload_fix":%s,"steer_offload_off":%s,"zapret_fix_off":%s,"zapret_installed":%s,"watch_off":%s,"expert_mode":%s,"pkg":"%s",%s,"zm_total":%s,"steer_offload_native":%s}\n' \
 		"$(_quic_blocked)" "$(_ipv6_enabled_in_zapret)" "$(_flow_offloading_fix_applied)" "$(_fw4_offload_mode)" "$([ -f "$FW4_TPL" ] && echo true || echo false)" \
 		"$(stl_present && echo true || echo false)" "$(_ft_steer_applied && echo true || echo false)" "$([ -f "$FT_STEER_OFF" ] && echo true || echo false)" \
 		"$([ -f "$FT_ZAPRET_OFF" ] && echo true || echo false)" "$([ -x /etc/init.d/zapret ] || [ -x /etc/init.d/zapret2 ] && echo true || echo false)" "$([ -f "$WATCH_OFF" ] && echo true || echo false)" \
-		"$(_expert_mode)" "$PKG" "$(_zt_json)" "$(_zm_stats_cached)"
+		"$(_expert_mode)" "$PKG" "$(_zt_json)" "$(_zm_stats_cached)" "$(_stl_fo_native && echo true || echo false)"
 }
 
 ZM_V6_ADDRS="2001:4860:4860::8888 2606:4700:4700::1111 2a02:6b8::feed:0ff"
@@ -5707,7 +5716,7 @@ health() {
 	local fw=false v6=false
 	_fw4_offload_on && [ -f "$FW4_TPL" ] && [ ! -f "$FT_ZAPRET_OFF" ] && { [ -x /etc/init.d/zapret ] || [ -x /etc/init.d/zapret2 ]; } && [ "$(_flow_offloading_fix_applied)" = false ] && fw=true
 	local fws=false
-	_fw4_offload_on && [ -f "$FW4_TPL" ] && stl_present && [ ! -f "$FT_STEER_OFF" ] && ! _ft_steer_applied && fws=true
+	_fw4_offload_on && [ -f "$FW4_TPL" ] && stl_present && [ ! -f "$FT_STEER_OFF" ] && ! _ft_steer_applied && ! _stl_fo_native && fws=true
 	[ -f "$CONF" ] && [ "$(_ipv6_enabled_in_zapret)" = false ] && [ "$(_zm_v6_cached)" = live ] && v6=true
 	local d_zr="$zr" d_zr2="$zr2" d_bt="$bt" d_tg="$tg" d_mx="$mx" d_doh="$doh" d_sr="$sr" d_fk d_awg d_term=0 awgj fkh
 	[ "$zr" = 2 ] && d_zr=4
@@ -6475,6 +6484,16 @@ STL_MIN="2.0.0"
 # Ядро steer 2.0.5 — версия до перехода на плагины. Выбрана при установке — закреплена: обновлений не ищем
 STL_LEGACY="2.0.5"
 STL_PIN="$ST_DIR/engine.pin"
+# С ядра 2.3.0 плагины протоколов собраны под ABI 1.6 и требуют net1 не ниже 1.7.0. Старый net1
+# с новыми плагинами не поднимется: vless, hysteria2, proxy, warpbox и xsteer молча не поедут.
+STL_NET1_VER="1.7.0"
+STL_NET1_CORE="2.3.0"
+# С ядра 2.3.0 пакет ядра сам снимает старые пакеты модулей и переводит их выходы на плагины
+# в одной транзакции — сносить ядро перед установкой больше не нужно и вредно.
+STL_INPLACE_CORE="2.3.0"
+# С ядра 2.3.0 ядро само исключает P2P-потоки из flow offload fw4 и возвращает правило при
+# остановке — глобальная поправка шаблона firewall4 ему не нужна.
+STL_FO_NATIVE="2.3.0"
 # С 2.2.0 все протоколы — плагины одного пакета steer-core; старые пакеты steer-<модуль> ядро снимает само
 # net1 — библиотечный плагин сетевого стека (TLS/REALITY, HTTP/2, QUIC, TUN). С 2.2.0 от него зависят
 # vless, hysteria2, proxy, warpbox и xsteer. Протоколом он не является и в панели не выбирается, но
@@ -11388,7 +11407,7 @@ system_toggle_steer_offload_fix() {
 	w="$(_zm_want "$1")"
 	if [ -n "$w" ] && [ "$(_ft_steer_applied && echo true || echo false)" = "$w" ]; then
 		[ "$w" = true ] && rm -f "$FT_STEER_OFF"
-		printf '{"ok":true,"steer_offload_fix":%s}\n' "$w"; return 0
+		printf '{"ok":true,"steer_offload_fix":%s,"native":%s}\n' "$w" "$(_stl_fo_native && echo true || echo false)"; return 0
 	fi
 	if _ft_steer_applied; then
 		if _fw4_offload_on; then mkdir -p "$ZM_STATE_DIR"; : > "$FT_STEER_OFF"; fi
@@ -11402,7 +11421,7 @@ system_toggle_steer_offload_fix() {
 		logger -t zapret-manager "Flow Offloading: поправка для Steer применена"
 	fi
 	_fw4_offload_on && /etc/init.d/firewall reload >/dev/null 2>&1
-	printf '{"ok":true,"steer_offload_fix":%s}\n' "$(_ft_steer_applied && echo true || echo false)"
+	printf '{"ok":true,"steer_offload_fix":%s,"native":%s}\n' "$(_ft_steer_applied && echo true || echo false)" "$(_stl_fo_native && echo true || echo false)"
 }
 
 system_check_connectivity() {
@@ -29108,6 +29127,69 @@ _stl_plug_known() {
 		END { exit !f }'
 }
 
+# Версия установленного плагина ядра. Читаем манифест плагина — без демона и без сети:
+# 2.1/2.2 раскладывают плагин как <id>/plugin.json, совсем старые сборки — без него.
+# Пусто — версию узнать не удалось; это не ошибка, решение принимаем по факту установки.
+_stl_plug_ver() {
+	local f v
+	[ -n "$1" ] || return 1
+	f="$STL_PLUG/$1/plugin.json"
+	if [ -s "$f" ]; then
+		v="$(jsonfilter -i "$f" -e '@.version' 2>/dev/null)"
+		case "$v" in ''|*[!0-9.]*) v="" ;; esac
+		[ -n "$v" ] || v="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$f" 2>/dev/null | head -n 1)"
+	fi
+	[ -n "$v" ] || v="$(sed -n 's/^[[:space:]]*version[[:space:]:]*\([0-9][0-9.]*\)[[:space:]]*$/\1/p' "$STL_PLUG/$1/MANIFEST" 2>/dev/null | head -n 1)"
+	[ -n "$v" ] || return 1
+	printf '%s' "$v"
+}
+
+# Нужен ли сетевой плагин свежее установленного: с ядра 2.3.0 плагины протоколов собраны под
+# ABI net1 1.6. Возвращает 0, если плагин надо обновить, — в том числе когда версию не узнать:
+# лучше лишний раз позвать ensure, чем оставить vless и hysteria2 неработающими.
+_stl_net1_need() {
+	local core="$1" cur
+	_stl_ver_ok "$core" || return 1
+	_st_ver_lt "$core" "$STL_NET1_CORE" && return 1
+	cur="$(_stl_plug_ver "$STL_LIB_MODS")"
+	[ -n "$cur" ] && ! _st_ver_lt "$cur" "$STL_NET1_VER" && return 1
+	return 0
+}
+
+# ensure подбирает версию плагина под ABI текущего ядра, install поставил бы последнюю.
+# Ждём меньше, чем _stl_plug_run: на роутере без сети незачем висеть десять минут.
+_stl_plug_ensure() {
+	local m rc=0
+	_stl_arch_fix
+	for m; do
+		( STEER_PLUGIN_ARCH="$(_stl_parch)"; export STEER_PLUGIN_ARCH; _stl_t 300 steer plugin ensure "$m" ) >&2 || rc=1
+	done
+	return $rc
+}
+
+# Можно ли поставить версию поверх текущего ядра, не снимая его: обе плагинные (2.1+) и новая
+# умеет сама убрать старые пакеты модулей. Понижение версии — всегда через полное снятие.
+_stl_inplace_ok() {
+	local new="$1" cur
+	stl_present || return 1
+	stl_v2 || return 1
+	_stl_ver_ok "$new" || return 1
+	cur="$(stl_version)"
+	_stl_ver_ok "$cur" || return 1
+	_st_ver_lt "$cur" 2.1.0 && return 1
+	_st_ver_lt "$new" "$STL_INPLACE_CORE" && return 1
+	_st_ver_lt "$new" "$cur" && return 1
+	return 0
+}
+
+# Хвост для отчёта поддержки: версия сетевого плагина, если он вообще стоит.
+_stl_net1_note() {
+	local v
+	_stl_mod_x "$STL_LIB_MODS" || return 0
+	v="$(_stl_plug_ver "$STL_LIB_MODS")"
+	printf '  %s: %s' "$STL_LIB_MODS" "${v:-версия неизвестна}"
+}
+
 _stl_plug_add() {
 	local m
 	_stl_arch_fix
@@ -29157,6 +29239,13 @@ stl_engine_install() {
 	if stl_present && ! stl_v2; then
 		for n in steer steer-extended libsteer libsteer-wolfssl; do _pkg_is_installed "$n" && legacy="$legacy $n"; done
 		case " $legacy " in *" steer-extended "*) mods="$mods vless" ;; esac
+	fi
+	# Ядро 2.3.0+ само снимает старые пакеты модулей и переводит готовые выходы на плагины
+	# в одной транзакции. Снести всё заранее — оставить миграцию без материала, а протоколы
+	# тянуть заново из сети: на роутере без интернета человек остаётся без vless и hysteria2.
+	if [ -n "$STL_PURGE" ] && _stl_inplace_ok "$ver"; then
+		_stl_say "Ядро steer $(stl_version) — ставим поверх без снятия: версия $ver сама заменит пакеты модулей"
+		STL_PURGE=""
 	fi
 	if [ -n "$STL_PURGE" ]; then
 		# Смена версии: из прежних модулей берём только протоколы подписки — остальные новой версии могут быть не нужны
@@ -29272,17 +29361,29 @@ stl_engine_install() {
 		echo "ОШИБКА: ядро steer $ver не установилось"
 		return 1
 	fi
+	# Ядро 2.2+ держит сетевой стек в плагине net1: без него не поднимаются vless, hysteria2, proxy,
+	# warpbox и xsteer. Дотягиваем его молча и только если ядро само его знает — сбой здесь не должен
+	# валить установку, потому что пакет ядра может принести net1 с собой.
+	# Ставим net1 ДО плагинов протоколов и до миграции правил: плагины 2.3.0 собраны под ABI net1 1.6,
+	# и со старым net1 их установка упрётся в несовместимость.
+	if [ -n "$p21" ] && ! _st_ver_lt "$ver" "$STL_LIB_VER" && stl_v2 && _stl_plug_known "$STL_LIB_MODS"; then
+		if ! _stl_mod_x "$STL_LIB_MODS"; then
+			_stl_plug_add "$STL_LIB_MODS" >&2 || _stl_say "Плагин $STL_LIB_MODS (сетевой стек ядра) не встал — проверьте vless/hysteria2/proxy после установки"
+		elif _stl_net1_need "$ver"; then
+			# Плагин уже стоит — _stl_plug_add его пропустит, а свежему ядру нужен net1 новее.
+			# Без этого vless и hysteria2 после обновления ядра молча не поднимаются.
+			_stl_say "Плагин $STL_LIB_MODS старше $STL_NET1_VER, а ядру $ver нужен $STL_NET1_VER — обновляем"
+			if ! { _stl_plug_ensure "$STL_LIB_MODS" && ! _stl_net1_need "$ver"; }; then
+				_stl_say "Плагин $STL_LIB_MODS обновить не удалось — vless и hysteria2 на ядре $ver могут не подняться; обновите плагины в разделе Steer"
+			fi
+		fi
+	fi
+
 	if [ -n "$p21" ] && [ -z "$seedspec" ] && { [ -s "$STL_SPEC" ] || [ -s "$STL_YAML" ]; }; then
 		_stl_say "Ставим плагины ядра steer по правилам"
 		_stl_plug_run migrate 2>&1 | _zm_pkg_fmt >&2
 	fi
 	[ -n "$plug" ] && { _stl_plug_add $plug || rc=1; }
-	# Ядро 2.2+ держит сетевой стек в плагине net1: без него не поднимаются vless, hysteria2, proxy,
-	# warpbox и xsteer. Дотягиваем его молча и только если ядро само его знает — сбой здесь не должен
-	# валить установку, потому что пакет ядра может принести net1 с собой.
-	if [ -n "$p21" ] && ! _st_ver_lt "$ver" "$STL_LIB_VER" && stl_v2 && ! _stl_mod_x "$STL_LIB_MODS" && _stl_plug_known "$STL_LIB_MODS"; then
-		_stl_plug_add "$STL_LIB_MODS" >&2 || _stl_say "Плагин $STL_LIB_MODS (сетевой стек ядра) не встал — проверьте vless/hysteria2/proxy после установки"
-	fi
 	# Пакет ядра перезаписывает /etc/init.d/steer и стирает строку zm-nopq — возвращаем её до перезапуска,
 	# иначе демон поднимается без STEER_NOPQ=1 и ловит таймауты рукопожатия на ТСПУ
 	_st_nopq_want && _st_nopq_patch >/dev/null 2>&1
@@ -34050,7 +34151,7 @@ _st_happ_miss() {
 _st_report() {
 	local t g ids f
 	stl_present || return 0
-	echo "Ядро steer: $(stl_version 2>/dev/null)  модули: $(_stl_mods_present)"
+	echo "Ядро steer: $(stl_version 2>/dev/null)  модули: $(_stl_mods_present)$(_stl_net1_note)"
 	echo "Выбор узла: $([ -s "$ST_SUB_NODE" ] && echo "закреплён «$(head -n1 "$ST_SUB_NODE")»" || { g="$(_st_grp_cur)"; [ -n "$g" ] && echo "группа «$g»" || echo авто; })  автовыбор: $(_st_pick)  замер: $(_st_lat_mode)"
 	[ -s "$ST_SUB" ] || { echo "Подписки нет"; return 0; }
 	f="ссылки"; _st_json_head "$ST_SUB" | grep -q '^[[{]' && f="JSON (Xray)"; grep -qE '^proxies:' "$ST_SUB" && f="Clash YAML"
