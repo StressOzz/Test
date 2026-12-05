@@ -37096,7 +37096,7 @@ _awg_write_sip_conf() {
 	mkdir -p "$(dirname "$MIXOMO_WARP_CONF")"
 	printf '%s\n' \
 		"[Interface]" "PrivateKey = $1" "Address = ${3%/*}" "DNS = 1.1.1.1, 1.0.0.1" "MTU = 1280" \
-		"S1 = 0" "S2 = 0" "S3 = 0" "S4 = 0" "Jc = 4" "Jmin = 40" "Jmax = 70" \
+		"S1 = 0" "S2 = 0" "S3 = 0" "S4 = 0" "Jc = $MIXOMO_AWG_JC" "Jmin = $MIXOMO_AWG_JMIN" "Jmax = $MIXOMO_AWG_JMAX" \
 		"H1 = 1" "H2 = 2" "H3 = 3" "H4 = 4" "I1 = $AWG_SIP_I1" "I2 = $AWG_SIP_I2" \
 		"RandomTrailers = on" "DisableCookies = on" "" \
 		"[Peer]" "PublicKey = ${2:-$AWG_WARP_PEER}" "AllowedIPs = 0.0.0.0/0" "Endpoint = $4" "PersistentKeepalive = 25" \
@@ -37429,7 +37429,7 @@ $(_i1_sip)"
 }
 
 _awg_iface_opts() {
-	awk 'function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+	awk -v JC="$MIXOMO_AWG_JC" 'function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
 		{ l = $0; sub(/[#;].*$/, "", l); l = trim(l); if (l == "") next
 		  if (l ~ /^\[.*\]$/) { sec = tolower(trim(substr(l, 2, length(l) - 2))); next }
 		  if (sec != "interface") next
@@ -37439,6 +37439,7 @@ _awg_iface_opts() {
 		  n = ""
 		  for (i = 1; i <= length(k); i++) { c = substr(k, i, 1); if (c ~ /[A-Z]/ && i > 1 && substr(k, i - 1, 1) ~ /[a-z0-9]/) n = n "_"; n = n tolower(c) }
 		  gsub(/[^a-z0-9_]/, "", n); if (n == "") next
+		  if (n == "jc") { print "awg_jc", JC; next }
 		  if (n ~ /^(random_trailers|disable_cookies)$/) { lv = tolower(v); v = (lv == "on" || lv == "true" || lv == "yes" || lv == "1") ? 1 : 0 }
 		  print "awg_" n, v }' "$1"
 }
@@ -37453,6 +37454,7 @@ _awg_uci_conf() {
 	for o in $(uci -q show "network.$1" | sed -n "s/^network\.$1\.\(awg_[a-z0-9_]*\)=.*/\1/p"); do
 		v="$(uci -q get "network.$1.$o")"
 		[ -n "$v" ] || continue
+		if [ "$o" = awg_jc ]; then v="$MIXOMO_AWG_JC"; fi
 		case "$o" in awg_random_trailers|awg_disable_cookies) [ "$v" = 1 ] && v=on || v=off ;; esac
 		echo "$(echo "${o#awg_}" | awk -F_ '{ for (i = 1; i <= NF; i++) printf "%s%s", toupper(substr($i, 1, 1)), substr($i, 2) }') = $v"
 	done
@@ -50369,7 +50371,7 @@ return view.extend({
 			newCard.appendChild(row('Конфиг', seg(srcs, mk.src, function(id) { mk.src = id; mk.loaded = false; mk.name = ''; renderNew(); })));
 
 			var ta = E('textarea', { 'class': 'zm-config-editor zm-secret-in', 'spellcheck': 'false', 'style': 'min-height:220px',
-				'placeholder': '[Interface]\nPrivateKey = …\nAddress = 10.0.0.2/32\nJc = 4\n…\n\n[Peer]\nPublicKey = …\nAllowedIPs = 0.0.0.0/0\nEndpoint = host:port' });
+				'placeholder': '[Interface]\nPrivateKey = …\nAddress = 10.0.0.2/32\nJc = 16\n…\n\n[Peer]\nPublicKey = …\nAllowedIPs = 0.0.0.0/0\nEndpoint = host:port' });
 			if (mk.src === 'warp' && !mk.loaded) {
 				mk.loaded = true;
 				zm.awgAction('conf_get', '').then(function(r) { mk.text = (r && r.content) || ''; ta.value = mk.text; });
