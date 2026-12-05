@@ -77356,14 +77356,15 @@ function boot() {
 
 /* ===== ZMSNOW: зимний снег — падает за окном и ложится только на дно браузера =====
    Снежинки просто летят вниз: ни на карточках, ни на вкладках, ни на меню ничего
-   не оседает. Сугроб копится одной полосой вдоль нижней кромки окна, во всю ширину.
-   Цвет подстраивается под тему: на тёмной снег светится, на светлой у него
-   холодный синеватый оттенок и мягкая тень — так его видно и на белом фоне.
+   не оседает. Сугроб копится одной полосой вдоль нижней кромки окна, во всю ширину,
+   от левой стенки до правой. В начале его нет совсем — он нарастает с нуля.
+   Цвет подстраивается под тему: на тёмной снег светится, на светлой снежинки
+   тёмно-синие (не чёрные) — так их видно и на белом фоне, и на цветных плитках.
    Выключается в «Оформление → Фон и плавность». */
 var ZMSNOW = (function () {
 	var CV = null, CX = null, RAF = 0, LAST = 0, TW = 0;
 	var W = 0, H = 0, D = 1, MODE = 'dark', DIRTY = true;
-	var FLAKES = [], SILL = null, SPR = {}, CAP = 18;
+	var FLAKES = [], SILL = null, SPR = {}, CAP = 11;
 	var P2D = typeof window.Path2D === 'function';
 
 	function rnd(a, b) { return a + Math.random() * (b - a); }
@@ -77376,13 +77377,14 @@ var ZMSNOW = (function () {
 		r = px / 2 - .4;
 		g = x.createRadialGradient(px / 2, px / 2, 0, px / 2, px / 2, r);
 		if (MODE === 'light') {
-			/* на белом белая точка не видна — даём снежинке холодный край и блик в центре */
-			g.addColorStop(0, 'rgba(255,255,255,1)');
-			g.addColorStop(.18, 'rgba(249,252,255,1)');
-			g.addColorStop(.42, 'rgba(197,216,240,1)');
-			g.addColorStop(.66, 'rgba(149,176,213,.86)');
-			g.addColorStop(.86, 'rgba(143,171,210,.3)');
-			g.addColorStop(1, 'rgba(143,171,210,0)');
+			/* на белом белая точка не видна — снежинка тёмно-синяя, с мягким краем */
+			g.addColorStop(0, 'rgba(23,52,112,1)');
+			g.addColorStop(.36, 'rgba(27,60,126,1)');
+			g.addColorStop(.58, 'rgba(34,74,150,.96)');
+			g.addColorStop(.73, 'rgba(44,92,172,.66)');
+			g.addColorStop(.84, 'rgba(255,255,255,.5)');
+			g.addColorStop(.94, 'rgba(255,255,255,.16)');
+			g.addColorStop(1, 'rgba(255,255,255,0)');
 		} else {
 			g.addColorStop(0, 'rgba(255,255,255,1)');
 			g.addColorStop(.45, 'rgba(255,255,255,.94)');
@@ -77402,22 +77404,23 @@ var ZMSNOW = (function () {
 		for (i = 1; i <= 9; i++) SPR[i] = sprite(i);
 	}
 	function st(nb) {
-		var s = { nb: nb, acc: new Float32Array(nb), bump: new Float32Array(nb), pv: 0, path: null, pk: '', line: null, grad: null, gk: '' }, i;
-		for (i = 0; i < nb; i++) { s.bump[i] = rnd(.68, 1.16); s.acc[i] = rnd(1.6, 3.6); }
+		var s = { nb: nb, acc: new Float32Array(nb), bump: new Float32Array(nb), pv: 0, path: null, pk: '', line: null, grad: null, gk: '', any: false }, i;
+		/* acc стартует с нуля: пока ни одна снежинка не упала, сугроба нет */
+		for (i = 0; i < nb; i++) s.bump[i] = rnd(.7, 1.12);
 		return s;
 	}
 	function seed(f, fresh) {
 		var d = f.depth = rnd(.32, 1);
-		f.s = 1.25 + d * d * 3.6 + (MODE === 'light' ? .35 : 0);
+		f.s = 1.25 + d * d * 3.6 + (MODE === 'light' ? .3 : 0);
 		f.vy = 24 + d * 66 + rnd(0, 12);
 		f.sw = rnd(.35, 1.25);
 		f.sp = rnd(.5, 1.35);
 		f.ph = rnd(0, 6.283);
-		f.al = (MODE === 'light' ? .42 : .28) + d * .54;
+		f.al = (MODE === 'light' ? .5 : .28) + d * .5;
 		f.tw = Math.random() < .28 ? rnd(.7, 1.5) : 0;
 		f.tp = rnd(0, 6.283);
 		f.x = rnd(-8, W + 8);
-		f.y = fresh ? rnd(-H, H) : rnd(-46, -6);
+		f.y = fresh ? rnd(-H, H * .5) : rnd(-46, -6);
 		f.py = f.y;
 		return f;
 	}
@@ -77434,6 +77437,7 @@ var ZMSNOW = (function () {
 		if (i > 0) s.acc[i - 1] += w * .42;
 		if (i < s.nb - 1) s.acc[i + 1] += w * .42;
 		s.pv++;
+		s.any = true;
 	}
 	function hgt(s, i, cap) {
 		var a = s.acc, v;
@@ -77442,30 +77446,34 @@ var ZMSNOW = (function () {
 		v = a[i];
 		if (i > 0) v += a[i - 1] * .4;
 		if (i < s.nb - 1) v += a[i + 1] * .4;
-		return cap * (1 - Math.exp(-v / 3)) * s.bump[i];
+		return cap * (1 - Math.exp(-v / 2.6)) * s.bump[i];
 	}
+	/* кромка сугроба: крайние точки лежат ровно на стенках окна (x0 и x1),
+	   поэтому у бортов нет косых срезов и полоса доходит до самого края */
 	function shape(s, y, cap, x0, x1) {
-		var p = new Path2D(), ln = new Path2D(), n = s.nb, step = (x1 - x0) / n, i, pts = [], mx, my, lx, ly;
-		for (i = 0; i < n; i++) pts.push([ x0 + step * (i + .5), y - hgt(s, i, cap) ]);
-		ln.moveTo(x0, Math.min(y, pts[0][1] + 1.5));
-		ln.lineTo(pts[0][0], pts[0][1]);
-		for (i = 1; i < n; i++) {
-			mx = (pts[i - 1][0] + pts[i][0]) / 2;
-			my = (pts[i - 1][1] + pts[i][1]) / 2;
-			ln.quadraticCurveTo(pts[i - 1][0], pts[i - 1][1], mx, my);
+		var n = s.nb, step = (x1 - x0) / n, i, a = [], p, ln, mx, my, last;
+		a.push([ x0, y - Math.max(.9, hgt(s, 0, cap)) ]);
+		for (i = 0; i < n; i++) a.push([ x0 + step * (i + .5), y - hgt(s, i, cap) ]);
+		a.push([ x1, y - Math.max(.9, hgt(s, n - 1, cap)) ]);
+		last = a.length - 1;
+		p = new Path2D();
+		ln = new Path2D();
+		ln.moveTo(a[0][0], a[0][1]);
+		for (i = 1; i < last; i++) {
+			mx = (a[i - 1][0] + a[i][0]) / 2;
+			my = (a[i - 1][1] + a[i][1]) / 2;
+			ln.quadraticCurveTo(a[i - 1][0], a[i - 1][1], mx, my);
 		}
-		lx = pts[n - 1];
-		ln.lineTo(lx[0], lx[1]);
-		ln.lineTo(x1, Math.min(y, lx[1] + 1.5));
+		ln.lineTo(a[last][0], a[last][1]);
 		s.line = ln;
 		p.moveTo(x0, y + 2);
-		p.lineTo(pts[0][0], pts[0][1]);
-		for (i = 1; i < n; i++) {
-			mx = (pts[i - 1][0] + pts[i][0]) / 2;
-			my = (pts[i - 1][1] + pts[i][1]) / 2;
-			p.quadraticCurveTo(pts[i - 1][0], pts[i - 1][1], mx, my);
+		p.lineTo(a[0][0], a[0][1]);
+		for (i = 1; i < last; i++) {
+			mx = (a[i - 1][0] + a[i][0]) / 2;
+			my = (a[i - 1][1] + a[i][1]) / 2;
+			p.quadraticCurveTo(a[i - 1][0], a[i - 1][1], mx, my);
 		}
-		p.lineTo(lx[0], lx[1]);
+		p.lineTo(a[last][0], a[last][1]);
 		p.lineTo(x1, y + 2);
 		p.closePath();
 		return p;
@@ -77473,13 +77481,14 @@ var ZMSNOW = (function () {
 	function grad(s, y, cap) {
 		var k = MODE + '|' + y + '|' + cap, g;
 		if (s.gk === k && s.grad) return s.grad;
-		g = CX.createLinearGradient(0, y - cap, 0, y + 2);
+		g = CX.createLinearGradient(0, y - cap - 3, 0, y + 2);
 		if (MODE === 'light') {
+			/* белый снег с холодным синеватым подтоном — не сливается со светлым фоном */
 			g.addColorStop(0, 'rgba(255,255,255,1)');
-			g.addColorStop(.4, 'rgba(250,253,255,1)');
-			g.addColorStop(.68, 'rgba(224,235,249,.98)');
-			g.addColorStop(.86, 'rgba(192,211,238,.95)');
-			g.addColorStop(1, 'rgba(172,196,230,.9)');
+			g.addColorStop(.38, 'rgba(248,252,255,1)');
+			g.addColorStop(.66, 'rgba(219,232,248,1)');
+			g.addColorStop(.86, 'rgba(186,206,234,.98)');
+			g.addColorStop(1, 'rgba(163,190,226,.96)');
 		} else {
 			g.addColorStop(0, 'rgba(255,255,255,.98)');
 			g.addColorStop(.45, 'rgba(246,251,255,.96)');
@@ -77518,7 +77527,7 @@ var ZMSNOW = (function () {
 			k = Math.floor(f.x / Math.max(1, W) * SILL.nb);
 			top = H - hgt(SILL, k, CAP);
 			if (f.y >= top) {
-				dep(SILL, k, .45 + f.depth * .95);
+				dep(SILL, k, .32 + f.depth * .62);
 				seed(f, 0);
 			}
 		}
@@ -77526,15 +77535,15 @@ var ZMSNOW = (function () {
 	}
 	function caps() {
 		var y, key;
-		if (!SILL || !P2D) return;
+		if (!SILL || !P2D || !SILL.any) return;
 		y = H - 1;
 		key = W + ':' + y + ':' + SILL.pv;
 		if (SILL.pk !== key) { SILL.path = shape(SILL, y, CAP, 0, W); SILL.pk = key; }
 		if (MODE === 'light') {
 			/* мягкая холодная тень над гребёнкой — чтобы сугроб читался на белом */
 			CX.save();
-			CX.shadowColor = 'rgba(104,138,188,.5)';
-			CX.shadowBlur = 10;
+			CX.shadowColor = 'rgba(96,130,182,.55)';
+			CX.shadowBlur = 8;
 			CX.shadowOffsetY = -1;
 			CX.fillStyle = 'rgba(255,255,255,.99)';
 			CX.fill(SILL.path);
@@ -77543,8 +77552,8 @@ var ZMSNOW = (function () {
 		CX.fillStyle = grad(SILL, y, CAP);
 		CX.fill(SILL.path);
 		if (SILL.line) {
-			CX.strokeStyle = MODE === 'light' ? 'rgba(138,166,206,.78)' : 'rgba(255,255,255,.6)';
-			CX.lineWidth = .85;
+			CX.strokeStyle = MODE === 'light' ? 'rgba(120,152,198,.85)' : 'rgba(255,255,255,.6)';
+			CX.lineWidth = .9;
 			CX.stroke(SILL.line);
 		}
 	}
@@ -77610,7 +77619,7 @@ var ZMSNOW = (function () {
 		if (!CV) return;
 		sprites();
 		if (SILL) { SILL.pk = ''; SILL.gk = ''; }
-		for (i = 0; i < FLAKES.length; i++) FLAKES[i].al = (MODE === 'light' ? .42 : .28) + FLAKES[i].depth * .54;
+		for (i = 0; i < FLAKES.length; i++) FLAKES[i].al = (MODE === 'light' ? .5 : .28) + FLAKES[i].depth * .5;
 	}
 	function start() {
 		if (CV) return;
