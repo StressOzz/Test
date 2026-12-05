@@ -76271,8 +76271,8 @@ function lookPage() {
 				E('div', { 'class': 'zm-lk-bgpick' }, [ E('div', { 'class': 'zm-lk-bgname' }, [ ak ? 'Сейчас: ' + ANIMS.filter(function (a) { return a.id === ak; })[0].name : 'Сейчас: фон выключен' ]), lpk.el, lrr.el,
 					E('button', { 'type': 'button', 'class': 'cbi-button', 'disabled': ak ? null : '', 'click': function () { bgoEnter(); } }, [ 'Скрыть панель — оставить только фон' ]) ])
 			]));
-			kids.push(lookCard('Снег на панели', 'Зимнее оформление для любой темы: снег идёт за окном и ложится шапками на верхние края карточек. Включён по умолчанию — выключить можно только здесь.', [
-				lookSw(!!L.snow, 'Снег', L.snow ? 'Идёт и ложится на панели. Выключите, если мешает или экономите заряд' : 'Выключен — панель выглядит как обычно', function () { lookSet('snow', L.snow ? 0 : 1); paint(); })
+			kids.push(lookCard('Снег за окном', 'Зимнее оформление для любой темы: снег идёт за окном и ложится сугробом полосой вдоль нижнего края окна. Включён по умолчанию — выключить можно только здесь.', [
+				lookSw(!!L.snow, 'Снег', L.snow ? 'Идёт и ложится снежным валом внизу окна. Выключите, если мешает или экономите заряд' : 'Выключен — панель выглядит как обычно', function () { lookSet('snow', L.snow ? 0 : 1); paint(); })
 			]));
 			kids.push(lookCard('Плавность', 'Эти настройки ваши личные: они не входят в тему и не сбрасываются при её смене.', [
 				lookRow('Кадров в секунду', lookSeg([ [ 15, '15' ], [ 30, '30' ], [ 60, '60' ] ], L.fps, function (v) { lookSet('fps', +v); paint(); })),
@@ -77354,30 +77354,35 @@ function boot() {
 	});
 }
 
-/* ===== ZMSNOW: зимний снег — идёт за окном и ложится на панели =====
-   Включён по умолчанию для всех тем. Выключается только в «Оформление → Фон и плавность». */
+/* ===== ZMSNOW: зимний снег — падает за окном и ложится только на дно браузера =====
+   Снежинки просто летят вниз: ни на карточках, ни на вкладках, ни на меню ничего
+   не оседает. Сугроб копится одной полосой вдоль нижней кромки окна, во всю ширину.
+   Цвет подстраивается под тему: на тёмной снег светится, на светлой у него
+   холодный синеватый оттенок и мягкая тень — так его видно и на белом фоне.
+   Выключается в «Оформление → Фон и плавность». */
 var ZMSNOW = (function () {
-	var SEL = '#zmw-view .zm-card, #zmw-view .zm-tile, #zmw-view .zm-node, #zmw-view .zm-current-banner, #zmw-view .zm-header, #zmw-view .zm-log, #zmw-view .zm-lk-cur, #zmw-view .bt-card, .zmw-login-card, .zmw-modal, .zmw-side .zmw-radio';
-	var CV = null, CX = null, RAF = 0, MO = null, LAST = 0, TW = 0, MUT = 0;
-	var W = 0, H = 0, D = 1, SY = 0, MODE = 'dark', DIRTY = true, STAMP = 0;
-	var FLAKES = [], SHELVES = [], SILL = null, SPR = {}, CAP = 8, SCAP = 5;
+	var CV = null, CX = null, RAF = 0, LAST = 0, TW = 0;
+	var W = 0, H = 0, D = 1, MODE = 'dark', DIRTY = true;
+	var FLAKES = [], SILL = null, SPR = {}, CAP = 18;
 	var P2D = typeof window.Path2D === 'function';
 
 	function rnd(a, b) { return a + Math.random() * (b - a); }
-	function sY() { return (window.pageYOffset || document.documentElement.scrollTop || document.body.scrollTop || 0); }
 
 	function sprite(size) {
-		var px = Math.max(10, Math.ceil(size * 5)), c = document.createElement('canvas'), x, g;
+		var px = Math.max(12, Math.ceil(size * 6)), c = document.createElement('canvas'), x, g, r;
 		c.width = c.height = px;
 		x = c.getContext && c.getContext('2d');
 		if (!x) return c;
-		g = x.createRadialGradient(px / 2, px / 2, 0, px / 2, px / 2, px / 2 - .4);
+		r = px / 2 - .4;
+		g = x.createRadialGradient(px / 2, px / 2, 0, px / 2, px / 2, r);
 		if (MODE === 'light') {
+			/* на белом белая точка не видна — даём снежинке холодный край и блик в центре */
 			g.addColorStop(0, 'rgba(255,255,255,1)');
-			g.addColorStop(.4, 'rgba(255,255,255,.97)');
-			g.addColorStop(.62, 'rgba(218,232,249,.66)');
-			g.addColorStop(.84, 'rgba(174,199,231,.3)');
-			g.addColorStop(1, 'rgba(158,184,220,0)');
+			g.addColorStop(.18, 'rgba(249,252,255,1)');
+			g.addColorStop(.42, 'rgba(197,216,240,1)');
+			g.addColorStop(.66, 'rgba(149,176,213,.86)');
+			g.addColorStop(.86, 'rgba(143,171,210,.3)');
+			g.addColorStop(1, 'rgba(143,171,210,0)');
 		} else {
 			g.addColorStop(0, 'rgba(255,255,255,1)');
 			g.addColorStop(.45, 'rgba(255,255,255,.94)');
@@ -77387,7 +77392,7 @@ var ZMSNOW = (function () {
 		}
 		x.fillStyle = g;
 		x.beginPath();
-		x.arc(px / 2, px / 2, px / 2 - .5, 0, 6.2831853);
+		x.arc(px / 2, px / 2, r, 0, 6.2831853);
 		x.fill();
 		return c;
 	}
@@ -77397,18 +77402,18 @@ var ZMSNOW = (function () {
 		for (i = 1; i <= 9; i++) SPR[i] = sprite(i);
 	}
 	function st(nb) {
-		var s = { nb: nb, acc: new Float32Array(nb), bump: new Float32Array(nb), pv: 0, path: null, pk: '', grad: null, gk: '' }, i;
-		for (i = 0; i < nb; i++) { s.bump[i] = rnd(.72, 1.14); s.acc[i] = rnd(.1, .5); }
+		var s = { nb: nb, acc: new Float32Array(nb), bump: new Float32Array(nb), pv: 0, path: null, pk: '', line: null, grad: null, gk: '' }, i;
+		for (i = 0; i < nb; i++) { s.bump[i] = rnd(.68, 1.16); s.acc[i] = rnd(1.6, 3.6); }
 		return s;
 	}
 	function seed(f, fresh) {
 		var d = f.depth = rnd(.32, 1);
-		f.s = 1.1 + d * d * 3.4;
-		f.vy = 16 + d * 44 + rnd(0, 10);
+		f.s = 1.25 + d * d * 3.6 + (MODE === 'light' ? .35 : 0);
+		f.vy = 24 + d * 66 + rnd(0, 12);
 		f.sw = rnd(.35, 1.25);
 		f.sp = rnd(.5, 1.35);
 		f.ph = rnd(0, 6.283);
-		f.al = (MODE === 'light' ? .34 : .28) + d * .56;
+		f.al = (MODE === 'light' ? .42 : .28) + d * .54;
 		f.tw = Math.random() < .28 ? rnd(.7, 1.5) : 0;
 		f.tp = rnd(0, 6.283);
 		f.x = rnd(-8, W + 8);
@@ -77417,22 +77422,27 @@ var ZMSNOW = (function () {
 		return f;
 	}
 	function fill() {
-		var n = Math.round(Math.min(160, Math.max(28, W * H / 16000))), i;
+		var n = Math.round(Math.min(220, Math.max(40, W * H / 9000))), i;
 		n = Math.round(n * (LOOK.fps >= 60 ? 1 : .85));
 		FLAKES.length = 0;
 		for (i = 0; i < n; i++) FLAKES.push(seed({}, 1));
 	}
 	function dep(s, i, w) {
+		if (!s) return;
+		if (i < 0) i = 0; else if (i >= s.nb) i = s.nb - 1;
 		s.acc[i] += w;
 		if (i > 0) s.acc[i - 1] += w * .42;
 		if (i < s.nb - 1) s.acc[i + 1] += w * .42;
 		s.pv++;
 	}
 	function hgt(s, i, cap) {
-		var a = s.acc, v = a[i];
+		var a = s.acc, v;
+		if (!s) return 0;
+		if (i < 0) i = 0; else if (i >= s.nb) i = s.nb - 1;
+		v = a[i];
 		if (i > 0) v += a[i - 1] * .4;
 		if (i < s.nb - 1) v += a[i + 1] * .4;
-		return cap * (1 - Math.exp(-v / 4.2)) * s.bump[i];
+		return cap * (1 - Math.exp(-v / 3)) * s.bump[i];
 	}
 	function shape(s, y, cap, x0, x1) {
 		var p = new Path2D(), ln = new Path2D(), n = s.nb, step = (x1 - x0) / n, i, pts = [], mx, my, lx, ly;
@@ -77461,57 +77471,41 @@ var ZMSNOW = (function () {
 		return p;
 	}
 	function grad(s, y, cap) {
-		var k = y + '|' + cap, g;
+		var k = MODE + '|' + y + '|' + cap, g;
 		if (s.gk === k && s.grad) return s.grad;
 		g = CX.createLinearGradient(0, y - cap, 0, y + 2);
 		if (MODE === 'light') {
-			g.addColorStop(0, 'rgba(255,255,255,.99)');
-			g.addColorStop(.5, 'rgba(248,252,255,.97)');
-			g.addColorStop(.82, 'rgba(228,239,252,.82)');
-			g.addColorStop(1, 'rgba(206,224,246,.34)');
+			g.addColorStop(0, 'rgba(255,255,255,1)');
+			g.addColorStop(.4, 'rgba(250,253,255,1)');
+			g.addColorStop(.68, 'rgba(224,235,249,.98)');
+			g.addColorStop(.86, 'rgba(192,211,238,.95)');
+			g.addColorStop(1, 'rgba(172,196,230,.9)');
 		} else {
-			g.addColorStop(0, 'rgba(255,255,255,.97)');
-			g.addColorStop(.45, 'rgba(248,252,255,.92)');
-			g.addColorStop(.8, 'rgba(228,241,255,.55)');
-			g.addColorStop(1, 'rgba(212,233,255,.12)');
+			g.addColorStop(0, 'rgba(255,255,255,.98)');
+			g.addColorStop(.45, 'rgba(246,251,255,.96)');
+			g.addColorStop(.8, 'rgba(226,240,255,.9)');
+			g.addColorStop(1, 'rgba(203,226,255,.8)');
 		}
 		s.grad = g;
 		s.gk = k;
 		return g;
 	}
-	function measure() {
-		var list, out = [], i, el, r, s, rd, inx, x0, x1, nb, n;
-		DIRTY = false;
-		SY = sY();
-		if (!document.body) return;
-		list = document.querySelectorAll(SEL);
-		for (i = 0; i < list.length && out.length < 48; i++) {
-			el = list[i];
-			if (el.parentElement && el.parentElement.closest && el.parentElement.closest(SEL)) continue;
-			r = el.getBoundingClientRect();
-			if (!r || r.width < 44 || r.height < 18) continue;
-			if (r.top > H + 60 || r.bottom < -60) continue;
-			try { rd = parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0; } catch (e) { rd = 0; }
-			inx = Math.min(rd, 24) * .55;
-			x0 = Math.max(0, r.left + inx);
-			x1 = Math.min(W, r.right - inx);
-			if (x1 - x0 < 26) continue;
-			try {
-				var hit = document.elementFromPoint(Math.round((x0 + x1) / 2), Math.max(1, Math.min(H - 1, Math.round(r.top + 6))));
-				if (hit && hit !== el && !el.contains(hit)) continue;
-			} catch (e) {}
-			nb = Math.max(5, Math.round((x1 - x0) / 11));
-			s = el.zmSnow;
-			if (!s || s.nb !== nb) { s = st(nb); el.zmSnow = s; }
-			out.push({ s: s, x0: x0, x1: x1, y: r.top + SY });
-		}
-		SHELVES = out;
-		n = Math.max(8, Math.round(W / 12));
-		if (!SILL || SILL.nb !== n) SILL = st(n);
-	}
 	function wind() { return 8 + Math.sin(TW * .21) * 8 + Math.sin(TW * .067 + 1.9) * 6; }
+	function relax(dt) {
+		var a, n, i, k, c;
+		if (!SILL) return;
+		a = SILL.acc;
+		n = SILL.nb;
+		k = Math.min(.3, dt * .35);
+		for (i = 1; i < n - 1; i++) {
+			c = a[i];
+			a[i] = c + ((a[i - 1] + a[i + 1]) * .5 - c) * k;
+			if (a[i] < .02) a[i] = 0;
+		}
+	}
 	function update(dt) {
-		var w = wind(), i, j, f, sh, y, k, s, x0, x1;
+		var w = wind(), i, f, k, top;
+		if (!SILL) return;
 		for (i = 0; i < FLAKES.length; i++) {
 			f = FLAKES[i];
 			f.py = f.y;
@@ -77521,56 +77515,37 @@ var ZMSNOW = (function () {
 			f.y += f.vy * dt;
 			if (f.x < -16) f.x = W + 12;
 			else if (f.x > W + 16) f.x = -12;
-			if (f.y > H + 16) { seed(f, 0); continue; }
-			for (j = 0; j < SHELVES.length; j++) {
-				sh = SHELVES[j];
-				s = sh.s;
-				y = sh.y - SY;
-				if (y < -20 || y > H + 6) continue;
-				if (f.py + f.s * .3 < y && f.y + f.s * .3 >= y && f.x > sh.x0 && f.x < sh.x1) {
-					k = Math.floor((f.x - sh.x0) / (sh.x1 - sh.x0) * s.nb);
-					if (k < 0) k = 0; else if (k >= s.nb) k = s.nb - 1;
-					dep(s, k, .16 + f.depth * .5);
-					seed(f, 0);
-					break;
-				}
-			}
-			if (SILL && f.y > H - 1) {
-				x0 = 0; x1 = W;
-				k = Math.floor(f.x / W * SILL.nb);
-				if (k < 0) k = 0; else if (k >= SILL.nb) k = SILL.nb - 1;
-				dep(SILL, k, .1 + f.depth * .3);
+			k = Math.floor(f.x / Math.max(1, W) * SILL.nb);
+			top = H - hgt(SILL, k, CAP);
+			if (f.y >= top) {
+				dep(SILL, k, .45 + f.depth * .95);
 				seed(f, 0);
 			}
 		}
+		relax(dt);
 	}
 	function caps() {
-		var i, sh, s, y, key, sx0, sx1;
-		for (i = 0; i < SHELVES.length; i++) {
-			sh = SHELVES[i];
-			s = sh.s;
-			y = Math.round(sh.y - SY);
-			if (y < -CAP - 8 || y > H + 4) continue;
-			key = sh.x0 + ':' + sh.x1 + ':' + y + ':' + s.pv;
-			if (s.pk !== key) {
-				s.path = P2D ? shape(s, y, CAP, sh.x0, sh.x1) : null;
-				s.pk = key;
-			}
-			if (!s.path) continue;
-			CX.fillStyle = grad(s, y, CAP);
-			CX.fill(s.path);
-			if (s.line) {
-				CX.strokeStyle = MODE === 'light' ? 'rgba(186,206,232,.55)' : 'rgba(255,255,255,.6)';
-				CX.lineWidth = .85;
-				CX.stroke(s.line);
-			}
-		}
-		if (SILL && P2D) {
-			y = H - 1;
-			key = '0:' + W + ':' + y + ':' + SILL.pv;
-			if (SILL.pk !== key) { SILL.path = shape(SILL, y, SCAP, 0, W); SILL.pk = key; }
-			CX.fillStyle = grad(SILL, y, SCAP);
+		var y, key;
+		if (!SILL || !P2D) return;
+		y = H - 1;
+		key = W + ':' + y + ':' + SILL.pv;
+		if (SILL.pk !== key) { SILL.path = shape(SILL, y, CAP, 0, W); SILL.pk = key; }
+		if (MODE === 'light') {
+			/* мягкая холодная тень над гребёнкой — чтобы сугроб читался на белом */
+			CX.save();
+			CX.shadowColor = 'rgba(104,138,188,.5)';
+			CX.shadowBlur = 10;
+			CX.shadowOffsetY = -1;
+			CX.fillStyle = 'rgba(255,255,255,.99)';
 			CX.fill(SILL.path);
+			CX.restore();
+		}
+		CX.fillStyle = grad(SILL, y, CAP);
+		CX.fill(SILL.path);
+		if (SILL.line) {
+			CX.strokeStyle = MODE === 'light' ? 'rgba(138,166,206,.78)' : 'rgba(255,255,255,.6)';
+			CX.lineWidth = .85;
+			CX.stroke(SILL.line);
 		}
 	}
 	function falls() {
@@ -77580,14 +77555,14 @@ var ZMSNOW = (function () {
 			sz = f.s * (f.tw ? 1 + Math.sin(f.tp) * .06 : 1);
 			sp = SPR[Math.max(1, Math.min(9, Math.round(sz)))];
 			if (!sp) continue;
-			CX.globalAlpha = Math.max(.08, Math.min(1, f.al * (f.tw ? .7 + .3 * (.5 + .5 * Math.sin(f.tp * 1.9)) : 1)));
+			CX.globalAlpha = Math.max(.1, Math.min(1, f.al * (f.tw ? .7 + .3 * (.5 + .5 * Math.sin(f.tp * 1.9)) : 1)));
 			CX.drawImage(sp, f.x - sz / 2, f.y - sz / 2, sz, sz);
 		}
 		CX.globalAlpha = 1;
 	}
 	function render() {
 		CX.clearRect(0, 0, W, H);
-		if (DIRTY || STAMP < TW - 1.2) { measure(); STAMP = TW; }
+		DIRTY = false;
 		caps();
 		falls();
 	}
@@ -77609,15 +77584,7 @@ var ZMSNOW = (function () {
 		LAST = 0;
 		if (!RAF) RAF = requestAnimationFrame(frame);
 	}
-	function onScroll() { SY = sY(); }
-	function onResize() {
-		size();
-		measure();
-	}
-	function onMut() {
-		clearTimeout(MUT);
-		MUT = setTimeout(function () { DIRTY = true; }, 380);
-	}
+	function onResize() { size(); }
 	function size() {
 		D = LOOK.dpr === 2 ? Math.min(window.devicePixelRatio || 1, 2) : 1;
 		W = window.innerWidth;
@@ -77628,8 +77595,7 @@ var ZMSNOW = (function () {
 		CV.style.height = H + 'px';
 		CX.setTransform(D, 0, 0, D, 0, 0);
 		sprites();
-		if (SILL) SILL.pk = '';
-		for (var i = 0; i < SHELVES.length; i++) SHELVES[i].s.pk = '';
+		SILL = st(Math.max(10, Math.round(W / 13)));
 		fill();
 	}
 	function recolor() {
@@ -77643,9 +77609,8 @@ var ZMSNOW = (function () {
 		MODE = m;
 		if (!CV) return;
 		sprites();
-		if (SILL) SILL.pk = '';
-		for (i = 0; i < SHELVES.length; i++) SHELVES[i].s.pk = '';
-		for (i = 0; i < FLAKES.length; i++) FLAKES[i].al = (MODE === 'light' ? .34 : .28) + FLAKES[i].depth * .56;
+		if (SILL) { SILL.pk = ''; SILL.gk = ''; }
+		for (i = 0; i < FLAKES.length; i++) FLAKES[i].al = (MODE === 'light' ? .42 : .28) + FLAKES[i].depth * .54;
 	}
 	function start() {
 		if (CV) return;
@@ -77656,35 +77621,28 @@ var ZMSNOW = (function () {
 		CX = CV.getContext('2d');
 		if (!CX) { CV = null; return; }
 		document.body.appendChild(CV);
-		LAST = 0; TW = 0; DIRTY = true; STAMP = 0;
+		LAST = 0; TW = 0; DIRTY = true;
 		recolor();
 		size();
-		measure();
 		RAF = requestAnimationFrame(frame);
 		window.addEventListener('resize', onResize);
-		try { window.addEventListener('scroll', onScroll, { passive: true }); } catch (e) { window.addEventListener('scroll', onScroll); }
 		document.addEventListener('visibilitychange', vis);
 		window.addEventListener('focus', vis);
-		if (window.MutationObserver) {
-			MO = new MutationObserver(onMut);
-			try { MO.observe(document.body, { childList: true, subtree: true }); } catch (e) { MO = null; }
-		}
 		document.documentElement.classList.add('zm-snow-on');
 	}
 	function stop() {
 		if (RAF) cancelAnimationFrame(RAF);
 		RAF = 0;
-		if (MO) { try { MO.disconnect(); } catch (e) {} MO = null; }
-		clearTimeout(MUT);
 		window.removeEventListener('resize', onResize);
-		window.removeEventListener('scroll', onScroll);
 		document.removeEventListener('visibilitychange', vis);
 		window.removeEventListener('focus', vis);
 		if (CV && CV.parentNode) CV.parentNode.removeChild(CV);
-		CV = null; CX = null;
-		FLAKES = []; SHELVES = []; SILL = null;
-		LAST = 0; TW = 0;
-		document.documentElement.classList.remove('zm-snow-on');
+		CV = null;
+		CX = null;
+		FLAKES = [];
+		SILL = null;
+		SPR = {};
+		try { document.documentElement.classList.remove('zm-snow-on'); } catch (e) {}
 	}
 	return {
 		start: start,
@@ -80330,7 +80288,7 @@ html[data-theme] #zmw-view .zm-node.zm-node-live:not(.zm-active)::after {
 html[data-theme] #zmw-view .zm-tt-tile.zm-tt-active { border-color: var(--zm-sel); box-shadow: inset 0 0 0 1px var(--zm-sel); }
 html[data-zm-motion="0"] #zmw-view .zm-node.zm-active, html[data-zm-motion="0"] #zmw-view .zm-tile.zm-active { transition: none; }
 
-/* --- Снег: идёт за окном и ложится на панели (Оформление → Фон и плавность) --- */
+/* --- Снег: идёт за окном и ложится только внизу окна (Оформление → Фон и плавность) --- */
 .zmw-snow { position: fixed; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; z-index: 250; }
 html[data-zm-motion="0"] .zmw-snow { display: none !important; }
 html.zm-bg-only .zmw-snow { display: none !important; }
