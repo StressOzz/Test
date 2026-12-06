@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.106
+# Version: 5.107
 ZM_VERSION_EOF
 set -e
 
@@ -1121,6 +1121,9 @@ z2_blob_check_result() { _zmL zapret && z2_blob_check_result "$@"; }
 z2_strat_set() { _zmL zapret && z2_strat_set "$@"; }
 z2_strat_block_get() { _zmL zapret && z2_strat_block_get "$@"; }
 z2_strat_block_set() { _zmL zapret && z2_strat_block_set "$@"; }
+fs2_list() { _zmE zapret fs2 && fs2_list "$@"; }
+fs2_blocks() { _zmE zapret fs2 && fs2_blocks "$@"; }
+fs2_apply() { _zmE zapret fs2 && fs2_apply "$@"; }
 z2_blob_set() { _zmL zapret && z2_blob_set "$@"; }
 do_str_refresh() { _zmL zapret && do_str_refresh "$@"; }
 str_refresh() { _zmL zapret && str_refresh "$@"; }
@@ -23811,8 +23814,8 @@ END {
 		for (j = 1; j <= ec; j++) proc(emit[j], si)
 		if (PORT ~ /%/) { print si "\tSKIP\tпеременная в порте не раскрыта: " PORT; continue }
 		print si "\tNAME\t" NAME
-		if (IPBAD) { print si "\tBAD\t1"; continue }
 		print si "\tPORT\t" (PORT == "" ? "443" : PORT)
+		if (IPBAD) { print si "\tBAD\t1"; continue }
 		if ("tcp" in PROTO) print si "\tPROTO\t" "tcp"
 		if ("udp" in PROTO) print si "\tPROTO\t" "udp"
 		if (nL7 == 0 && ("tcp" in PROTO)) print si "\tL7\t" "tls"
@@ -23853,15 +23856,18 @@ fs2_list() {
 		age=$((now - $(date -r "$FS2_LIST" +%s 2>/dev/null || echo 0)))
 	fi
 	if [ "$age" -gt 86400 ]; then
+		# GitHub отдаёт JSON одной строкой: режем по запятым, иначе sed
+		# заменит только первое вхождение и в списке останется один файл.
 		if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$tmp" 25; then
-			sed -n 's/.*"path": *"\(general[^"]*\.bat\)".*/\1/p' "$tmp" | sort -u > "$FS2_LIST.new"
-			[ -s "$FS2_LIST.new" ] && mv -f "$FS2_LIST.new" "$FS2_LIST"
-			rm -f "$FS2_LIST.new"
+			tr '{},' '\n\n\n' < "$tmp" |
+				sed -n 's/.*"path": *"\(general[^"]*\.bat\)".*/\1/p' > "$FS2_LIST.new"
 		elif _zm_fetch "https://data.jsdelivr.com/v1/package/gh/$FS2_REPO@$FS2_BRANCH" "$tmp" 25; then
-			sed -n 's/.*"name": *"\(general[^"]*\.bat\)".*/\1/p' "$tmp" | sort -u > "$FS2_LIST.new"
-			[ -s "$FS2_LIST.new" ] && mv -f "$FS2_LIST.new" "$FS2_LIST"
-			rm -f "$FS2_LIST.new"
+			tr '{},' '\n\n\n' < "$tmp" |
+				sed -n 's/.*"name": *"\(general[^"]*\.bat\)".*/\1/p' > "$FS2_LIST.new"
 		fi
+		[ -s "$FS2_LIST.new" ] && { printf '%s\n' "$FS2_ALIST"; cat "$FS2_LIST.new"; } |
+			awk 'NF && !seen[$0]++' > "$FS2_LIST.zm" && mv -f "$FS2_LIST.zm" "$FS2_LIST"
+		rm -f "$FS2_LIST.new"
 		rm -f "$tmp"
 	fi
 	[ -s "$FS2_LIST" ] || printf '%s\n' "$FS2_ALIST" > "$FS2_LIST"
@@ -23999,6 +24005,7 @@ _fs2_blobs() {
 		grep -qxF "config blob '$sec'" "$Z2_CONF" && continue
 		if ! _fs2_dl_blob "$f"; then
 			echo "   !! блоб $f не скачался" >&2
+			FS2_BAD="${FS2_BAD:+$FS2_BAD, }$f"
 			ok=0
 			continue
 		fi
@@ -24006,6 +24013,7 @@ _fs2_blobs() {
 			echo "   · добавлен блоб $sec" >&2
 		else
 			echo "   !! секция $sec не добавилась" >&2
+			FS2_BAD="${FS2_BAD:+$FS2_BAD, }$sec"
 			ok=0
 		fi
 	done
@@ -24036,7 +24044,11 @@ fs2_apply() {
 		{ printf '{"error":"%s"}\n' "$(esc "«$want» работает по общему ipset — такие стратегии в Zapret2 не переносятся")"; return 1; }
 
 	echo "==> Заменяем блок «$target» на «$want» из $path" >&2
-	_fs2_blobs "$out" "$idx" || { printf '{"error":"не все blob-файлы скачались — блок не тронут"}\n'; return 1; }
+	FS2_BAD=""
+	_fs2_blobs "$out" "$idx" || {
+		printf '{"error":"%s"}\n' "$(esc "не скачались blob-файлы: ${FS2_BAD:-неизвестно} — блок не тронут")"
+		return 1
+	}
 
 	port="$(printf '%s\n' "$out" | awk -F'\t' -v I="$idx" '$1 == I && $2 == "PORT" { print $3; exit }')"
 	case "$port" in ''|*[!0-9,-]*) printf '{"error":"%s"}\n' "$(esc "порт «$port» не годится для Zapret2")"; return 1 ;; esac
@@ -61242,14 +61254,24 @@ function z2StratCard(view) {
 
 		function z2FlowsealCard(view) {
 			var files = [], blocks = [];
-			var fileSel = E('select', { 'class': 'cbi-input-select', 'style': 'max-width:100%' });
-			var blockSel = E('select', { 'class': 'cbi-input-select', 'style': 'max-width:100%' });
-			var targetSel = E('select', { 'class': 'cbi-input-select', 'style': 'max-width:100%' });
+			var SEL = { 'class': 'cbi-input-select', 'style': 'flex:1 1 auto; min-width:0; width:auto; max-width:100%' };
+			var fileSel = E('select', SEL);
+			var blockSel = E('select', SEL);
+			var targetSel = E('select', SEL);
 			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Заменить блок');
 			var reloadB = E('button', { 'class': 'cbi-button', 'click': function() { loadFiles(); } }, 'Обновить список');
 			var note = E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' });
 			var info = E('p', { 'class': 'zm-hint' });
 			var busy = false;
+
+			function why(e) {
+				var m = String((e && e.message) || '');
+				if (/\u043d\u0435\u0442 \u0434\u0430\u043d\u043d\u044b\u0445/i.test(m))
+					return 'Роутер вернул пустой ответ — служба rpcd держит старую версию панели. Выполните /etc/init.d/rpcd restart и обновите страницу.';
+				if (/\u043c\u0435\u0442\u043e\u0434 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d/i.test(m))
+					return 'Служба rpcd не знает про этот метод — перезапустите rpcd и обновите страницу.';
+				return m || 'Роутер не ответил';
+			}
 
 			function say(t, bad) {
 				note.textContent = t || '';
@@ -61312,7 +61334,7 @@ function z2StratCard(view) {
 					if (prefer && blocks.some(function(b) { return b.name === prefer; })) blockSel.value = prefer;
 					say(blocks.length ? 'Стратегий в файле: ' + blocks.length : 'В файле нет стратегий', !blocks.length);
 					showInfo();
-				}).catch(function() { say('Роутер не ответил', true); });
+				}).catch(function(e) { say(why(e), true); });
 			}
 
 			function loadFiles() {
@@ -61328,7 +61350,7 @@ function z2StratCard(view) {
 					var last = res.last || {};
 					if (last.path && files.some(function(f) { return f.path === last.path; })) fileSel.value = last.path;
 					return loadBlocks(last.name);
-				}).catch(function() { say('Роутер не ответил', true); });
+				}).catch(function(e) { say(why(e), true); });
 			}
 
 			function apply() {
@@ -61353,10 +61375,10 @@ function z2StratCard(view) {
 					zm.changed({ svc: 'zapret2' });
 					if (view.z2StratLoad) view.z2StratLoad();
 					loadTargets();
-				}).catch(function() {
+				}).catch(function(e) {
 					busy = false;
 					applyB.disabled = false;
-					say('Роутер не ответил', true);
+					say(why(e), true);
 				});
 			}
 
