@@ -3421,6 +3421,9 @@ _hosts_block() {
 			"216.24.57.251 www.tapeop.dev tapeop.dev" \
 			"216.24.57.3 www.tapeop.dev tapeop.dev" ;;
 		finland) echo "#Discord Finland"; awk 'BEGIN { for (i = 10000; i <= 10199; i++) print "104.25.158.178 finland" i ".discord.media" }' ;;
+		ytpics) printf '%s\n' \
+			"#Youtube pictures" \
+			"142.251.147.6 i.ytimg.com" ;;
 		*) return 1 ;;
 	esac
 }
@@ -3434,7 +3437,7 @@ _hosts_drop_lines() {
 	rm -f "$tmp" "$list"
 }
 
-HOSTS_BLOCKS="nalog ntc instagram librusec ai_openai ai_claude ai_gemini ai_aistudio ai_grok ai_copilot ai_deepl ai_elevenlabs ai_windsurf ai_trae ai_manus ai_notion twitch telegram spotify spotifyext rutor rutracker scell roblox githubraw github tapeop finland"
+HOSTS_BLOCKS="nalog ntc instagram librusec ai_openai ai_claude ai_gemini ai_aistudio ai_grok ai_copilot ai_deepl ai_elevenlabs ai_windsurf ai_trae ai_manus ai_notion twitch telegram spotify spotifyext rutor rutracker scell roblox ytpics githubraw github tapeop finland"
 _hosts_src() {
 	if grep -q '^### dns.malw.link: hosts file' "${1:-$HOSTS_FILE}" 2>/dev/null; then echo malw
 	elif grep -q '^### geohide.ru: hosts file' "${1:-$HOSTS_FILE}" 2>/dev/null; then
@@ -11058,9 +11061,31 @@ do_tg_remove_socks5() {
 	_zm_rm_done "$rc" "TG WS Proxy SOCKS5"
 }
 
+_tg_rs_pkgs() {
+	local p miss="" bad=""
+	for p in ip-full kmod-nft-tproxy; do
+		_pkg_is_installed "$p" || miss="$miss $p"
+	done
+	[ -z "$miss" ] && return 0
+	echo "==> Для Rust-прокси не хватает пакетов:$miss — устанавливаем"
+	$UPDATE >&2
+	# shellcheck disable=SC2086
+	$INSTALL $miss >&2
+	for p in $miss; do
+		_pkg_is_installed "$p" || bad="$bad $p"
+	done
+	if [ -n "$bad" ]; then
+		echo "!! Не установилось:$bad — прокси поставится, но прозрачное проксирование (TPROXY) может не заработать"
+	else
+		echo "   ✓ Зависимости на месте:$miss"
+	fi
+	return 0
+}
+
 do_tg_install_rust() {
 	_ensure_deps
 	echo "==> Устанавливаем TG WS Proxy Rust"
+	_tg_rs_pkgs
 	local file url tmp_archive tmp_dir secret tag
 	_tg_arch_init
 	file="$(_tg_arch_rs)" || { echo "ОШИБКА: архитектура не поддерживается ($TG_ARCH)"; return 1; }
@@ -55189,6 +55214,7 @@ var LABELS = {
 	rutracker: [ 'rutracker.org', 'Торренты' ],
 	scell: [ 'Supercell', 'Clash, Brawl Stars' ],
 	roblox: [ 'Картинки Roblox', 'tr.rbxcdn.com — аватары и превью' ],
+	ytpics: [ 'Картинки YouTube', 'i.ytimg.com — превью и миниатюры' ],
 	githubraw: [ 'GitHub Raw', 'githubusercontent.com' ],
 	github: [ 'GitHub', 'Код и релизы' ],
 	tapeop: [ 'tapeop.dev', 'Сайт' ],
