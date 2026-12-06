@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.104
+# Version: 5.106
 ZM_VERSION_EOF
 set -e
 
@@ -6496,6 +6496,9 @@ STL_SEED_SPEC='{"version":2,"outputs":{"direct":{"kind":"direct"}}}'
 STL_MIN="2.0.0"
 STL_LEGACY="2.0.5"
 STL_PIN="$ST_DIR/engine.pin"
+# Минимум net1 берём из version.json (products.steer.net1_min), это запасное значение.
+# Выше того, что реально лежит в индексе плагинов, не пинить: net1 1.9.2 из 2.4.2 —
+# переиздание, индекс отдаёт 1.9.1, и запрос 1.9.2 гонял бы ensure на каждом прогоне.
 STL_NET1_VER="1.7.0"
 STL_NET1_CORE="2.3.0"
 STL_NET1_OK="$ST_DIR/net1.ok"
@@ -7184,7 +7187,7 @@ _st_warp_first() {
 }
 
 ST_WARP_POOLS="188.114.96. 188.114.97. 188.114.98. 188.114.99. 162.159.192. 162.159.193. 162.159.195. 8.34.70. 8.34.146. 8.39.214. 8.39.204. 8.6.112. 8.35.211. 8.39.125. 8.47.69."
-ST_WARP_PORTS="2408 500 1701 4500"
+ST_WARP_PORTS="2408 500 1701 4500 987"
 ST_WARP_PORTS_EXT="854 859 864 878 880 890 891 894 903 908 928 934 939 942 943 945 946 955 968 987 988 1002 1010 1014 1018 1070 1074 1180 1387 1843 2371 2506 3138 3476 3581 3854 4177 4198 4233 5279 5956 7103 7152 7156 7281 7559 8319 8742 8854 8886"
 ST_WARP_RAND=10
 ST_WARP_HS_WAIT=8
@@ -9683,7 +9686,7 @@ _ab_stats_applied() {
 	[ "$n" = 1 ]
 }
 
-ZM_MULTI_OK=' status system_info health versions zm_update_status lan_ip bytetube_installed '
+ZM_MULTI_OK=' status system_info health versions zm_update_status lan_ip bytetube_installed zsw_status zsw_probe '
 _zm_multi_ok() {
 	case "$1" in *[!a-z0-9_]*|'') return 1 ;; multi) return 1 ;; *_status|*_get|strategy_list_*|mixomo_proxies) return 0 ;; esac
 	case "$ZM_MULTI_OK" in *" $1 "*) return 0 ;; esac
@@ -9794,6 +9797,13 @@ case "$cmd" in
 	z2_strat_set)                                    z2_strat_set "$1" ;;
 	z2_strat_block_get)                              z2_strat_block_get "$1" ;;
 	z2_strat_block_set)                              z2_strat_block_set "$1" "$2" ;;
+	zsw_status)                                    zsw_status ;;
+	zsw_use)                                       zsw_use "$1" ;;
+	zsw_next)                                      zsw_next ;;
+	zsw_probe)                                     zsw_probe ;;
+	zsw_test)                                      zsw_test ;;
+	zsw_auto)                                      zsw_auto "$1" ;;
+	zsw_watch)                                     zsw_watch ;;
 	z2_blob_set)                                    z2_blob_set "$1" ;;
 	strategy_list_v)            strategy_list_v ;;
 	strategy_set_v)              strategy_set_v "$1" ;;
@@ -12282,7 +12292,7 @@ _pg_st_dir() {
 _pg_trace() {
 	case "$1" in
 		zapret) echo "pkg:luci-i18n-zapret-ru pkg:luci-app-zapret pkg:zapret /opt/zapret /etc/config/zapret /etc/config/zapret-opkg /etc/init.d/zapret /etc/rc.d/*[0-9]zapret /etc/firewall.zapret /etc/hotplug.d/*/*zapret /etc/config/zapret.apk-new /tmp/zapret $(_zm_luci_files zapret) nft:zapret cron:zm-autobest cron:zm-excl-auto $ZO_RKN_FLAG $ZO_USER_FLAG $ZO_IPID_FLAG $ZO_DOH_FLAG $ZA_MODE_FILE $ZA_LAST $ZA_YT_FILE $ZA_LAST_YT $ZA_TS $ZA_TIME_FILE $ZA_LOG $TEST_KEEP $TEST_BACKUP $ZC_FILE $ZC_BAK $ZC_AFTER $YV_OFF_FLAG $DV_OFF_FLAG $MAIN_OFF_FLAG $ZG_FAKE_FILE $TEST_DIR $TEST_CUSTOM_FILE $ZP_OWN $ZP_MANUAL $ZS2_DIR" ;;
-		zapret2) echo "pkg:luci-i18n-zapret2-ru pkg:luci-app-zapret2 pkg:zapret2 /opt/zapret2 /etc/config/zapret2 /etc/config/zapret2-opkg /etc/init.d/zapret2 /etc/rc.d/*zapret2 /etc/hotplug.d/*/*zapret2 /etc/config/zapret2.apk-new /tmp/zapret2* $(_zm_luci_files zapret2) nft:zapret2 cronrx:zapret2" ;;
+		zapret2) echo "pkg:luci-i18n-zapret2-ru pkg:luci-app-zapret2 pkg:zapret2 /opt/zapret2 /etc/config/zapret2 /etc/config/zapret2-opkg /etc/init.d/zapret2 /etc/rc.d/*zapret2 /etc/hotplug.d/*/*zapret2 /etc/config/zapret2.apk-new /tmp/zapret2* $(_zm_luci_files zapret2) nft:zapret2 cronrx:zapret2 cron:zm-zswitch $ZM_STATE_DIR/zswitch" ;;
 		bytetube)
 			echo "pkg:byedpi /usr/bin/ciadpi /etc/init.d/byedpi /etc/rc.d/*byedpi /etc/config/byedpi /etc/config/byedpi-opkg /usr/bin/bytetube /etc/config/bytetube /etc/init.d/bytetube /etc/rc.d/*bytetube /usr/libexec/bytetube /usr/share/bytetube /etc/bytetube /etc/hotplug.d/firewall/90-bytetube /usr/share/nftables.d/chain-pre/forward/50-bytetube.nft /var/etc/bytetube /var/run/bytetube.started /tmp/bytetube-test /lib/upgrade/keep.d/bytetube /tmp/dhcp.ytb.bak dnsconf:bytetube.conf cronrx:bytetube"
 			_mx_installed || echo "pkg:hev-socks5-tunnel /usr/bin/hev-socks5-tunnel /etc/config/hev-socks5-tunnel /etc/config/hev-socks5-tunnel-opkg /etc/init.d/hev-socks5-tunnel /etc/rc.d/*hev-socks5-tunnel /etc/hev-socks5-tunnel" ;;
@@ -23542,6 +23552,436 @@ zsec2_sync() {
 	return 0
 }
 ZM_INSTALLER_EOF
+cat > "$_zmi_st/mod/zswitch.sh" << 'ZM_INSTALLER_EOF'
+# Смена стратегий Zapret2 по принципу Flowseal/zapret-discord-youtube:
+#   1. Порядок ротации = порядок блоков в /etc/config/zapret2 (его задаёт
+#      перетаскивание в панели), а не алфавит — как плоский список .bat у Flowseal.
+#   2. Смена = полный перезапуск демона с заново собранными аргументами
+#      (через z2_strat_set, он же откатывает конфиг, если zapret2 не поднялся).
+#   3. Имя текущей стратегии хранится ВНЕ описания стратегии — в state-файле.
+#   4. Проверка = перебор целей со счётом OK, выбор максимума (как test zapret.ps1).
+
+ZSW_DIR="$ZM_STATE_DIR/zswitch"
+ZSW_CURF="$ZSW_DIR/cur"
+ZSW_STATEF="$ZSW_DIR/state"
+ZSW_SET="$ZSW_DIR/settings"
+ZSW_TGT="$ZSW_DIR/targets"
+ZSW_CRON_TAG="# zm-zswitch"
+
+_zsw_get() {
+	local v
+	v="$(sed -n "s/^$1=//p" "$ZSW_SET" 2>/dev/null | head -n1)"
+	printf '%s' "${v:-$2}"
+}
+
+_zsw_put() {
+	mkdir -p "$ZSW_DIR" || return 1
+	local t="$ZSW_SET.zm.$$"
+	grep -v "^$1=" "$ZSW_SET" 2>/dev/null > "$t"
+	printf '%s=%s\n' "$1" "$2" >> "$t"
+	mv -f "$t" "$ZSW_SET"
+}
+
+# Цели по умолчанию — тот же набор, что в utils/targets.txt у Flowseal.
+_zsw_seed() {
+	mkdir -p "$ZSW_DIR" || return 1
+	[ -s "$ZSW_TGT" ] && return 0
+	cat > "$ZSW_TGT" <<'ZSW_TGT_EOF'
+# Цели для проверки стратегий. Формат как у Flowseal:
+#   Имя = "https://host"   — HTTP/TLS + реальный поток байт
+#   Имя = "PING:1.2.3.4"   — только ping
+DiscordMain      = "https://discord.com"
+DiscordGateway   = "https://gateway.discord.gg"
+DiscordCDN       = "https://cdn.discordapp.com"
+YouTubeWeb       = "https://www.youtube.com"
+YouTubeShort     = "https://youtu.be"
+YouTubeImage     = "https://i.ytimg.com"
+GoogleMain       = "https://www.google.com"
+GoogleGstatic    = "https://www.gstatic.com"
+CloudflareWeb    = "https://www.cloudflare.com"
+CloudflareDNS    = "PING:1.1.1.1"
+GoogleDNS        = "PING:8.8.8.8"
+ZSW_TGT_EOF
+}
+
+_zsw_names() {
+	[ -f "$Z2_CONF" ] || return 1
+	tr -d '\r' < "$Z2_CONF" | awk -F"'" '/^config strategy / { print $2 }'
+}
+
+# "имя ВКЛ" в порядке файла. Отсутствие option enabled значит «включена» —
+# ровно так это понимает uci2config в zapret2.
+_zsw_flags() {
+	[ -f "$Z2_CONF" ] || return 1
+	tr -d '\r' < "$Z2_CONF" | awk -F"'" '
+		/^config / {
+			if (n != "") print n, e
+			n = ""; e = 1
+			if ($0 ~ /^config strategy /) n = $2
+			next
+		}
+		n != "" && /^[ \t]*option enabled / { e = ($2 == "1") }
+		END { if (n != "") print n, e }'
+}
+
+_zsw_groups() {
+	[ -f "$Z2_CONF" ] || return 1
+	tr -d '\r' < "$Z2_CONF" | awk -F"'" '
+		/^config / {
+			if (n != "") print n "\t" g
+			n = ""; g = ""
+			if ($0 ~ /^config strategy /) n = $2
+			next
+		}
+		n != "" && /^[ \t]*option group / { g = $2 }
+		END { if (n != "") print n "\t" g }'
+}
+
+_zsw_has() { _zsw_names 2>/dev/null | grep -qxF -- "$1"; }
+
+_zsw_cur() {
+	local c first="" on1=""
+	c="$(cat "$ZSW_CURF" 2>/dev/null)"
+	if [ -n "$c" ] && _zsw_has "$c"; then printf '%s' "$c"; return 0; fi
+	while read -r n f; do
+		[ -n "$n" ] || continue
+		[ -n "$first" ] || first="$n"
+		[ -z "$on1" ] && [ "$f" = 1 ] && on1="$n"
+	done <<ZSW_EOF
+$(_zsw_flags)
+ZSW_EOF
+	printf '%s' "${on1:-$first}"
+}
+
+# Применить стратегию: включить её (и её группу), остальные выключить.
+_zsw_apply() {
+	local name="$1" grp="" l on out i=0 g
+	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
+	mkdir -p "$ZSW_DIR" || return 1
+	_zsw_has "$name" || { printf '{"error":"%s"}\n' "$(esc "нет такой стратегии: $name")"; return 1; }
+
+	_zsw_groups > "$ZSW_DIR/groups.$$" 2>/dev/null
+	grp="$(awk -F'\t' -v N="$name" '$1 == N { print $2; exit }' "$ZSW_DIR/groups.$$" 2>/dev/null)"
+	l=""
+	while read -r g on; do
+		[ -n "$g" ] || continue
+		if [ "$g" = "$name" ]; then on=1
+		elif [ -n "$grp" ] && [ "$(awk -F'\t' -v N="$g" '$1 == N { print $2; exit }' "$ZSW_DIR/groups.$$" 2>/dev/null)" = "$grp" ]; then on=1
+		else on=0; fi
+		l="$l$g $on
+"
+	done <<ZSW_EOF
+$(_zsw_flags)
+ZSW_EOF
+	rm -f "$ZSW_DIR/groups.$$"
+
+	out="$(z2_strat_set "$l")"
+	case "$out" in
+		*'"error"'*) printf '%s\n' "$out"; return 1 ;;
+	esac
+
+	while [ "$i" -lt 8 ]; do _z2_run && break; sleep 1; i=$((i + 1)); done
+	mkdir -p "$ZSW_DIR"
+	printf '%s\n' "$name" > "$ZSW_CURF"
+	return 0
+}
+
+# --------------------------------------------------------------- проверка
+
+_zsw_healthy() {
+	local need pct
+	[ "${ZSW_TOTAL:-0}" -gt 0 ] || return 1
+	pct="$(_zsw_get min_ok_percent 70)"
+	need=$(( (ZSW_TOTAL * pct + 99) / 100 ))
+	[ "$need" -lt 1 ] && need=1
+	[ "$ZSW_OK" -ge "$need" ]
+}
+
+_zsw_probe() {
+	local f to b ok=0 total=0 sum=0 u res code t ms
+	_zsw_seed
+	f="$(_zsw_get targets "")"
+	[ -n "$f" ] && [ -f "$f" ] || f="$ZSW_TGT"
+	ZSW_OK=0; ZSW_TOTAL=0; ZSW_MS=0
+	[ -f "$f" ] || return 1
+
+	to="$(_zsw_get timeout 8)"
+	b="$(_zsw_get range_bytes 262144)"
+	mkdir -p "$ZSW_DIR"
+	sed -n 's/^[[:space:]]*[A-Za-z0-9_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p' "$f" > "$ZSW_DIR/t.$$"
+
+	while IFS= read -r u; do
+		[ -n "$u" ] || continue
+		total=$((total + 1))
+		case "$u" in
+			PING:*)
+				ping -c 1 -W "$to" "${u#PING:}" >/dev/null 2>&1 && ok=$((ok + 1))
+				;;
+			*)
+				# качаем настоящие байты: заглушка DPI чаще рвёт поток, чем отдаёт 200
+				res="$(curl -sS -o /dev/null -r "0-$((b - 1))" --max-time "$to" \
+					--connect-timeout "$to" -w '%{http_code} %{time_total}' "$u" 2>/dev/null)"
+				code="${res%% *}"
+				case "$code" in 2??|3??) ok=$((ok + 1)) ;; esac
+				t="${res##* }"
+				ms="$(awk -v t="${t:-0}" 'BEGIN { printf "%d", t * 1000 }')"
+				sum=$((sum + ms))
+				;;
+		esac
+	done < "$ZSW_DIR/t.$$"
+	rm -f "$ZSW_DIR/t.$$"
+
+	ZSW_OK=$ok; ZSW_TOTAL=$total; ZSW_MS=$sum
+	[ "$total" -gt 0 ]
+}
+
+# Интернет вообще жив? Иначе крутить стратегии бессмысленно.
+_zsw_base_ok() {
+	local h to
+	h="$(_zsw_get baseline 1.1.1.1)"
+	[ -n "$h" ] || return 0
+	to="$(_zsw_get timeout 8)"
+	ping -c 1 -W "$to" "$h" >/dev/null 2>&1 && return 0
+	curl -sS -o /dev/null --max-time "$to" --connect-timeout "$to" "https://$h" >/dev/null 2>&1
+}
+
+# -------------------------------------------------------------- состояние
+
+_zsw_fails() {
+	local v
+	v="$(sed -n 1p "$ZSW_STATEF" 2>/dev/null)"
+	case "$v" in ''|*[!0-9]*) v=0 ;; esac
+	printf '%s' "$v"
+}
+
+_zsw_ts() {
+	local v
+	v="$(sed -n 2p "$ZSW_STATEF" 2>/dev/null)"
+	case "$v" in ''|*[!0-9]*) v=0 ;; esac
+	printf '%s' "$v"
+}
+
+_zsw_state() {
+	mkdir -p "$ZSW_DIR"
+	printf '%s\n%s\n' "$1" "$(_zsw_ts)" > "$ZSW_STATEF"
+}
+
+# --------------------------------------------------------------- команды
+
+zsw_status() {
+	local cur n f sep="" first=1 run=false
+	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
+	_zsw_seed
+	cur="$(_zsw_cur)"
+	_z2_run && run=true
+	printf '{"ok":true,"current":"%s","running":%s,"list":[' "$(esc "$cur")" "$run"
+	while read -r n f; do
+		[ -n "$n" ] || continue
+		[ "$first" = 1 ] && { sep=""; first=0; } || sep=","
+		printf '%s{"name":"%s","on":%s,"cur":%s}' "$sep" "$(esc "$n")" \
+			"$([ "$f" = 1 ] && echo true || echo false)" \
+			"$([ "$n" = "$cur" ] && echo true || echo false)"
+	done <<ZSW_EOF
+$(_zsw_flags)
+ZSW_EOF
+	printf '],"auto":{"on":%s,"interval":%s,"threshold":%s,"cooldown":%s,"mode":"%s"},"probe":{"ok":%s,"total":%s,"ms":%s,"min":%s},"fails":%s}\n' \
+		"$([ "$(_zsw_get on 0)" = 1 ] && echo true || echo false)" \
+		"$(_zsw_get interval 120)" "$(_zsw_get threshold 3)" "$(_zsw_get cooldown 600)" \
+		"$(esc "$(_zsw_get mode next)")" \
+		"$(_zsw_get last_ok 0)" "$(_zsw_get last_total 0)" "$(_zsw_get last_ms 0)" \
+		"$(_zsw_get min_ok_percent 70)" "$(_zsw_fails)"
+}
+
+zsw_use() {
+	local name="$1" out
+	case "$name" in ''|*[!A-Za-z0-9_.-]*) printf '{"error":"неверное имя стратегии"}\n'; return 1 ;; esac
+	out="$(_zsw_apply "$name")" || { [ -n "$out" ] && printf '%s\n' "$out"; return 1; }
+	printf '{"ok":true,"current":"%s"}\n' "$(esc "$name")"
+}
+
+zsw_next() {
+	local cur nxt="" first="" seen=0 out
+	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен"}\n'; return 1; }
+	cur="$(_zsw_cur)"
+	while read -r n f; do
+		[ -n "$n" ] || continue
+		[ -n "$first" ] || first="$n"
+		[ "$seen" = 1 ] && [ -z "$nxt" ] && nxt="$n"
+		[ "$n" = "$cur" ] && seen=1
+	done <<ZSW_EOF
+$(_zsw_flags)
+ZSW_EOF
+	[ -n "$nxt" ] || nxt="$first"
+	[ -n "$nxt" ] || { printf '{"error":"стратегий нет"}\n'; return 1; }
+	out="$(_zsw_apply "$nxt")" || { [ -n "$out" ] && printf '%s\n' "$out"; return 1; }
+	_zsw_state 0
+	printf '{"ok":true,"current":"%s","was":"%s"}\n' "$(esc "$nxt")" "$(esc "$cur")"
+}
+
+zsw_probe() {
+	local cur h=false
+	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен"}\n'; return 1; }
+	_zsw_probe
+	_zsw_healthy && h=true
+	_zsw_put last_ok "$ZSW_OK"
+	_zsw_put last_total "$ZSW_TOTAL"
+	_zsw_put last_ms "$ZSW_MS"
+	cur="$(_zsw_cur)"
+	printf '{"ok":true,"healthy":%s,"current":"%s","probe":{"ok":%s,"total":%s,"ms":%s,"min":%s}}\n' \
+		"$h" "$(esc "$cur")" "$ZSW_OK" "$ZSW_TOTAL" "$ZSW_MS" "$(_zsw_get min_ok_percent 70)"
+}
+
+# Перебор всех стратегий со счётом OK — аналог utils/test zapret.ps1.
+# Идёт фоном (job), как остальные долгие операции панели.
+zsw_test() {
+	job_start zsw_test do_zsw_test
+}
+
+do_zsw_test() {
+	local cur s ok best="" bestok=-1 bestms=999999999 settle
+	cur="$(_zsw_cur)"
+	settle="$(_zsw_get settle 3)"
+	_zsw_names > "$ZSW_DIR/all.$$" || { echo '!! стратегий нет'; return 1; }
+	echo "==> Перебираем стратегии Zapret2: $(wc -l < "$ZSW_DIR/all.$$" | tr -d ' ')"
+	echo ""
+	while IFS= read -r s; do
+		[ -n "$s" ] || continue
+		printf '   %-44s ' "$s"
+		if ! _zsw_apply "$s" >/dev/null 2>&1; then
+			echo "не запустилась"
+			continue
+		fi
+		sleep "$settle"
+		_zsw_probe
+		ok="$ZSW_OK"
+		printf 'OK %2d/%-2d %6d ms\n' "$ok" "$ZSW_TOTAL" "$ZSW_MS"
+		if [ "$ok" -gt "$bestok" ]; then
+			bestok="$ok"; best="$s"; bestms="$ZSW_MS"
+		elif [ "$ok" -eq "$bestok" ] && [ "$ZSW_MS" -lt "$bestms" ]; then
+			best="$s"; bestms="$ZSW_MS"
+		fi
+	done < "$ZSW_DIR/all.$$"
+	rm -f "$ZSW_DIR/all.$$"
+	echo ""
+	echo "Best strategy: ${best:-(нет)} (OK ${bestok})"
+	# возвращаем то, что было до перебора — как test zapret.ps1 возвращает ipset
+	if [ -n "$cur" ] && [ "$cur" != "$best" ]; then
+		_zsw_apply "$cur" >/dev/null 2>&1 && echo "   · вернули $cur"
+	fi
+	_zsw_put last_ok "$bestok"
+	_zsw_state 0
+}
+
+# Лучшая стратегия из всех — для режима mode=best.
+_zsw_best() {
+	local cur s ok best="" bestok=-1
+	cur="$(_zsw_cur)"
+	_zsw_names > "$ZSW_DIR/all.$$" || return 1
+	while IFS= read -r s; do
+		[ -n "$s" ] || continue
+		[ "$s" = "$cur" ] && continue
+		_zsw_apply "$s" >/dev/null 2>&1 || continue
+		sleep "$(_zsw_get settle 3)"
+		_zsw_probe
+		ok="$ZSW_OK"
+		echo "   · $s — $ok/$ZSW_TOTAL"
+		[ "$ok" -gt "$bestok" ] && { bestok="$ok"; best="$s"; }
+	done < "$ZSW_DIR/all.$$"
+	rm -f "$ZSW_DIR/all.$$"
+	if [ -n "$best" ]; then
+		_zsw_apply "$best" >/dev/null 2>&1
+		return 0
+	fi
+	[ -n "$cur" ] && _zsw_apply "$cur" >/dev/null 2>&1
+	return 1
+}
+
+# ------------------------------------------------------- авто-переключение
+
+_zsw_cron() {
+	local l="*/5 * * * * /opt/zapret-manager-luci/backend.sh zsw_watch >/dev/null 2>&1 $ZSW_CRON_TAG"
+	if [ "$1" = on ]; then
+		[ "$(grep -cF "$ZSW_CRON_TAG" "$CRON_FILE" 2>/dev/null)" = 1 ] &&
+			grep -qxF "$l" "$CRON_FILE" && return 0
+	else
+		grep -qF "$ZSW_CRON_TAG" "$CRON_FILE" 2>/dev/null || return 0
+	fi
+	sed -i "\\|$ZSW_CRON_TAG|d" "$CRON_FILE" 2>/dev/null
+	[ "$1" = on ] && echo "$l" >> "$CRON_FILE"
+	/etc/init.d/cron restart >/dev/null 2>&1
+	return 0
+}
+
+zsw_auto() {
+	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен"}\n'; return 1; }
+	case "$1" in
+		on)
+			_zsw_put on 1
+			_zsw_cron on
+			printf '{"ok":true,"on":true,"interval":%s,"threshold":%s}\n' \
+				"$(_zsw_get interval 120)" "$(_zsw_get threshold 3)" ;;
+		off)
+			_zsw_put on 0
+			_zsw_cron off
+			printf '{"ok":true,"on":false}\n' ;;
+		*)
+			printf '{"ok":true,"on":%s}\n' "$([ "$(_zsw_get on 0)" = 1 ] && echo true || echo false)" ;;
+	esac
+}
+
+# Сторож: раз в 5 минут. Молча выходит, если авто выключено.
+zsw_watch() {
+	local fails th now last mode
+	[ -f "$Z2_CONF" ] || return 0
+	[ "$(_zsw_get on 0)" = 1 ] || return 0
+	_zsw_seed
+
+	if ! mkdir "$ZSW_DIR/lock" 2>/dev/null; then
+		# снимаем залипший замок старше 10 минут
+		last="$(date -r "$ZSW_DIR/lock" +%s 2>/dev/null || echo 0)"
+		now="$(date +%s)"
+		[ "$last" -gt 0 ] && [ $((now - last)) -gt 600 ] && rmdir "$ZSW_DIR/lock" 2>/dev/null
+		return 0
+	fi
+	trap 'rmdir "$ZSW_DIR/lock" 2>/dev/null' EXIT INT TERM
+
+	_zsw_base_ok || { logger -t zapret-manager "Zapret2 сторож: интернета нет, пропуск"; return 0; }
+
+	th="$(_zsw_get threshold 3)"
+	if _zsw_probe && _zsw_healthy; then
+		[ "$(_zsw_fails)" != 0 ] && logger -t zapret-manager "Zapret2 сторож: восстановилось на $(_zsw_cur) ($ZSW_OK/$ZSW_TOTAL)"
+		_zsw_state 0
+		return 0
+	fi
+
+	fails=$(( $(_zsw_fails) + 1 ))
+	_zsw_state "$fails"
+	logger -t zapret-manager "Zapret2 сторож: $ZSW_OK/$ZSW_TOTAL на $(_zsw_cur) [$fails/$th]"
+	[ "$fails" -ge "$th" ] || return 0
+
+	now="$(date +%s)"
+	last="$(_zsw_ts)"
+	if [ "$last" -gt 0 ] && [ $((now - last)) -lt "$(_zsw_get cooldown 600)" ]; then
+		logger -t zapret-manager "Zapret2 сторож: пауза после переключения, ждём"
+		return 0
+	fi
+
+	mode="$(_zsw_get mode next)"
+	if [ "$mode" = best ]; then
+		logger -t zapret-manager "Zapret2 сторож: режим best — перебираем все"
+		_zsw_best >> "$ZSW_DIR/watch.log" 2>&1
+	else
+		zsw_next >/dev/null 2>&1
+	fi
+	_zsw_state 0
+	printf '0\n%s\n' "$now" > "$ZSW_STATEF"
+	logger -t zapret-manager "Zapret2 сторож: переключились на $(_zsw_cur)"
+	sleep "$(_zsw_get settle 3)"
+	_zsw_probe && _zsw_healthy &&
+		logger -t zapret-manager "Zapret2 сторож: после смены работает ($ZSW_OK/$ZSW_TOTAL)"
+	return 0
+}
+ZM_INSTALLER_EOF
 cat > "$_zmi_st/mod/test.sh" << 'ZM_INSTALLER_EOF'
 _test_results_file() { echo "$TEST_DIR/results_$1.txt"; }
 
@@ -29211,7 +29651,7 @@ _stl_plug_known() {
 	printf '%s\n' "$l" | ZM_PK="$1" awk '
 		{
 			s = $0
-			gsub(/[",:;\[\]{}()=]+/, " ", s)
+			gsub(/[^A-Za-z0-9_.-]+/, " ", s)
 			n = split(s, w, /[ \t]+/)
 			for (i = 1; i <= n; i++) if (w[i] == ENVIRON["ZM_PK"]) { f = 1; exit }
 		}
@@ -30676,13 +31116,33 @@ _st_warp_prescreen() {
 }
 
 _st_warp_ports() {
-	local f="$ST_DIR/warp.ports" ok="" p list="$ST_WARP_PORTS" t
+	local f="$ST_DIR/warp.ports" ok="" p list="$ST_WARP_PORTS" t chk rc
 	if [ -s "$f" ]; then
 		t="$(date -r "$f" +%s 2>/dev/null || echo 0)"
-		[ $(( $(date +%s) - t )) -lt "$ST_WARP_PORTS_TTL" ] && { cat "$f"; return 0; }
-		rm -f "$f"
+		chk="$f.chk"
+		if [ $(( $(date +%s) - t )) -lt "$ST_WARP_PORTS_TTL" ]; then
+			# Порты, которые были открыты 12 часов назад, могли закрыть: возраст файла
+			# ничего не говорит о том, что живы UDP-порты. Проверяем кеш дешёвым
+			# рукопожатием, но не чаще раза в 10 минут — иначе лишняя задержка.
+			if [ -z "$3" ] || { [ -f "$chk" ] && [ -z "$(find "$chk" -mmin +10 2>/dev/null)" ]; }; then
+				cat "$f"; return 0
+			fi
+			ok="$(cat "$f")"; p=""
+			for t in $ok; do p="$p $3:$t"; done
+			ok="$(_st_warp_prescreen "$1" $p)"; rc=$?
+			if [ "$rc" = 2 ]; then cat "$f"; return 0; fi
+			if [ -n "$ok" ]; then
+				ok="$(printf '%s\n' $ok | sed 's/.*://' | tr '\n' ' ')"
+				ok="${ok% }"
+				echo "$ok" > "$f"
+				touch "$chk"
+				printf '%s\n' "$ok"; return 0
+			fi
+			ok=""
+		fi
+		rm -f "$f" "$chk"
 	fi
-	local ST_WARP_HS_WAIT="$ST_WARP_HS_WAIT" eps="" got rc
+	local ST_WARP_HS_WAIT="$ST_WARP_HS_WAIT" eps="" got
 	[ "$4" = ext ] && { list="$ST_WARP_PORTS_EXT"; ST_WARP_HS_WAIT=3; }
 	for p in $list; do eps="$eps $3:$p"; done
 	got="$(_st_warp_prescreen "$1" $eps)"; rc=$?
@@ -30701,6 +31161,7 @@ _st_warp_ports() {
 	fi
 	[ -n "$ok" ] || return 1
 	echo "$ok" > "$f"
+	touch "$f.chk"
 	echo "$ok"
 }
 
@@ -44565,6 +45026,12 @@ list_methods() {
 	json_add_object "z2_blob_check_result";          json_close_object
 	json_add_object "z2_strat_set";                   json_add_string "content" "string"; json_close_object
 	json_add_object "z2_strat_block_get";           json_add_string "name" "string"; json_close_object
+	json_add_object "zsw_status";                   json_close_object
+	json_add_object "zsw_probe";                    json_close_object
+	json_add_object "zsw_use";                      json_add_string "name" "string"; json_close_object
+	json_add_object "zsw_next";                     json_close_object
+	json_add_object "zsw_test";                     json_close_object
+	json_add_object "zsw_auto";                     json_add_string "mode" "string"; json_close_object
 	json_add_object "z2_strat_block_set";           json_add_string "name" "string"; json_add_string "content" "string"; json_close_object
 	json_add_object "z2_blob_set";                   json_add_string "content" "string"; json_close_object
 	json_add_object "tg_status";                   json_close_object
@@ -44772,6 +45239,12 @@ call_method() {
 		z2_strat_block_get)             json_get_var name name; "$BACKEND" z2_strat_block_get "$name" ;;
 		z2_strat_block_set)             json_get_var name name; json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_strat_block_set "$name" @stdin ;;
 		z2_blob_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_blob_set @stdin ;;
+		zsw_status)                    "$BACKEND" zsw_status ;;
+		zsw_probe)                     "$BACKEND" zsw_probe ;;
+		zsw_use)                       json_get_var name name; "$BACKEND" zsw_use "$name" ;;
+		zsw_next)                      "$BACKEND" zsw_next ;;
+		zsw_test)                      "$BACKEND" zsw_test ;;
+		zsw_auto)                      json_get_var mode mode; "$BACKEND" zsw_auto "$mode" ;;
 		tg_status)                     "$BACKEND" tg_status ;;
 		tg_action)                     json_get_var variant variant; json_get_var action action; "$BACKEND" tg_action "$variant" "$action" ;;
 		tg_restart_all)                "$BACKEND" tg_restart_all ;;
@@ -44932,6 +45405,8 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"z2_conf_get",
 					"z2_strat_get",
 					"z2_blob_get",
+					"zsw_status",
+					"zsw_probe",
 					"zapret_ports_get",
 					"zapret_lists_status",
 					"zapret_list_get",
@@ -44994,6 +45469,10 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 				"zapret-manager": [
 					"zapret_action",
 					"zapret2_action",
+					"zsw_use",
+					"zsw_next",
+					"zsw_test",
+					"zsw_auto",
 					"strategy_set_v",
 					"strategy_set_flowseal",
 					"strategy_set_youtube",
@@ -45375,6 +45854,12 @@ var callZ2ConfGet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_get',
 var callZ2ConfSet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_set', params: ['content'], expect: {} });
 var callZ2ConfRestore = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_restore', expect: {} });
 var callZ2StratGet = zmDeclare({ object: 'zapret-manager', method: 'z2_strat_get', expect: {} });
+var callZswStatus = zmDeclare({ object: 'zapret-manager', method: 'zsw_status', expect: {} });
+var callZswProbe = zmDeclare({ object: 'zapret-manager', method: 'zsw_probe', expect: {} });
+var callZswUse = zmDeclare({ object: 'zapret-manager', method: 'zsw_use', params: ['name'], expect: {} });
+var callZswNext = zmDeclare({ object: 'zapret-manager', method: 'zsw_next', expect: {} });
+var callZswTest = zmDeclare({ object: 'zapret-manager', method: 'zsw_test', expect: {} });
+var callZswAuto = zmDeclare({ object: 'zapret-manager', method: 'zsw_auto', params: ['mode'], expect: {} });
 var callZ2BlobGet = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_get', expect: {} });
 var callZ2BlobCheck = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_check', expect: {} });
 var callZ2BlobCheckResult = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_check_result', expect: {} });
@@ -48294,6 +48779,12 @@ return baseclass.extend({
 	z2ConfSet: bigText(callZ2ConfSet),
 	z2ConfRestore: callZ2ConfRestore,
 	z2StratGet: callZ2StratGet,
+	zswStatus: callZswStatus,
+	zswProbe: callZswProbe,
+	zswUse: callZswUse,
+	zswNext: callZswNext,
+	zswTest: callZswTest,
+	zswAuto: callZswAuto,
 	z2BlobGet: callZ2BlobGet,
 	z2BlobCheck: callZ2BlobCheck,
 	z2BlobCheckResult: callZ2BlobCheckResult,
@@ -60597,6 +61088,7 @@ function z2StratCard(view) {
 					zm.changed({ svc: 'zapret2' });
 					load(true);
 					if (view.z2EditorLoad) view.z2EditorLoad();
+					if (view.zswLoad) view.zswLoad();
 					if (view.z2BlobLoad) view.z2BlobLoad();
 					return true;
 				}, function() { fail(); return false; });
@@ -60642,6 +61134,7 @@ function z2StratCard(view) {
 					zm.changed({ svc: 'zapret2' });
 					load(true);
 					if (view.z2EditorLoad) view.z2EditorLoad();
+					if (view.zswLoad) view.zswLoad();
 					if (view.z2BlobLoad) view.z2BlobLoad();
 					return true;
 				}, function() { fail(); return false; });
@@ -60662,6 +61155,109 @@ function z2StratCard(view) {
 			view.z2StratLoad = function() { if (!isDirty() && !drag && !settling) load(true); };
 			load(true);
 			return node;
+		}
+
+		function z2SwitchCard(view) {
+			var data = null, busy = false, probing = false;
+			var curEl = E('span', { 'class': 'zm-z2-count' });
+			var note = E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' });
+			var listBox = E('div', { 'class': 'zm-z2-list' });
+			var nextB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { act('next'); } }, 'Следующая');
+			var probeB = E('button', { 'class': 'cbi-button', 'click': function() { act('probe'); } }, 'Проверить');
+			var testB = E('button', { 'class': 'cbi-button', 'click': function() { act('test'); } }, 'Перебрать все');
+			var autoB = E('button', { 'class': 'cbi-button', 'click': function() { act('auto'); } }, 'Авто: выкл');
+
+			function say(t, bad) { note.textContent = t || ''; note.style.color = bad ? '#b00020' : ''; }
+			function sync() {
+				var on = !busy && !probing;
+				nextB.disabled = !on; probeB.disabled = !on; testB.disabled = !on; autoB.disabled = !on;
+			}
+			function draw() {
+				listBox.innerHTML = '';
+				if (!data || !data.list || !data.list.length) {
+					listBox.appendChild(E('p', { 'class': 'zm-hint' }, 'Стратегий нет — импортируйте их в Zapret2.'));
+					curEl.textContent = '';
+					return;
+				}
+				data.list.forEach(function(it, i) {
+					listBox.appendChild(E('div', { 'class': 'zm-z2-row' + (it.cur ? '' : ' zm-z2-off') + (it.on ? '' : ' zm-z2-dis') }, [
+						E('span', { 'class': 'zm-z2-num' }, String(i + 1)),
+						E('span', { 'class': 'zm-z2-name', 'title': it.name }, it.name),
+						E('span', { 'class': 'zm-z2-mv-box' }, [
+							it.cur ? E('span', { 'class': 'zm-badge' }, 'текущая')
+								: E('button', {
+									'class': 'cbi-button zm-z2-ed',
+									'click': function() {
+										if (busy || probing) return;
+										busy = true; sync(); say('Переключаем…');
+										zm.zswUse(it.name).then(function(res) {
+											busy = false; sync();
+											if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
+											say('Стратегия: ' + it.name);
+											zm.toast('Стратегия: ' + it.name, 'info');
+											zm.changed({ svc: 'zapret2' });
+											load(true);
+										}).catch(function() { busy = false; sync(); say('Роутер не ответил', true); });
+									}
+								}, 'Переключить')
+						])
+					]));
+				});
+				curEl.textContent = 'Текущая: ' + (data.current || '—');
+				autoB.textContent = 'Авто: ' + ((data.auto && data.auto.on) ? 'вкл' : 'выкл');
+			}
+			function load(silent) {
+				return zm.zswStatus().then(function(res) {
+					if (!res || res.error) { if (!silent) say((res && res.error) || 'Роутер не ответил', true); return; }
+					data = res; draw(); sync();
+				}).catch(function() { if (!silent) say('Роутер не ответил', true); });
+			}
+			function act(kind) {
+				if (busy || probing) return;
+				if (kind === 'probe') {
+					probing = true; sync(); say('Проверяем цели…');
+					zm.zswProbe().then(function(res) {
+						probing = false; sync();
+						if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
+						say(res.healthy
+							? 'Проходит ' + res.probe.ok + ' из ' + res.probe.total + ' — стратегия работает'
+							: 'Проходит ' + res.probe.ok + ' из ' + res.probe.total + ' — стратегия не работает', !res.healthy);
+						load(true);
+					}).catch(function() { probing = false; sync(); say('Роутер не ответил', true); });
+					return;
+				}
+				if (kind === 'test') {
+					busy = true; sync(); say('Перебираем стратегии — смотрите журнал ниже');
+					zm.zswTest().then(function(res) {
+						if (!res || res.error) { busy = false; sync(); say((res && res.error) || 'Роутер не ответил', true); return; }
+						zm.pollJob('zsw_test', logEl, function(ok) {
+							busy = false; sync();
+							zm.toast(ok ? 'Перебор закончился' : 'Перебор закончился с ошибкой', ok ? 'info' : 'error');
+							load(true);
+						});
+					}).catch(function() { busy = false; sync(); say('Роутер не ответил', true); });
+					return;
+				}
+				busy = true; sync(); say('');
+				var call = kind === 'next'
+					? zm.zswNext()
+					: zm.zswAuto((data && data.auto && data.auto.on) ? 'off' : 'on');
+				call.then(function(res) {
+					busy = false; sync();
+					if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
+					load(true);
+				}).catch(function() { busy = false; sync(); say('Роутер не ответил', true); });
+			}
+			sync();
+			load(true);
+			view.zswLoad = function() { load(true); };
+			return E('div', { 'class': 'zm-card zm-z2-editor' }, [
+				E('div', { 'class': 'zm-z2-head' }, [ E('h3', {}, 'Смена стратегий'), curEl ]),
+				E('p', { 'class': 'zm-hint' }, 'Переключение по кругу в порядке списка выше — как альтернативы у Flowseal. «Авто» проверяет цели по расписанию и при провалах уходит на следующую стратегию.'),
+				listBox,
+				E('div', { 'class': 'zm-actions' }, [ nextB, probeB, testB, autoB ]),
+				note
+			]);
 		}
 
 		function z2BlobCard(view) {
@@ -60826,6 +61422,7 @@ function z2StratCard(view) {
 					zm.changed({ svc: 'zapret2' });
 					load(true);
 					if (view.z2EditorLoad) view.z2EditorLoad();
+					if (view.zswLoad) view.zswLoad();
 					return true;
 				}, function() { fail(); return false; });
 			}
@@ -61050,16 +61647,19 @@ function z2StratCard(view) {
 				var z2Reopen = !view.z2Shown, z2Had = !!view.z2StratNode;
 				if (!view.z2StratNode) view.z2StratNode = z2StratCard(view);
 				if (!view.z2BlobNode) view.z2BlobNode = z2BlobCard(view);
+				if (!view.zswNode) view.zswNode = z2SwitchCard(view);
 				if (!view.z2ConfCard) view.z2ConfCard = z2ConfCard(view);
 				z2PanelBox.appendChild(view.z2StratNode);
 				z2PanelBox.appendChild(view.z2BlobNode);
 				z2PanelBox.appendChild(view.z2ConfCard);
+				z2PanelBox.appendChild(view.zswNode);
 				z2PanelBox.style.display = '';
 				view.z2Shown = true;
 				if (z2Had && z2Reopen) {
 					if (view.z2StratLoad) view.z2StratLoad();
 					if (view.z2BlobLoad) view.z2BlobLoad();
 					if (view.z2EditorLoad) view.z2EditorLoad();
+					if (view.zswLoad) view.zswLoad();
 				}
 			} else {
 				view.z2Shown = false;
