@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.107
+# Version: 5.108
 ZM_VERSION_EOF
 set -e
 
@@ -1122,8 +1122,9 @@ z2_strat_set() { _zmL zapret && z2_strat_set "$@"; }
 z2_strat_block_get() { _zmL zapret && z2_strat_block_get "$@"; }
 z2_strat_block_set() { _zmL zapret && z2_strat_block_set "$@"; }
 fs2_list() { _zmE zapret fs2 && fs2_list "$@"; }
-fs2_blocks() { _zmE zapret fs2 && fs2_blocks "$@"; }
-fs2_apply() { _zmE zapret fs2 && fs2_apply "$@"; }
+fs2_preview() { _zmE zapret fs2 && fs2_preview "$@"; }
+fs2_replace() { _zmE zapret fs2 && fs2_replace "$@"; }
+fs2_default() { _zmE zapret fs2 && fs2_default "$@"; }
 z2_blob_set() { _zmL zapret && z2_blob_set "$@"; }
 do_str_refresh() { _zmL zapret && do_str_refresh "$@"; }
 str_refresh() { _zmL zapret && str_refresh "$@"; }
@@ -9801,8 +9802,9 @@ case "$cmd" in
 	z2_strat_block_get)                              z2_strat_block_get "$1" ;;
 	z2_strat_block_set)                              z2_strat_block_set "$1" "$2" ;;
 	fs2_list)                                      fs2_list ;;
-	fs2_blocks)                                    fs2_blocks "$1" ;;
-	fs2_apply)                                     fs2_apply "$1" "$2" "$3" ;;
+	fs2_preview)                                   fs2_preview "$1" ;;
+	fs2_replace)                                   fs2_replace "$1" ;;
+	fs2_default)                                   fs2_default ;;
 	z2_blob_set)                                    z2_blob_set "$1" ;;
 	strategy_list_v)            strategy_list_v ;;
 	strategy_set_v)              strategy_set_v "$1" ;;
@@ -23555,7 +23557,10 @@ cat > "$_zmi_st/mod/fs2.sh" << 'ZM_INSTALLER_EOF'
 FS2_DIR="$ZM_STATE_DIR/fs2"
 FS2_BAT="$FS2_DIR/bat"
 FS2_LIST="$FS2_DIR/list"
+FS2_SNAP="$FS2_DIR/z2.snapshot"
+FS2_TAB="$(printf '\t')"
 FS2_FAKE="${FS2_FAKE:-/opt/zapret2/files/fake}"
+FS2_DEFCONF="${FS2_DEFCONF:-/opt/zapret2/defaults/zapret2.uci}"
 FS2_REPO="Flowseal/zapret-discord-youtube"
 FS2_BRANCH="main"
 
@@ -23629,7 +23634,7 @@ function blobsec(alias,   bare, file) {
 	return "blob_" file
 }
 
-function rewrite(t,   out, pre, alias, mid, val, key) {
+function rewrite(t,   out, pre, alias, key, val) {
 	out = ""
 	while (match(t, /blob=[A-Za-z0-9_]+/)) {
 		pre = substr(t, 1, RSTART - 1)
@@ -23708,7 +23713,7 @@ function proc(t, si,   v, a, k, i) {
 		return
 	}
 	if (t ~ /^--ipset=/) {
-		print si "\tSKIP\tстратегии по IP не переносятся: " base(substr(t, 9))
+		print si "\tSKIP\tстратегия по общему ipset не переносится: " base(substr(t, 9))
 		IPBAD = 1
 		return
 	}
@@ -23812,8 +23817,8 @@ END {
 		si++
 		expand(i)
 		for (j = 1; j <= ec; j++) proc(emit[j], si)
-		if (PORT ~ /%/) { print si "\tSKIP\tпеременная в порте не раскрыта: " PORT; continue }
 		print si "\tNAME\t" NAME
+		if (PORT ~ /%/) { print si "\tSKIP\tв порте переменная Windows: " PORT; continue }
 		print si "\tPORT\t" (PORT == "" ? "443" : PORT)
 		if (IPBAD) { print si "\tBAD\t1"; continue }
 		if ("tcp" in PROTO) print si "\tPROTO\t" "tcp"
@@ -23830,26 +23835,40 @@ END {
 	}
 }'
 
-# Процентное кодирование имени файла: в именах Flowseal есть пробелы и скобки.
 _fs2_enc() {
 	printf '%s' "$1" | sed 's/ /%20/g; s/(/%28/g; s/)/%29/g'
 }
 
-# Разбор .bat в таблицу: индекс<TAB>ключ<TAB>значение.
 _fs2_parse() { awk "$FS2_AWK" "$1" 2>/dev/null; }
 
-_fs2_slug() {
-	printf '%s' "$1" | sed 's/[^A-Za-z0-9._-]/_/g'
+_fs2_short() {
+	local n="$1"
+	n="${n#general}"
+	n="${n%.bat}"
+	n="$(printf '%s' "$n" | sed 's/^ *//; s/ *$//')"
+	printf '%s' "${n:-по умолчанию}"
 }
 
-_fs2_seed() {
-	mkdir -p "$FS2_BAT" || return 1
+_fs2_last_json() {
+	local p n
+	if [ ! -s "$FS2_DIR/last" ]; then printf '"path":""'; return; fi
+	p="$(sed -n 1p "$FS2_DIR/last" 2>/dev/null)"
+	n="$(sed -n 2p "$FS2_DIR/last" 2>/dev/null)"
+	printf '"path":"%s","name":"%s"' "$(esc "$p")" "$(esc "$n")"
 }
 
-# Список general*.bat: GitHub API, запасной jsDelivr, запасной встроенный.
+_fs2_cur() {
+	[ -f "$Z2_CONF" ] || return 1
+	tr -d '\r' < "$Z2_CONF" | awk -F"'" '
+		/^config strategy / { if (n != "") print n, e; n = $2; e = 1; next }
+		/^config / { if (n != "") print n, e; n = ""; next }
+		/^[ \t]*option enabled / { if (n != "") e = ($2 == "1") }
+		END { if (n != "") print n, e }' | awk '$2 == "1" { print $1; exit }'
+}
+
 fs2_list() {
 	local tmp="$JOBS_DIR/fs2.tree.$$" now age n sep=""
-	_fs2_seed
+	mkdir -p "$FS2_BAT" || return 1
 	now="$(date +%s)"
 	age=999999
 	if [ -s "$FS2_LIST" ]; then
@@ -23867,11 +23886,10 @@ fs2_list() {
 		fi
 		[ -s "$FS2_LIST.new" ] && { printf '%s\n' "$FS2_ALIST"; cat "$FS2_LIST.new"; } |
 			awk 'NF && !seen[$0]++' > "$FS2_LIST.zm" && mv -f "$FS2_LIST.zm" "$FS2_LIST"
-		rm -f "$FS2_LIST.new"
-		rm -f "$tmp"
+		rm -f "$FS2_LIST.new" "$tmp"
 	fi
 	[ -s "$FS2_LIST" ] || printf '%s\n' "$FS2_ALIST" > "$FS2_LIST"
-	printf '{"ok":true,"last":{%s},"items":[' "$(_fs2_last_json)"
+	printf '{"ok":true,"last":{%s},"now":"%s","items":[' "$(_fs2_last_json)" "$(esc "$(_fs2_cur)")"
 	while IFS= read -r n; do
 		[ -n "$n" ] || continue
 		printf '%s{"path":"%s","name":"%s"}' "$sep" "$(esc "$n")" "$(esc "$(_fs2_short "$n")")"
@@ -23880,29 +23898,12 @@ fs2_list() {
 	printf ']}\n'
 }
 
-_fs2_last_json() {
-	local p n
-	[ -s "$FS2_DIR/last" ] || { printf '"path":"","name":""'; return; }
-	p="$(sed -n 1p "$FS2_DIR/last" 2>/dev/null)"
-	n="$(sed -n 2p "$FS2_DIR/last" 2>/dev/null)"
-	printf '"path":"%s","name":"%s"' "$(esc "$p")" "$(esc "$n")"
-}
-
-_fs2_short() {
-	local n="$1"
-	n="${n#general}"
-	n="${n%.bat}"
-	n="$(printf '%s' "$n" | sed 's/^ *//; s/ *$//')"
-	printf '%s' "${n:-по умолчанию}"
-}
-
-# Скачиваем .bat в кэш; повторно не тянем.
 _fs2_get() {
 	local p="$1" f enc u
-	case "$p" in ''|*".."*) return 1 ;; esac
 	case "$p" in general*.bat) ;; *) return 1 ;; esac
-	_fs2_seed
-	f="$FS2_BAT/$(_fs2_slug "$p")"
+	case "$p" in *".."*) return 1 ;; esac
+	mkdir -p "$FS2_BAT" || return 1
+	f="$FS2_BAT/$(printf '%s' "$p" | sed 's/[^A-Za-z0-9._-]/_/g')"
 	if [ -s "$f" ] && grep -q -- '--name=' "$f" 2>/dev/null; then
 		printf '%s' "$f"
 		return 0
@@ -23924,51 +23925,45 @@ _fs2_get() {
 	return 1
 }
 
-# Блоки внутри файла: имя, порт, протоколы, фильтры, число строк скрипта.
-fs2_blocks() {
-	local f out n sep=""
+fs2_preview() {
+	local f out
 	f="$(_fs2_get "$1")" || { printf '{"error":"%s"}\n' "$(esc "файл не скачался: $FS2_ERR")"; return 1; }
 	out="$(_fs2_parse "$f")"
 	printf '{"ok":true,"file":"%s","items":[' "$(esc "$1")"
 	printf '%s\n' "$out" | awk -F'\t' '
 		function j(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
-		$2 == "NAME" { idx = $1; name[idx] = $3; ord[++n] = idx }
-		$2 == "PORT" { port[idx] = $3 }
-		$2 == "PROTO" { proto[idx] = (proto[idx] == "" ? $3 : proto[idx] "," $3) }
-		$2 == "L7" { l7[idx] = (l7[idx] == "" ? $3 : l7[idx] "," $3) }
-		$2 == "HL" { hl[idx] = (hl[idx] == "" ? $3 : hl[idx] ", " $3) }
-		$2 == "END" { lines[idx] = $3 }
-		$2 == "SKIP" { skip[$1] = (skip[$1] == "" ? $3 : skip[$1] "; " $3) }
+		$2 == "NAME" { i = $1; nm[i] = $3; ord[++k] = i }
+		$2 == "PORT" { port[i] = $3 }
+		$2 == "PROTO" { proto[i] = (proto[i] == "" ? $3 : proto[i] "+" $3) }
+		$2 == "L7" { l7[i] = (l7[i] == "" ? $3 : l7[i] "," $3) }
+		$2 == "HL" { hl[i] = (hl[i] == "" ? $3 : hl[i] "," $3) }
+		$2 == "SC" { sc[i] = sc[i] + 1 }
 		$2 == "BAD" { bad[$1] = 1 }
+		$2 == "SKIP" { sk[$1] = (sk[$1] == "" ? $3 : sk[$1] "; " $3) }
 		END {
-			for (i = 1; i <= n; i++) {
-				k = ord[i]
-				printf "%s{\"name\":\"%s\",\"port\":\"%s\",\"proto\":\"%s\",\"l7\":\"%s\",\"lists\":\"%s\",\"lines\":%s,\"skip\":\"%s\",\"bad\":%s}", (i > 1 ? "," : ""), j(name[k]), j(port[k]), j(proto[k]), j(l7[k]), j(hl[k]), (lines[k] == "" ? 0 : lines[k]), j(skip[k]), (bad[k] ? "true" : "false")
+			for (o = 1; o <= k; o++) {
+				i = ord[o]
+				if (bad[i]) why = "работает по общему ipset"
+				else if (sk[i] != "") why = sk[i]
+				else if (sc[i] == 0) why = "нет аргументов"
+				else why = ""
+				printf "%s{\"name\":\"%s\",\"port\":\"%s\",\"proto\":\"%s\",\"l7\":\"%s\",\"lists\":\"%s\",\"lines\":%d,\"why\":\"%s\"}", \
+					(o > 1 ? "," : ""), j(nm[i]), j(port[i]), j(proto[i]), j(l7[i]), j(hl[i]), sc[i], j(why)
 			}
 		}'
 	printf ']}\n'
 }
 
-_fs2_cur() {
-	[ -f "$Z2_CONF" ] || return 1
-	tr -d '\r' < "$Z2_CONF" | awk -F"'" '
-		/^config strategy / { if (n != "") print n, e; n = $2; e = 1; next }
-		/^config / { if (n != "") print n, e; n = ""; next }
-		/^[ \t]*option enabled / { if (n != "") e = ($2 == "1") }
-		END { if (n != "") print n, e }' | awk '$2 == "1" { print $1; exit }'
-}
-
-# Файл блоба тянем из bin/ того же репозитория.
 _fs2_dl_blob() {
 	local b="$1" u
 	mkdir -p "$FS2_FAKE" || return 1
-	[ -s "$FS2_FAKE/$b" ] && [ "$(wc -c < "$FS2_FAKE/$b")" -ge 64 ] && return 0
+	if [ -s "$FS2_FAKE/$b" ] && [ "$(wc -c < "$FS2_FAKE/$b" 2>/dev/null)" -ge 64 ]; then return 0; fi
 	for u in \
 		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/bin/$b" \
 		"$GH_RAW/$FS2_REPO/refs/heads/$FS2_BRANCH/bin/$b" \
 		"https://cdn.jsdelivr.net/gh/$FS2_REPO@$FS2_BRANCH/bin/$b"; do
 		rm -f "$FS2_FAKE/$b.zmdl"
-		if _zm_fetch "$u" "$FS2_FAKE/$b.zmdl" 40 && [ "$(wc -c < "$FS2_FAKE/$b.zmdl")" -ge 64 ]; then
+		if _zm_fetch "$u" "$FS2_FAKE/$b.zmdl" 40 && [ "$(wc -c < "$FS2_FAKE/$b.zmdl" 2>/dev/null)" -ge 64 ]; then
 			mv -f "$FS2_FAKE/$b.zmdl" "$FS2_FAKE/$b"
 			chmod 0644 "$FS2_FAKE/$b" 2>/dev/null
 			return 0
@@ -23978,10 +23973,14 @@ _fs2_dl_blob() {
 	return 1
 }
 
-# Секция blob добавляется перед первой стратегией — так её не заденет ни
-# пересборка списка стратегий, ни откат конфига.
+_fs2_has_blob() {
+	grep -qxF "config blob '$1'" "$Z2_CONF" 2>/dev/null
+}
+
+# Секцию blob вставляем перед первой стратегией: так её не снесёт ни замена
+# стратегий, ни откат конфига.
 _fs2_add_blob() {
-	local sec="$1" p="$2" tmp="$Z2_CONF.zm-new"
+	local sec="$1" p="$2" tmp="$ZM_STATE_DIR/fs2.blob.$$"
 	tr -d '\r' < "$Z2_CONF" | awk -v S="$sec" -v P="$p" '
 		BEGIN { q = sprintf("%c", 39); done = 0 }
 		!done && /^config strategy / {
@@ -23997,100 +23996,267 @@ _fs2_add_blob() {
 	mv -f "$tmp" "$Z2_CONF"
 }
 
-_fs2_blobs() {
-	local out="$1" idx="$2" f sec ok=1
-	for f in $(printf '%s\n' "$out" | awk -F'\t' -v I="$idx" '$1 == I && $2 == "BLOB" { print $3 }'); do
-		case "$f" in ''|*/*) continue ;; esac
-		sec="blob_$(printf '%s' "${f%.bin}" | sed 's/[^A-Za-z0-9]/_/g')"
-		grep -qxF "config blob '$sec'" "$Z2_CONF" && continue
-		if ! _fs2_dl_blob "$f"; then
-			echo "   !! блоб $f не скачался" >&2
-			FS2_BAD="${FS2_BAD:+$FS2_BAD, }$f"
-			ok=0
-			continue
-		fi
-		if _fs2_add_blob "$sec" "$FS2_FAKE/$f"; then
-			echo "   · добавлен блоб $sec" >&2
-		else
-			echo "   !! секция $sec не добавилась" >&2
-			FS2_BAD="${FS2_BAD:+$FS2_BAD, }$sec"
-			ok=0
-		fi
-	done
-	[ "$ok" = 1 ]
+# Секцию, которую завели мы, надо уметь и убрать: иначе после возврата
+# дефолта в конфиге останутся висячие blob-секции от Flowseal.
+_fs2_del_blob() {
+	local sec="$1" tmp="$ZM_STATE_DIR/fs2.del.$$"
+	tr -d '\r' < "$Z2_CONF" | awk -v H="config blob '$sec'" '
+		$0 == H { skip = 1; next }
+		skip && /^config / { skip = 0 }
+		skip { next }
+		{ print }' > "$tmp" || { rm -f "$tmp"; return 1; }
+	_z2c_valid "$tmp" || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$Z2_CONF"
 }
 
-fs2_apply() {
-	local target="$1" path="$2" want="$3" f out idx body tmp rc
+_fs2_track() {
+	mkdir -p "$FS2_DIR" 2>/dev/null || return 0
+	grep -qxF "$1" "$FS2_DIR/blobs" 2>/dev/null && return 0
+	printf '%s\n' "$1" >> "$FS2_DIR/blobs"
+}
+
+# $1 — файл с секциями, которые нужны сейчас. Всё остальное, что завели мы,
+# убираем из конфига и из списка.
+_fs2_prune() {
+	local keep="$1" sec
+	[ -s "$FS2_DIR/blobs" ] || return 0
+	: > "$FS2_DIR/blobs.new"
+	while IFS= read -r sec; do
+		[ -n "$sec" ] || continue
+		if [ -n "$keep" ] && [ -s "$keep" ] && grep -qxF "$sec" "$keep" 2>/dev/null; then
+			printf '%s\n' "$sec" >> "$FS2_DIR/blobs.new"
+			continue
+		fi
+		_fs2_has_blob "$sec" && _fs2_del_blob "$sec"
+	done < "$FS2_DIR/blobs"
+	mv -f "$FS2_DIR/blobs.new" "$FS2_DIR/blobs"
+	return 0
+}
+
+_fs2_snapshot() {
+	[ -s "$FS2_SNAP" ] && return 0
+	mkdir -p "$FS2_DIR" || return 0
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk '
+		/^config strategy / { f = 1 }
+		f && /^config / && $0 !~ /^config strategy / { f = 0 }
+		f { print }' > "$FS2_SNAP" 2>/dev/null
+	[ -s "$FS2_SNAP" ] || rm -f "$FS2_SNAP"
+	return 0
+}
+
+# Заменяем ВСЕ секции стратегий. Имена, порядок и галочки старых блоков не
+# переживают замену — в конфиге остаётся ровно то, что даёт файл Flowseal.
+_fs2_put() {
+	local body="$1" tmp="$ZM_STATE_DIR/fs2.new.$$" out rc
+	[ -s "$body" ] || { printf '{"error":"%s"}\n' "$(esc "ставить нечего — в файле нет подходящих блоков")"; return 1; }
+	_fs2_snapshot
+	tr -d '\r' < "$Z2_CONF" | awk -v INS="$body" '
+		BEGIN { while ((getline l < INS) > 0) ins = ins l "\n"; close(INS) }
+		/^config strategy / { if (!started) started = 1; skip = 1; next }
+		skip && /^config / { skip = 0 }
+		skip { next }
+		{ if (started && !done) { printf "%s", ins; done = 1 } print }
+		END { if (!done) printf "\n%s", ins }' > "$tmp" ||
+		{ rm -f "$tmp"; printf '{"error":"%s"}\n' "$(esc "не удалось собрать конфиг")"; return 1; }
+	_z2c_valid "$tmp" || {
+		rm -f "$tmp"
+		printf '{"error":"%s"}\n' "$(esc "собранный конфиг не прошёл проверку — файл не тронут")"
+		return 1
+	}
+	out="$(_z2c_put "$tmp")"
+	rc=$?
+	rm -f "$tmp"
+	[ "$rc" = 0 ] || { printf '%s\n' "$out"; return 1; }
+	FS2_RUN="$(printf '%s' "$out" | grep -o '"running":[a-z]*' | head -n1 | sed 's/.*://')"
+	[ -n "$FS2_RUN" ] || FS2_RUN=false
+	return 0
+}
+
+fs2_replace() {
+	local path="$1" f out list map need body bl n skipn total rc
 	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
 	case "$path" in general*.bat) ;; *) printf '{"error":"неверный файл Flowseal"}\n'; return 1 ;; esac
-	case "$want" in ''|*"'"*) printf '{"error":"неверное имя стратегии"}\n'; return 1 ;; esac
-
-	[ "$target" = current ] && target="$(_fs2_cur)"
-	case "$target" in ''|*[!A-Za-z0-9_.-]*) printf '{"error":"выберите блок Zapret2, который заменяем"}\n'; return 1 ;; esac
-	[ "$(tr -d '\r' < "$Z2_CONF" | grep -cxF "config strategy '$target'")" = 1 ] ||
-		{ printf '{"error":"%s"}\n' "$(esc "блок $target не найден в конфиге")"; return 1; }
-
-	f="$(_fs2_get "$path")" || { printf '{"error":"%s"}\n' "$(esc "файл не скачался: ${FS2_ERR:-неизвестно}")"; return 1; }
+	f="$(_fs2_get "$path")" || { printf '{"error":"%s"}\n' "$(esc "файл не скачался: $FS2_ERR")"; return 1; }
 	out="$(_fs2_parse "$f")"
 	[ -n "$out" ] || { printf '{"error":"файл не разобрался"}\n'; return 1; }
 
-	idx="$(printf '%s\n' "$out" | awk -F'\t' -v W="$want" '$2 == "NAME" && $3 == W { print $1; exit }')"
-	if [ -z "$idx" ]; then
-		printf '{"error":"%s"}\n' "$(esc "в файле нет стратегии «$want» — обновите список")"
-		return 1
-	fi
-	printf '%s\n' "$out" | awk -F'\t' -v I="$idx" '$1 == I && $2 == "BAD" { f = 1 } END { exit !f }' &&
-		{ printf '{"error":"%s"}\n' "$(esc "«$want» работает по общему ipset — такие стратегии в Zapret2 не переносятся")"; return 1; }
+	mkdir -p "$ZM_STATE_DIR"
+	list="$ZM_STATE_DIR/fs2.sel.$$"
+	map="$ZM_STATE_DIR/fs2.map.$$"
 
-	echo "==> Заменяем блок «$target» на «$want» из $path" >&2
-	FS2_BAD=""
-	_fs2_blobs "$out" "$idx" || {
-		printf '{"error":"%s"}\n' "$(esc "не скачались blob-файлы: ${FS2_BAD:-неизвестно} — блок не тронут")"
+	# Отбираем переносимые блоки и сразу придумываем имена секций uci.
+	printf '%s\n' "$out" | awk -F'\t' '
+		function slug(s,  r) {
+			r = s
+			gsub(/[^A-Za-z0-9_]/, "_", r)
+			gsub(/_+/, "_", r)
+			sub(/^_+/, "", r)
+			sub(/_+$/, "", r)
+			if (r == "") r = "blk"
+			if (r ~ /^[0-9]/) r = "s" r
+			return r
+		}
+		$2 == "NAME" { nm[$1] = $3; ord[++k] = $1; next }
+		$2 == "SC" { sc[$1] = sc[$1] + 1; next }
+		{ if ($2 == "BAD") bad[$1] = 1; else if ($2 == "SKIP") sk[$1] = 1 }
+		END {
+			for (o = 1; o <= k; o++) {
+				i = ord[o]
+				if (bad[i] || sk[i] || sc[i] == 0) continue
+				base = slug(nm[i])
+				r = base
+				c = 0
+				while (r in used) { c++; r = base "_" c }
+				used[r] = 1
+				print i "\t" r
+			}
+		}' > "$map"
+	[ -s "$map" ] || {
+		rm -f "$map"
+		printf '{"error":"%s"}\n' "$(esc "в этом файле нет ни одной переносимой стратегии")"
 		return 1
 	}
 
-	port="$(printf '%s\n' "$out" | awk -F'\t' -v I="$idx" '$1 == I && $2 == "PORT" { print $3; exit }')"
-	case "$port" in ''|*[!0-9,-]*) printf '{"error":"%s"}\n' "$(esc "порт «$port» не годится для Zapret2")"; return 1 ;; esac
+	need="$ZM_STATE_DIR/fs2.need.$$"
+	: > "$need"
+	while IFS="$FS2_TAB" read -r idx sec; do
+		[ -n "$idx" ] || continue
+		for bl in $(printf '%s\n' "$out" | awk -F'\t' -v I="$idx" '$1 == I && $2 == "BLOB" { print $3 }'); do
+			case "$bl" in ''|*/*) continue ;; esac
+			printf '%s\n' "blob_${bl%.bin}" >> "$need"
+			_fs2_has_blob "blob_${bl%.bin}" && continue
+			if ! _fs2_dl_blob "$bl"; then
+				rm -f "$map" "$need"
+				printf '{"error":"%s"}\n' "$(esc "не скачался blob-файл $bl — стратегия не заменена")"
+				return 1
+			fi
+			_fs2_add_blob "blob_${bl%.bin}" "$FS2_FAKE/$bl" || {
+				rm -f "$map" "$need"
+				printf '{"error":"%s"}\n' "$(esc "не удалось добавить секцию blob для $bl")"
+				return 1
+			}
+			_fs2_track "blob_${bl%.bin}"
+		done
+	done < "$map"
+	_fs2_prune "$need"
 
-	tmp="$ZM_STATE_DIR/fs2.body.$$"
-	printf '%s\n' "$out" | awk -F'\t' -v I="$idx" -v Q="'" '
-		$1 == I && $2 == "PORT" { printf "\toption port %s%s%s\n", Q, $3, Q }
-		$1 == I && $2 == "PROTO" { printf "\tlist protocol %s%s%s\n", Q, $3, Q }
-		$1 == I && $2 == "L7" { printf "\tlist filter_l7 %s%s%s\n", Q, $3, Q }
-		$1 == I && $2 == "HL" { printf "\tlist hostlist %s%s%s\n", Q, $3, Q }
-		$1 == I && $2 == "HX" { printf "\tlist hostlist_exclude %s%s%s\n", Q, $3, Q }
-		$1 == I && $2 == "IPX" { printf "\tlist ipset_exclude %s%s%s\n", Q, $3, Q }
-		$1 == I && $2 == "SC" {
-			line = $3
-			gsub(/\047/, "", line)
-			sub(/\\+$/, "", line)
-			sc = sc line "\n"
+	body="$ZM_STATE_DIR/fs2.body.$$"
+	printf '%s\n' "$out" | awk -F'\t' -v MAP="$map" -v Q="'" '
+		BEGIN {
+			while ((getline l < MAP) > 0) { split(l, a, "\t"); sec[a[1]] = a[2]; ord[++m] = a[1] }
+			close(MAP)
+		}
+		{
+			i = $1; k = $2; v = $3
+			if (k == "PORT") port[i] = v
+			else if (k == "PROTO") proto[i] = proto[i] (proto[i] == "" ? "" : ",") v
+			else if (k == "L7") l7[i] = l7[i] (l7[i] == "" ? "" : ",") v
+			else if (k == "HL") hl[i] = hl[i] v "\n"
+			else if (k == "HX") hx[i] = hx[i] v "\n"
+			else if (k == "IPX") ipx[i] = ipx[i] v "\n"
+			else if (k == "SC") {
+				line = v
+				gsub(/\047/, "", line)
+				sub(/\\+$/, "", line)
+				sc[i] = sc[i] line "\n"
+			}
 		}
 		END {
-			printf "\tlist filter_l3 %sipv4%s\n", Q, Q
-			if (sc != "") printf "\toption script %s%s%s\n", Q, substr(sc, 1, length(sc) - 1), Q
-		}' > "$tmp"
-	[ -s "$tmp" ] || { rm -f "$tmp"; printf '{"error":"блок собрался пустым"}\n'; return 1; }
-	if ! printf '%s\n' "$out" | awk -F'\t' -v I="$idx" '$1 == I && $2 == "SC" { f = 1 } END { exit !f }'; then
-		rm -f "$tmp"
-		printf '{"error":"%s"}\n' "$(esc "у «$want» после переноса не осталось ни одного аргумента — такой блок ставить нечем")"
+			for (o = 1; o <= m; o++) {
+				i = ord[o]
+				printf "config strategy %s%s%s\n", Q, sec[i], Q
+				printf "\toption enabled %s1%s\n", Q, Q
+				if (port[i] != "") printf "\toption port %s%s%s\n", Q, port[i], Q
+				if (proto[i] != "") {
+					t = split(proto[i], a, ",")
+					for (x = 1; x <= t; x++) if (a[x] != "") printf "\tlist protocol %s%s%s\n", Q, a[x], Q
+				}
+				printf "\tlist filter_l3 %sipv4%s\n", Q, Q
+				if (l7[i] != "") {
+					t = split(l7[i], a, ",")
+					for (x = 1; x <= t; x++) if (a[x] != "") printf "\tlist filter_l7 %s%s%s\n", Q, a[x], Q
+				}
+				t = split(hl[i], a, "\n")
+				for (x = 1; x <= t; x++) if (a[x] != "") printf "\tlist hostlist %s%s%s\n", Q, a[x], Q
+				t = split(hx[i], a, "\n")
+				for (x = 1; x <= t; x++) if (a[x] != "") printf "\tlist hostlist_exclude %s%s%s\n", Q, a[x], Q
+				t = split(ipx[i], a, "\n")
+				for (x = 1; x <= t; x++) if (a[x] != "") printf "\tlist ipset_exclude %s%s%s\n", Q, a[x], Q
+				body = sc[i]
+				sub(/\n$/, "", body)
+				if (body != "") printf "\toption script %s%s%s\n", Q, body, Q
+				printf "\n"
+			}
+		}' > "$body"
+
+	FS2_RUN=false
+	rc=0
+	_fs2_put "$body" || rc=1
+	if [ "$rc" != 0 ]; then
+		rm -f "$map" "$need" "$body"
+		return 1
+	fi
+	n="$(grep -c '^config strategy ' "$body" 2>/dev/null)"
+	total="$(printf '%s\n' "$out" | awk -F'\t' '$2 == "NAME" { c++ } END { print c + 0 }')"
+	skipn=$((total - ${n:-0}))
+	rm -f "$map" "$need" "$body"
+	mkdir -p "$FS2_DIR"
+	printf '%s\n\n' "$path" > "$FS2_DIR/last"
+	printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","running":%s}\n' \
+		"${n:-0}" "$skipn" "$(esc "$path")" "$FS2_RUN"
+}
+
+# Вернуть стратегии, которые ставит пакет при установке.
+fs2_default() {
+	local src="" body="$ZM_STATE_DIR/fs2.def.$$" n bl rc
+	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
+	for src in "$FS2_DEFCONF" /etc/config/zapret2-opkg /etc/config/zapret2.apk-new "$FS2_SNAP"; do
+		[ -s "$src" ] || continue
+		tr -d '\r' < "$src" 2>/dev/null | grep -q '^config strategy ' && break
+		src=""
+	done
+	[ -n "$src" ] || {
+		printf '{"error":"%s"}\n' "$(esc "не нашёл исходный набор стратегий: нет /opt/zapret2/defaults/zapret2.uci")"
+		return 1
+	}
+
+	tr -d '\r' < "$src" | awk '
+		/^config strategy / { f = 1 }
+		f && /^config / && $0 !~ /^config strategy / { f = 0 }
+		f { print }' > "$body"
+	if [ ! -s "$body" ]; then
+		rm -f "$body"
+		printf '{"error":"%s"}\n' "$(esc "в $src нет ни одной стратегии")"
 		return 1
 	fi
 
-	body="$(cat "$tmp")"
-	rm -f "$tmp"
-	rc=0
-	out="$(z2_strat_block_set "$target" "$body")" || rc=1
-	case "$out" in
-		*'"error"'*) printf '%s\n' "$out"; return 1 ;;
-	esac
-	[ "$rc" = 0 ] || { printf '%s\n' "$out"; return 1; }
+	# Страховка: если в живом конфиге нет секции blob, а файл на месте — добавим,
+	# иначе nfqws2 не поднимется.
+	for bl in $(tr -d '\r' < "$body" |
+		grep -o '\(blob\|seqovl_pattern\|pattern\)=[A-Za-z0-9_]*' |
+		sed 's/^[a-z_]*=//' | sort -u); do
+		case "$bl" in 0x*|zero*|fake_default_*|cloned_tls) continue ;; esac
+		_fs2_has_blob "$bl" && continue
+		[ -f "$FS2_FAKE/$bl.bin" ] || continue
+		_fs2_add_blob "$bl" "$FS2_FAKE/$bl.bin" || {
+			rm -f "$body"
+			printf '{"error":"%s"}\n' "$(esc "не удалось вернуть секцию blob $bl")"
+			return 1
+		}
+	done
 
-	mkdir -p "$FS2_DIR"
-	printf '%s\n%s\n' "$path" "$want" > "$FS2_DIR/last"
-	printf '{"ok":true,"block":"%s","file":"%s","name":"%s"}\n' \
-		"$(esc "$target")" "$(esc "$path")" "$(esc "$want")"
+	_fs2_prune ""
+
+	FS2_RUN=false
+	rc=0
+	_fs2_put "$body" || rc=1
+	if [ "$rc" != 0 ]; then
+		rm -f "$body"
+		return 1
+	fi
+	n="$(grep -c '^config strategy ' "$body" 2>/dev/null)"
+	rm -f "$body"
+	printf '{"ok":true,"installed":%s,"source":"%s","running":%s}\n' "${n:-0}" "$(esc "$src")" "$FS2_RUN"
 }
 ZM_INSTALLER_EOF
 
@@ -45141,8 +45307,9 @@ list_methods() {
 	json_add_object "z2_strat_block_set";           json_add_string "name" "string"; json_add_string "content" "string"; json_close_object
 	json_add_object "z2_blob_set";                   json_add_string "content" "string"; json_close_object
 	json_add_object "fs2_list";                     json_close_object
-	json_add_object "fs2_blocks";                   json_add_string "path" "string"; json_close_object
-	json_add_object "fs2_apply";                    json_add_string "block" "string"; json_add_string "path" "string"; json_add_string "name" "string"; json_close_object
+	json_add_object "fs2_preview";                  json_add_string "path" "string"; json_close_object
+	json_add_object "fs2_replace";                  json_add_string "path" "string"; json_close_object
+	json_add_object "fs2_default";                  json_close_object
 	json_add_object "tg_status";                   json_close_object
 	json_add_object "tg_action";                   json_add_string "variant" "string"; json_add_string "action" "string"; json_close_object
 	json_add_object "tg_restart_all";              json_close_object
@@ -45349,8 +45516,9 @@ call_method() {
 		z2_strat_block_set)             json_get_var name name; json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_strat_block_set "$name" @stdin ;;
 		z2_blob_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_blob_set @stdin ;;
 		fs2_list)                     "$BACKEND" fs2_list ;;
-		fs2_blocks)                   json_get_var path path; "$BACKEND" fs2_blocks "$path" ;;
-		fs2_apply)                    json_get_var block block; json_get_var path path; json_get_var name name; "$BACKEND" fs2_apply "$block" "$path" "$name" ;;
+		fs2_preview)                  json_get_var path path; "$BACKEND" fs2_preview "$path" ;;
+		fs2_replace)                  json_get_var path path; "$BACKEND" fs2_replace "$path" ;;
+		fs2_default)                  "$BACKEND" fs2_default ;;
 		tg_status)                     "$BACKEND" tg_status ;;
 		tg_action)                     json_get_var variant variant; json_get_var action action; "$BACKEND" tg_action "$variant" "$action" ;;
 		tg_restart_all)                "$BACKEND" tg_restart_all ;;
@@ -45512,7 +45680,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"z2_strat_get",
 					"z2_blob_get",
 					"fs2_list",
-					"fs2_blocks",
+					"fs2_preview",
 					"zapret_ports_get",
 					"zapret_lists_status",
 					"zapret_list_get",
@@ -45575,7 +45743,8 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 				"zapret-manager": [
 					"zapret_action",
 					"zapret2_action",
-					"fs2_apply",
+					"fs2_replace",
+					"fs2_default",
 					"strategy_set_v",
 					"strategy_set_flowseal",
 					"strategy_set_youtube",
@@ -45958,8 +46127,9 @@ var callZ2ConfSet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_set',
 var callZ2ConfRestore = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_restore', expect: {} });
 var callZ2StratGet = zmDeclare({ object: 'zapret-manager', method: 'z2_strat_get', expect: {} });
 var callFs2List = zmDeclare({ object: 'zapret-manager', method: 'fs2_list', expect: {} });
-var callFs2Blocks = zmDeclare({ object: 'zapret-manager', method: 'fs2_blocks', params: ['path'], expect: {} });
-var callFs2Apply = zmDeclare({ object: 'zapret-manager', method: 'fs2_apply', params: ['block', 'path', 'name'], expect: {} });
+var callFs2Preview = zmDeclare({ object: 'zapret-manager', method: 'fs2_preview', params: ['path'], expect: {} });
+var callFs2Replace = zmDeclare({ object: 'zapret-manager', method: 'fs2_replace', params: ['path'], expect: {} });
+var callFs2Default = zmDeclare({ object: 'zapret-manager', method: 'fs2_default', expect: {} });
 var callZ2BlobGet = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_get', expect: {} });
 var callZ2BlobCheck = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_check', expect: {} });
 var callZ2BlobCheckResult = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_check_result', expect: {} });
@@ -48880,8 +49050,9 @@ return baseclass.extend({
 	z2ConfRestore: callZ2ConfRestore,
 	z2StratGet: callZ2StratGet,
 	fs2List: callFs2List,
-	fs2Blocks: callFs2Blocks,
-	fs2Apply: callFs2Apply,
+	fs2Preview: callFs2Preview,
+	fs2Replace: callFs2Replace,
+	fs2Default: callFs2Default,
 	z2BlobGet: callZ2BlobGet,
 	z2BlobCheck: callZ2BlobCheck,
 	z2BlobCheckResult: callZ2BlobCheckResult,
@@ -61253,16 +61424,19 @@ function z2StratCard(view) {
 		}
 
 		function z2FlowsealCard(view) {
-			var files = [], blocks = [];
+			var files = [], items = [], busy = false;
 			var SEL = { 'class': 'cbi-input-select', 'style': 'flex:1 1 auto; min-width:0; width:auto; max-width:100%' };
 			var fileSel = E('select', SEL);
-			var blockSel = E('select', SEL);
-			var targetSel = E('select', SEL);
-			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Заменить блок');
-			var reloadB = E('button', { 'class': 'cbi-button', 'click': function() { loadFiles(); } }, 'Обновить список');
+			var nowLine = E('p', { 'class': 'zm-hint' });
+			var willLine = E('p', { 'class': 'zm-hint' });
+			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Заменить всё');
+			var defB = E('button', { 'class': 'cbi-button', 'click': function() { backToDefault(); } }, 'Вернуть как при установке');
 			var note = E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' });
-			var info = E('p', { 'class': 'zm-hint' });
-			var busy = false;
+
+			function say(t, bad) {
+				note.textContent = t || '';
+				note.style.color = bad ? '#b00020' : '';
+			}
 
 			function why(e) {
 				var m = String((e && e.message) || '');
@@ -61273,11 +61447,6 @@ function z2StratCard(view) {
 				return m || 'Роутер не ответил';
 			}
 
-			function say(t, bad) {
-				note.textContent = t || '';
-				note.style.color = bad ? '#b00020' : '';
-			}
-
 			function opt(sel, value, label) {
 				var o = document.createElement('option');
 				o.value = value;
@@ -61285,117 +61454,118 @@ function z2StratCard(view) {
 				sel.appendChild(o);
 			}
 
-			function pick(name) {
-				var got = null;
-				blocks.forEach(function(b) { if (b.name === name) got = b; });
-				return got;
+			function lock(on) {
+				busy = !!on;
+				applyB.disabled = busy;
+				defB.disabled = busy;
+				fileSel.disabled = busy;
 			}
 
-			function showInfo() {
-				var b = pick(blockSel.value);
-				if (!b) {
-					info.textContent = '';
-					return;
-				}
-				var t = 'порт ' + b.port + ', ' + (b.proto || 'tcp');
-				if (b.l7) t += ', L7: ' + b.l7;
-				if (b.lists) t += ', списки: ' + b.lists;
-				t += ', строк скрипта: ' + b.lines;
-				if (b.bad) t += '. Работает по общему ipset — такой блок не перенести.';
-				else if (b.skip) t += '. Пропущено: ' + b.skip;
-				info.textContent = t;
+			function good() {
+				return items.filter(function(b) { return !b.why; });
 			}
 
-			function loadTargets() {
-				return zm.z2StratGet().then(function(res) {
-					var items = (res && res.items) || [];
-					var cur = '';
-					items.forEach(function(it) { if (it.on && !cur) cur = it.name; });
-					targetSel.innerHTML = '';
-					opt(targetSel, 'current', 'текущая' + (cur ? ' — ' + cur : ''));
-					items.forEach(function(it) { opt(targetSel, it.name, it.name + (it.on ? '' : ' · выкл')); });
-				}).catch(function() {});
+			function drawWill() {
+				var g = good(), bad = items.length - g.length;
+				if (!items.length) { willLine.textContent = ''; return; }
+				var names = g.map(function(b) { return b.name; }).join(', ');
+				willLine.textContent = 'Встанет ' + g.length + (g.length === 1 ? ' блок' : ' блока') +
+					(g.length ? ': ' + names : '') +
+					(bad ? '. Не переносятся: ' + bad + ' (по общему ipset или Windows-переменные)' : '');
+				applyB.disabled = busy || !g.length;
 			}
 
-			function loadBlocks(prefer) {
+			function loadPreview() {
 				var p = fileSel.value;
-				blocks = [];
-				blockSel.innerHTML = '';
-				info.textContent = '';
-				if (!p) return;
+				items = [];
+				willLine.textContent = '';
+				if (!p) return Promise.resolve();
 				say('Читаем ' + p + '…');
-				return zm.fs2Blocks(p).then(function(res) {
-					if (!res || res.error) {
-						say((res && res.error) || 'Роутер не ответил', true);
-						return;
-					}
-					blocks = res.items || [];
-					blocks.forEach(function(b) { opt(blockSel, b.name, b.name + (b.bad ? ' — не переносится' : '')); });
-					if (prefer && blocks.some(function(b) { return b.name === prefer; })) blockSel.value = prefer;
-					say(blocks.length ? 'Стратегий в файле: ' + blocks.length : 'В файле нет стратегий', !blocks.length);
-					showInfo();
+				return zm.fs2Preview(p).then(function(res) {
+					if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
+					items = res.items || [];
+					say('');
+					drawWill();
 				}).catch(function(e) { say(why(e), true); });
 			}
 
 			function loadFiles() {
-				say('Спрашиваем список файлов у GitHub…');
+				say('Спрашиваем список стратегий у GitHub…');
 				return zm.fs2List().then(function(res) {
-					if (!res || res.error) {
-						say((res && res.error) || 'Роутер не ответил', true);
-						return;
-					}
+					if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
 					files = res.items || [];
 					fileSel.innerHTML = '';
 					files.forEach(function(f) { opt(fileSel, f.path, f.name); });
-					var last = res.last || {};
-					if (last.path && files.some(function(f) { return f.path === last.path; })) fileSel.value = last.path;
-					return loadBlocks(last.name);
+					if (res.last && res.last.path && files.some(function(f) { return f.path === res.last.path; }))
+						fileSel.value = res.last.path;
+					nowLine.textContent = res.now ? 'Сейчас в конфиге: ' + res.now : 'В конфиге нет включённых стратегий';
+					say('');
+					return loadPreview();
 				}).catch(function(e) { say(why(e), true); });
+			}
+
+			function done(res, what) {
+				lock(false);
+				var msg = what + '. Блоков в конфиге: ' + res.installed +
+					(res.running === false ? '. Zapret2 не запущен — включите его в разделе выше' : '');
+				zm.toast(what, 'info');
+				zm.changed({ svc: 'zapret2' });
+				if (view.z2StratLoad) view.z2StratLoad();
+				return loadFiles().then(function() { say(msg); });
+			}
+
+			function fail(e) {
+				lock(false);
+				say(why(e), true);
 			}
 
 			function apply() {
 				if (busy) return;
-				var p = fileSel.value, n = blockSel.value, t = targetSel.value;
-				if (!p || !n) { say('Выберите файл и стратегию', true); return; }
-				if (!t) { say('Выберите блок, который заменяем', true); return; }
-				var b = pick(n);
-				if (b && b.bad) { say('«' + n + '» работает по общему ipset — в Zapret2 её не перенести', true); return; }
-				busy = true;
-				applyB.disabled = true;
-				say('Скачиваем файл и пересобираем блок…');
-				zm.fs2Apply(t, p, n).then(function(res) {
-					busy = false;
-					applyB.disabled = false;
-					if (!res || res.error) {
-						say((res && res.error) || 'Роутер не ответил', true);
-						return;
-					}
-					say('Блок «' + res.block + '» теперь как «' + res.name + '» из ' + res.file + '. Имя и включённость блока остались прежними.');
-					zm.toast('Блок «' + res.block + '» заменён', 'info');
-					zm.changed({ svc: 'zapret2' });
-					if (view.z2StratLoad) view.z2StratLoad();
-					loadTargets();
-				}).catch(function(e) {
-					busy = false;
-					applyB.disabled = false;
-					say(why(e), true);
-				});
+				var p = fileSel.value;
+				if (!p) { say('Выберите стратегию Flowseal', true); return; }
+				var g = good();
+				if (!g.length) { say('В этом файле нет переносимых блоков', true); return; }
+				zm.ask('Заменить все стратегии Zapret2 на «' + fileSel.options[fileSel.selectedIndex].textContent + '»?\n\n' +
+					'Текущие блоки будут удалены целиком: их имена, порядок и галочки не сохранятся. ' +
+					'Вместо них встанут ' + g.length + ' блока из файла ' + p + '.', { danger: true, okText: 'Заменить' })
+					.then(function(ok) {
+						if (!ok) return;
+						lock(true);
+						say('Скачиваем файл и пересобираем стратегии…');
+						return zm.fs2Replace(p).then(function(res) {
+							if (!res || res.error) { fail(res && res.error ? { message: res.error } : null); return; }
+							done(res, 'Стратегии заменены');
+						}).catch(fail);
+					});
 			}
 
-			fileSel.addEventListener('change', function() { loadBlocks(); });
-			blockSel.addEventListener('change', showInfo);
+			function backToDefault() {
+				if (busy) return;
+				zm.ask('Вернуть стратегии как при установке?\n\n' +
+					'Текущие блоки будут удалены, вместо них встанут стратегии из штатного набора Zapret2.',
+					{ danger: true, okText: 'Вернуть' })
+					.then(function(ok) {
+						if (!ok) return;
+						lock(true);
+						say('Возвращаем штатные стратегии…');
+						return zm.fs2Default().then(function(res) {
+							if (!res || res.error) { fail(res && res.error ? { message: res.error } : null); return; }
+							done(res, 'Стратегии восстановлены');
+						}).catch(fail);
+					});
+			}
 
-			loadTargets();
+			fileSel.addEventListener('change', function() { if (!busy) loadPreview(); });
+			lock(false);
 			loadFiles();
 
 			return E('div', { 'class': 'zm-card zm-z2-fs2' }, [
 				E('h3', {}, 'Стратегии Flowseal'),
-				E('p', { 'class': 'zm-hint' }, 'Берём general*.bat из Flowseal/zapret-discord-youtube и кладём его аргументы в выбранный блок Zapret2 вместо прежних. Имя блока, его включённость и место в списке не меняются — меняется только начинка.'),
-				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Файл'), fileSel ]),
-				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Стратегия'), blockSel ]),
-				info,
-				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Заменить блок'), targetSel ]),
-				E('div', { 'class': 'zm-actions' }, [ applyB, reloadB ]),
+				E('p', { 'class': 'zm-hint' }, 'Выбираете стратегию из Flowseal/zapret-discord-youtube — она встаёт вместо всех текущих блоков Zapret2. Старые блоки не остаются.'),
+				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Стратегия'), fileSel ]),
+				nowLine,
+				willLine,
+				E('div', { 'class': 'zm-actions' }, [ applyB, defB ]),
 				note
 			]);
 		}
