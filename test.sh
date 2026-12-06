@@ -2141,8 +2141,62 @@ _zram_on() { grep -q '^/dev/zram' /proc/swaps 2>/dev/null; }
 
 _zm_job_skip() { case "$1" in versions|sysinfo|*_download|fk-guard) return 0 ;; esac; return 1; }
 
+ZM_SESS_DIR="/var/run/rpcd/sessions"
+ZM_SESS_BAK="/tmp/zm-sessions.bak"
+
+_zm_rpcd_up() {
+	local i=0 n="${1:-10}"
+	while [ "$i" -lt "$n" ]; do
+		command -v ubus >/dev/null 2>&1 && ubus -t 3 list session >/dev/null 2>&1 && return 0
+		sleep 1; i=$((i + 1))
+	done
+	return 1
+}
+
+_zm_sess_snapshot() {
+	rm -rf "$ZM_SESS_BAK"
+	[ -d "$ZM_SESS_DIR" ] || return 1
+	mkdir -p "$ZM_SESS_BAK" 2>/dev/null || return 1
+	cp -a "$ZM_SESS_DIR/." "$ZM_SESS_BAK/" 2>/dev/null
+	[ -n "$(ls -A "$ZM_SESS_BAK" 2>/dev/null)" ]
+}
+
+_zm_sess_restore() {
+	local i=0
+	[ -d "$ZM_SESS_BAK" ] || return 1
+	while [ "$i" -lt 8 ]; do
+		mkdir -p "$ZM_SESS_DIR" 2>/dev/null
+		cp -a "$ZM_SESS_BAK/." "$ZM_SESS_DIR/" 2>/dev/null
+		if [ -n "$(ls -A "$ZM_SESS_DIR" 2>/dev/null)" ]; then rm -rf "$ZM_SESS_BAK"; return 0; fi
+		sleep 1; i=$((i + 1))
+	done
+	rm -rf "$ZM_SESS_BAK"
+	return 1
+}
+
+# Перезапуск rpcd с сохранением сессий: иначе панель и LuCI выбрасывают на форму входа.
+_zm_rpcd_restart_keep() {
+	local kept=0
+	_zm_sess_snapshot && kept=1
+	if [ "$kept" = 1 ]; then logger -t zapret-manager "rpcd: перезапуск с сохранением сессий"
+	else logger -t zapret-manager "rpcd: перезапуск (каталога сессий нет — вход придётся выполнить заново)"; fi
+	if [ -x /etc/init.d/rpcd ]; then
+		/etc/init.d/rpcd stop >/dev/null 2>&1
+		sleep 1
+		[ "$kept" = 1 ] && { _zm_sess_restore || true; }
+		/etc/init.d/rpcd start >/dev/null 2>&1
+		sleep 1
+	fi
+	_zm_rpcd_up 12 || { /etc/init.d/rpcd restart >/dev/null 2>&1; _zm_rpcd_up 12 || true; }
+	if [ -d "$ZM_SESS_BAK" ]; then
+		logger -t zapret-manager "rpcd: сессии вернули на диск после запуска — подхватятся при следующем перезапуске"
+		_zm_sess_restore || true
+	fi
+	return 0
+}
+
 _zm_rpcd_kick() {
-	local i=0 bak retry=""
+	local i=0 retry=""
 	[ "${2:-}" = restart ] && retry=1
 	/etc/init.d/rpcd reload >/dev/null 2>&1
 	while [ "$i" -lt 12 ]; do
@@ -2154,22 +2208,11 @@ _zm_rpcd_kick() {
 	sleep 2
 	if [ -n "${1:-}" ]; then eval "$1" >/dev/null 2>&1 && return 0
 	else ubus -t 3 list zapret-manager >/dev/null 2>&1 && return 0; fi
-	if [ -n "$retry" ] && pidof rpcd >/dev/null 2>&1; then
-		bak="/tmp/zm-sessions.$$"
-		rm -rf "$bak"
-		[ -d /var/run/rpcd/sessions ] && cp -a /var/run/rpcd/sessions "$bak" 2>/dev/null
-		logger -t zapret-manager "rpcd: перезапуск с сохранением сессий"
-		/etc/init.d/rpcd restart >/dev/null 2>&1
-		sleep 2
-		if [ -d "$bak" ]; then
-			mkdir -p /var/run/rpcd/sessions
-			cp -a "$bak/." /var/run/rpcd/sessions/ 2>/dev/null
-			rm -rf "$bak"
-		fi
-	elif ! pidof rpcd >/dev/null 2>&1; then
+	if ! pidof rpcd >/dev/null 2>&1; then
 		logger -t zapret-manager "rpcd не запущен — поднимаем"
-		/etc/init.d/rpcd restart >/dev/null 2>&1
-		sleep 2
+		_zm_rpcd_restart_keep
+	elif [ -n "$retry" ]; then
+		_zm_rpcd_restart_keep
 	fi
 	if [ -n "${1:-}" ]; then eval "$1" >/dev/null 2>&1 && return 0
 	else ubus -t 3 list zapret-manager >/dev/null 2>&1 && return 0; fi
@@ -6354,13 +6397,20 @@ _job_alive() { _job_running "$1"; }
 
 _rb_rpcd_ensure() {
 	local i=0
-	while [ "$i" -lt 3 ]; do
-		ubus list zapret-manager >/dev/null 2>&1 && return 0
+	ubus list zapret-manager >/dev/null 2>&1 && return 0
+	while [ "$i" -lt 2 ]; do
 		/etc/init.d/rpcd reload >/dev/null 2>&1
-		sleep 3
+		_zm_rpcd_up 4 || true
+		ubus list zapret-manager >/dev/null 2>&1 && return 0
 		i=$((i + 1))
 	done
-	ubus list zapret-manager >/dev/null 2>&1
+	_zm_rpcd_restart_keep
+	i=0
+	while [ "$i" -lt 12 ]; do
+		ubus list zapret-manager >/dev/null 2>&1 && return 0
+		sleep 1; i=$((i + 1))
+	done
+	return 1
 }
 
 ST_DIR="/etc/zm-steer"
@@ -6813,19 +6863,24 @@ stl_explain() {
 ZM_ROUTE_PROBES='www static cdn api m' 
 
 stl_sub_fetch() {
-	local r
+	local r c
 	STL_SUB_URL=""; STL_SUB_TITLE=""; STL_SUB_WARN=""; STL_SUB_ERR=""
 	rm -f "$2"
 	r="$(steer sub-fetch "$1" --out "$2" --info "$3" 2>/dev/null)"
-	if [ "$(printf '%s' "$r" | jsonfilter -e '@.ok' 2>/dev/null)" != true ] || [ ! -s "$2" ]; then
-		rm -f "$2"
-		STL_SUB_ERR="$(printf '%s' "$r" | jsonfilter -e '@.error' 2>/dev/null)"
-		return 1
+	if [ "$(printf '%s' "$r" | jsonfilter -e '@.ok' 2>/dev/null)" = true ] && [ -s "$2" ]; then
+		STL_SUB_URL="$(printf '%s' "$r" | jsonfilter -e '@.url' 2>/dev/null)"
+		STL_SUB_TITLE="$(printf '%s' "$r" | jsonfilter -e '@.title' 2>/dev/null)"
+		STL_SUB_WARN="$(printf '%s' "$r" | jsonfilter -e '@.warn' 2>/dev/null)"
+		return 0
 	fi
-	STL_SUB_URL="$(printf '%s' "$r" | jsonfilter -e '@.url' 2>/dev/null)"
-	STL_SUB_TITLE="$(printf '%s' "$r" | jsonfilter -e '@.title' 2>/dev/null)"
-	STL_SUB_WARN="$(printf '%s' "$r" | jsonfilter -e '@.warn' 2>/dev/null)"
-	return 0
+	rm -f "$2"
+	STL_SUB_ERR="$(printf '%s' "$r" | jsonfilter -e '@.error' 2>/dev/null)"
+	# В ядре steer 2.1+ команды sub-fetch нет (она была только в 2.0.x) — качаем сами
+	if c="$(_zm_bin curl)"; then
+		_st_sub_curl "$c" "" "$1" "$2" "$3" && return 0
+	fi
+	[ -n "$STL_SUB_ERR" ] || STL_SUB_ERR="ядро steer не отдало подписку"
+	return 1
 }
 STL_VPN_PROTOS="vless hysteria2 trojan shadowsocks socks http vmess"
 STL_VPN_DEVS="zm_vpn zmv_vless zmv_hy2 zmv_trojan zmv_ss zmv_socks zmv_http zmv_vmess"
@@ -12126,8 +12181,23 @@ if [ -f /usr/share/nftables.d/table-post/90-zm-dnsloop.nft ]; then
 	nft delete chain inet fw4 zm_dnsloop >/dev/null 2>&1
 fi
 uci -q delete uhttpd.zmweb && uci -q commit uhttpd
-/etc/init.d/rpcd restart >/dev/null 2>&1
-/etc/init.d/uhttpd restart >/dev/null 2>&1
+zm_sk="/tmp/zm-sessions.$$"
+zm_keep=0
+/etc/init.d/rpcd reload >/dev/null 2>&1
+sleep 1
+if [ -x /etc/init.d/rpcd ] && ! ubus -t 3 list zapret-manager >/dev/null 2>&1; then
+	[ -d /var/run/rpcd/sessions ] && { rm -rf "$zm_sk"; cp -a /var/run/rpcd/sessions "$zm_sk" 2>/dev/null && zm_keep=1; }
+	/etc/init.d/rpcd stop >/dev/null 2>&1
+	sleep 1
+	[ "$zm_keep" = 1 ] && { mkdir -p /var/run/rpcd/sessions; cp -a "$zm_sk/." /var/run/rpcd/sessions/ 2>/dev/null || true; }
+	/etc/init.d/rpcd start >/dev/null 2>&1
+	sleep 1
+	rm -rf "$zm_sk"
+fi
+if [ -x /etc/init.d/uhttpd ]; then
+	if pidof uhttpd >/dev/null 2>&1; then /etc/init.d/uhttpd reload >/dev/null 2>&1 || true
+	else /etc/init.d/uhttpd start >/dev/null 2>&1 || true; fi
+fi
 rm -f "$0"
 ZM_UNINSTALL_EOF
 	[ "$1" = wipe ] || sed -i '1i ZM_SAVE=1' "$script"
@@ -18065,7 +18135,7 @@ _rpcd_plugin_watch() {
 		echo "$sig.m" > "$stamp"
 		logger -t zapret-manager "rpcd держит старый список методов панели — перечитываем плагины rpcd"
 	fi
-	_zm_rpcd_kick '_rpcd_plugin_state /usr/libexec/rpcd/zapret-manager' restart
+	_zm_rpcd_kick '_rpcd_plugin_state /usr/libexec/rpcd/zapret-manager'
 	return 0
 }
 
@@ -29088,7 +29158,26 @@ _stl_arch_fix() {
 	return 0
 }
 
-_stl_plug_run() { ( STEER_PLUGIN_ARCH="$(_stl_parch)"; export STEER_PLUGIN_ARCH; _stl_t 600 steer plugin "$@" ); }
+_stl_plug_stuck() {
+	local f="$STL_PLUG/.install-in-progress" pid
+	[ -s "$f" ] || return 1
+	pid="$(awk '{ for (i = NF; i > 0; i--) if ($i ~ /^[0-9]+$/ && $i + 0 > 1) { print $i; exit } }' "$f" 2>/dev/null)"
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 1
+	ps 2>/dev/null | grep -q '[s]teer plugin' && return 1
+	[ -n "$pid" ] || [ -n "$(find "$f" -mmin +2 2>/dev/null)" ] || return 1
+	return 0
+}
+
+_stl_plug_unstick() {
+	[ -s "$STL_PLUG/.install-in-progress" ] || return 0
+	_stl_plug_stuck || return 0
+	rm -f "$STL_PLUG/.install-in-progress" 2>/dev/null
+	rm -rf "$STL_PLUG/.stage" 2>/dev/null
+	_stl_say "Плагины steer: прошлая установка оборвалась на середине — сняли незавершённую блокировку" >&2
+	return 0
+}
+
+_stl_plug_run() { _stl_plug_unstick; ( STEER_PLUGIN_ARCH="$(_stl_parch)"; export STEER_PLUGIN_ARCH; _stl_t 600 steer plugin "$@" ); }
 
 _stl_plug_known() {
 	local l
@@ -29150,6 +29239,7 @@ _stl_net1_mark() {
 
 _stl_plug_ensure() {
 	local m rc=0
+	_stl_plug_unstick
 	_stl_arch_fix
 	for m; do
 		( STEER_PLUGIN_ARCH="$(_stl_parch)"; export STEER_PLUGIN_ARCH; _stl_t 300 steer plugin ensure "$m" ) >&2 || rc=1
@@ -29293,6 +29383,7 @@ stl_engine_install() {
 		_stl_world_unban
 		if [ -n "$p21" ]; then
 			cp -f /etc/apk/world "$STL_TMP/world.zm" 2>/dev/null
+			_stl_world_drop $pkgs
 			[ -n "$legacy" ] && _stl_world_drop $legacy
 			old="$(awk -F'><' 'NF > 1 && $1 ~ /^steer-(vless|hysteria2|proxy|xsteer|obfs|warpbox|tgws|extended)$/ { print $1 }' /etc/apk/world 2>/dev/null)"
 			$INSTALL $files $old >&2; rc=$?
@@ -37154,11 +37245,12 @@ _awg_genkey() {
 }
 
 _awg_cf_register() {
-	local reg="$AWG_RUN/reg.$$.${ZM_REG_N:-0}.json" api code pre id tok host lbl dead="" ua='okhttp/3.12.1' cv="$AWG_CF_VER"
+	local reg="$AWG_RUN/reg.$$.${ZM_REG_N:-0}.json" api code pre id tok host lbl dead="" throttled="" ua='okhttp/3.12.1' cv="$AWG_CF_VER"
 	_awg_genkey || { echo "   нет утилиты awg или wg"; return 1; }
 	mkdir -p "$AWG_RUN"
 	for api in "$AWG_API1" "$AWG_API2" $ST_WARP_API "$AWG_RELAY"; do
 		host="${api#https://}"; host="${host%%/*}"
+		[ -n "$throttled" ] && [ "$api" != "$AWG_RELAY" ] && continue
 		case " $dead " in *" $host "*) continue ;; esac
 		lbl="$host"; [ "$api" = "$AWG_RELAY" ] && lbl="реле $host"
 		rm -f "$reg"
@@ -37169,6 +37261,7 @@ _awg_cf_register() {
 		case "$code" in
 			200|201) ;;
 			''|000) echo "   $lbl: нет связи"; dead="$dead $host"; continue ;;
+			429) echo "   $lbl: слишком много запросов (HTTP 429) — пробуем только реле"; throttled=1; continue ;;
 			*) echo "   $lbl: ответ $code"; continue ;;
 		esac
 		G_PEER=""; G_V4=""; G_V6=""; id=""; tok=""
@@ -65478,9 +65571,11 @@ function spMapCard(sysData) {
 		if (!geo) { body.appendChild(E('p', { 'class': 'zm-mp-empty' }, 'Загружаем карту…')); return; }
 		if (geo.error) { body.appendChild(E('p', { 'class': 'zm-mp-empty' }, 'Карта появится, когда сервер счётчика начнёт её отдавать.')); return; }
 		if (tab === 'cc') {
-			var cc = (geo.cc || []).filter(function(x) { return x && /^[A-Z]{2}$/.test(x[0]) && +x[1] > 0; }).map(function(x) { return { k: x[0], n: +x[1], name: spCc(x[0]), icon: spFlag(x[0]) }; });
+			var cc = (geo.cc || []).filter(function(x) { var c = x && x[0] != null ? String(x[0]).toUpperCase() : ''; return /^[A-Z]{2}$/.test(c) && +x[1] > 0; }).map(function(x) { var c = String(x[0]).toUpperCase(); return { k: c, n: +x[1], name: spCc(c), icon: spFlag(c) }; }).sort(function(a, b) { return b.n - a.n; });
 			if (!cc.length) { body.appendChild(E('p', { 'class': 'zm-mp-empty' }, 'Пока ни в одной стране не набралось 5 роутеров на карте.')); return; }
-			var box = E('div', { 'class': 'zm-mp-cc' }, [ bars(cc, cc[0].n, null) ]);
+			var ccTop = 10, ccRest = cc.length - ccTop;
+			var box = E('div', { 'class': 'zm-mp-cc' }, [ bars(cc.slice(0, ccTop), cc[0].n, null) ]);
+			if (ccRest > 0) box.appendChild(E('p', { 'class': 'zm-mp-more' }, 'Показаны первые ' + spPl(ccTop, 'страна', 'страны', 'стран') + ' из ' + spNum(cc.length) + '.'));
 			if (+geo.cc_other > 0) box.appendChild(E('p', { 'class': 'zm-mp-more' }, 'И ещё ' + spPl(+geo.cc_other, 'страна', 'страны', 'стран') + ', где пока меньше 5 роутеров на карте.'));
 			body.appendChild(box);
 			return;
@@ -73249,12 +73344,23 @@ _zm_rpcd_wait() {
 	return 1
 }
 _zmi_say "Подключаем панель к LuCI"
-/etc/init.d/rpcd restart >/dev/null 2>&1 || true
+if [ -x /etc/init.d/rpcd ]; then
+	/etc/init.d/rpcd reload >/dev/null 2>&1 || true
+	_zm_i=0
+	while command -v ubus >/dev/null 2>&1 && [ "$_zm_i" -lt 10 ] && ! ubus -t 3 list zapret-manager >/dev/null 2>&1; do sleep 1; _zm_i=$((_zm_i + 1)); done
+fi
 if [ -x /etc/init.d/rpcd ] && command -v ubus >/dev/null 2>&1; then
-	if _zm_rpcd_wait 10; then _zmi_ok "LuCI видит панель"
+	if _zm_rpcd_wait 3; then _zmi_ok "LuCI видит панель"
 	else
-		_zmi_step "LuCI пока не видит панель — перезапускаем службу rpcd"
-		/etc/init.d/rpcd restart >/dev/null 2>&1 || true
+		_zmi_step "LuCI пока не видит панель — перезапускаем rpcd, сессии входа сохраняем"
+		_zm_sn="/tmp/zm-sessions.$$"; _zm_had=0
+		[ -d /var/run/rpcd/sessions ] && { rm -rf "$_zm_sn"; cp -a /var/run/rpcd/sessions "$_zm_sn" 2>/dev/null && _zm_had=1; }
+		/etc/init.d/rpcd stop >/dev/null 2>&1 || true
+		sleep 1
+		[ "$_zm_had" = 1 ] && { mkdir -p /var/run/rpcd/sessions; cp -a "$_zm_sn/." /var/run/rpcd/sessions/ 2>/dev/null || true; }
+		/etc/init.d/rpcd start >/dev/null 2>&1 || true
+		sleep 1
+		rm -rf "$_zm_sn"
 		if _zm_rpcd_wait 15; then _zmi_ok "LuCI видит панель"
 		else _zmi_warn "Служба rpcd не подхватила панель. Если страница покажет «Object not found», выполните: /etc/init.d/rpcd restart"; fi
 	fi
@@ -73399,14 +73505,56 @@ function ubus(object, method, params, useSid) {
 	return go();
 }
 
-function sessionAlive(s) {
-	function ask() {
-		return ubusOnce('session', 'access', { scope: 'ubus', object: 'zapret-manager', 'function': 'status' }, s)
-			.then(function (r) { return r[0] === 0 && r[1] && r[1].access === true ? 1 : 0; }, function (e) { return e && e.rpcCode === -32002 ? 0 : -1; });
-	}
-	return ask().then(function (a) {
-		if (a === 1) return true;
-		return new Promise(function (res) { setTimeout(res, 2500); }).then(ask).then(function (b) { return b !== 0; });
+/* Проверка сессии, устойчивая к перезапуску rpcd (его делает сама панель).
+   1 — жива, 0 — сессии правда нет, -1 — проверить не удалось: rpcd перезапускается или занят. */
+function sessionProbe(s) {
+	return ubusOnce('session', 'access', { scope: 'ubus', object: 'zapret-manager', 'function': 'status' }, s)
+		.then(function (r) {
+			if (r[0] === 0 && r[1]) return r[1].access === true ? 1 : 0;
+			if (r[0] === 6) return 0;
+			return -1;
+		}, function (e) {
+			if (e && e.rpcCode === -32002) return 0;
+			return -1;
+		});
+}
+
+var SESS_GRACE = 12000, SESS_DEAD = 3, SESS_TRIES = 14, sessGuard = null;
+
+/* Пришёл код -32002 — не выбрасываем на форму входа, а проверяем сессию в фоне.
+   Панель сама перезапускает rpcd при установке и удалении Steer и в сторожевом
+   задании; сессии это переживают, и разлогинивать из-за этого нельзя. */
+function sessionSuspect() {
+	if (sessGuard || !sid || loginEl) return;
+	var g = { s: sid, at: Date.now(), zeros: 0, n: 0, t: 0 };
+	sessGuard = g;
+	g.t = setTimeout(function () { sessTick(g); }, 1200);
+}
+
+function sessDrop(g) {
+	clearTimeout(g.t);
+	if (sessGuard === g) sessGuard = null;
+}
+
+function sessHealed() {
+	try { if (sid && viewEl && !viewEl.firstChild) route(true); } catch (e) {}
+}
+
+function sessTick(g) {
+	g.t = 0;
+	if (sessGuard !== g) return;
+	if (!sid || sid !== g.s || loginEl) { sessDrop(g); return; }
+	sessionProbe(g.s).then(function (v) {
+		if (sessGuard !== g) return;
+		if (v === 1) { sessDrop(g); sessHealed(); return; }
+		if (v === 0) g.zeros++; else g.zeros = 0;
+		if (g.zeros >= SESS_DEAD && Date.now() - g.at >= SESS_GRACE) { sessDrop(g); authLost(); return; }
+		if (++g.n >= SESS_TRIES) { sessDrop(g); return; }
+		g.t = setTimeout(function () { sessTick(g); }, Math.min(1500 + g.n * 1200, 7000));
+	}, function () {
+		if (sessGuard !== g) return;
+		if (++g.n >= SESS_TRIES) { sessDrop(g); return; }
+		g.t = setTimeout(function () { sessTick(g); }, 3000);
 	});
 }
 
@@ -73435,14 +73583,12 @@ function ubusOnce(object, method, params, useSid) {
 		if (msg && msg.error) {
 			var e = new Error(msg.error.message || 'Ошибка RPC');
 			e.rpcCode = msg.error.code;
-			if (msg.error.code === -32002 && !useSid && sid) {
-				var was = sid;
-				return sessionAlive(was).then(function (alive) {
-					if (!alive && sid === was) { e.authLost = true; authLost(); }
-					throw e;
-				});
+			if (msg.error.code === -32002 && !useSid) {
+				e.authLost = true;
+				if (sid) sessionSuspect();
+				else authLost();
+				throw e;
 			}
-			if (msg.error.code === -32002 && !useSid) { e.authLost = true; authLost(); }
 			throw e;
 		}
 		if (!msg || !Array.isArray(msg.result)) throw new Error('Некорректный ответ ubus');
@@ -74529,9 +74675,9 @@ var LOOK_MONO = [
 ];
 var LOOK_ACC = [ '#2d5bff', '#7c5cff', '#0ea5e9', '#14b8a6', '#16a34a', '#f59e0b', '#f97316', '#ef4444', '#ec4899', '#64748b' ];
 var LOOK_ZOOM = [ [ 0.9, '90%' ], [ 1, '100%' ], [ 1.1, '110%' ], [ 1.2, '120%' ] ];
-var ANIM_RE = /^(stars|traffic|music|matrix|neon|synth|noir|metro|embers|lava|fire|metal|silk|ink|plasma|warp)$/, ANIM_HEAVY = /^(matrix|neon|synth|noir|metro|embers|lava|fire|metal|silk|ink|plasma|warp)$/, ANIM_DARK = /^(matrix|neon|synth|noir|embers|lava|fire|metal|silk|ink|plasma|warp)$/;
+var ANIM_RE = /^(stars|traffic|music|matrix|neon|synth|noir|metro|embers|lava|fire|metal|silk|ink|plasma|warp|snow)$/, ANIM_HEAVY = /^(matrix|neon|synth|noir|metro|embers|lava|fire|metal|silk|ink|plasma|warp|snow)$/, ANIM_DARK = /^(matrix|neon|synth|noir|embers|lava|fire|metal|silk|ink|plasma|warp)$/;
 var LOOK_VIS = [ 'acc', 'tint', 'tcol', 'font', 'mono', 'rad', 'bord', 'shad', 'glass' ];
-var LOOK_DEF = { acc: '', tint: '', tcol: '', font: 'theme', mono: 'theme', zoom: 1, dens: 'n', rad: 'md', bord: 'md', shad: 'md', ctr: 'n', motion: 1, glass: 1, radio: 1, fps: 60, dpr: 2, pause: 1, batt: 0, react: 1, snow: 1, bg: '', bgt: '', my: null };
+var LOOK_DEF = { acc: '', tint: '', tcol: '', font: 'theme', mono: 'theme', zoom: 1, dens: 'n', rad: 'md', bord: 'md', shad: 'md', ctr: 'n', motion: 1, glass: 1, radio: 1, fps: 60, dpr: 2, pause: 1, batt: 0, react: 1, bg: '', bgt: '', my: null };
 function lookPick(list, v) { return list.filter(function (x) { return x.id === v; })[0]; }
 function lookClean(o) {
 	var r = {}, k;
@@ -74548,7 +74694,7 @@ function lookClean(o) {
 	if (/^(sharp|soft|md|round)$/.test(o.rad || '')) r.rad = o.rad;
 	if (/^(none|md|strong|acc)$/.test(o.bord || '')) r.bord = o.bord;
 	if (/^(none|md|soft|deep)$/.test(o.shad || '')) r.shad = o.shad;
-	[ 'motion', 'glass', 'radio', 'pause', 'batt', 'react', 'snow' ].forEach(function (b) { if (o[b] === 0 || o[b] === 1) r[b] = o[b]; });
+	[ 'motion', 'glass', 'radio', 'pause', 'batt', 'react' ].forEach(function (b) { if (o[b] === 0 || o[b] === 1) r[b] = o[b]; });
 	if ([ 15, 30, 60 ].indexOf(+o.fps) >= 0) r.fps = +o.fps;
 	if (+o.dpr === 1 || +o.dpr === 2) r.dpr = +o.dpr;
 	if ((o.bg === '0' || ANIM_RE.test(o.bg || '')) && /^[a-z]+$/.test(o.bgt || '')) { r.bg = o.bg; r.bgt = o.bgt; }
@@ -74565,6 +74711,33 @@ function myClean(o) {
 }
 var LOOK = (function () { try { return lookClean(JSON.parse(sget(K_LOOK) || 'null')); } catch (e) { return lookClean(null); } })();
 var lookDirty = false, lookTimer = 0, lookBatt = null;
+/* «Снег за окном» раньше был отдельным переключателем, теперь это фон в «Живом фоне».
+   Переносим прежний выбор: у кого снег был включён, у того он останется — уже как фон. */
+function snowLegacyMigrate() {
+	var raw = null, o = null, on = false, k, keys = [];
+	try { raw = sget(K_LOOK); o = raw ? JSON.parse(raw) : null; } catch (e) { o = null; }
+	if (o && typeof o === 'object') {
+		for (k in o) {
+			if (!Object.prototype.hasOwnProperty.call(o, k) || !/snow|снег/i.test(k)) continue;
+			keys.push(k);
+			if (o[k]) on = true;
+		}
+		if (keys.length) {
+			keys.forEach(function (x) { delete o[x]; });
+			try { sset(K_LOOK, JSON.stringify(o), true); } catch (e) {}
+		}
+	}
+	[ 'zm.snow', 'zmw.snow', 'zm.snowOn' ].forEach(function (key) {
+		var v = null;
+		try { v = sget(key); } catch (e) { v = null; }
+		if (v === null) return;
+		if (v === '1' || v === 'true' || v === 'on') on = true;
+		sset(key, null);
+	});
+	if (!on) return;
+	k = sget(K_ANIM);
+	if (!k || k === '0') { sset(K_ANIM, 'snow', true); animMark(); }
+}
 function lookJson() { var o = {}, k; for (k in LOOK) if (LOOK[k] !== LOOK_DEF[k]) o[k] = LOOK[k]; return JSON.stringify(o); }
 function lookPush() {
 	if (lookTimer) clearTimeout(lookTimer);
@@ -74584,7 +74757,7 @@ function lookSet(k, v) {
 	LOOK = lookClean(LOOK);
 	lookSave();
 	lookApply();
-	if (k === 'batt' || k === 'fps' || k === 'dpr' || k === 'pause' || k === 'snow') dustSync();
+	if (k === 'batt' || k === 'fps' || k === 'dpr' || k === 'pause') dustSync();
 	if (k === 'react') radioCorsCheck();
 }
 function lookSync() {
@@ -74729,7 +74902,8 @@ var ANIMS = [
 	{ id: 'silk', name: 'Шёлк', title: 'Светящиеся нити текут, как шёлковая ткань' },
 	{ id: 'ink', name: 'Чернила в воде', title: 'Струйки цветной краски закручиваются в потоке' },
 	{ id: 'plasma', name: 'Плазма', title: 'Плавные переливы неонового цвета' },
-	{ id: 'warp', name: 'Гиперпрыжок', title: 'Полёт сквозь звёзды' }
+	{ id: 'warp', name: 'Гиперпрыжок', title: 'Полёт сквозь звёзды' },
+	{ id: 'snow', name: 'Снег', title: 'Идёт за окном и наметает сугроб вдоль нижнего края — проведите по нему мышкой, чтобы расчистить' }
 ];
 function themeFxOf(t) { return t && t.fx ? (typeof t.fx === 'string' ? t.fx : t.id) : ''; }
 function themeFx() { if (themeEffective() === 'custom') return LOOK.my ? LOOK.my.a : ''; return themeFxOf(themeById(themeEffective())); }
@@ -75155,6 +75329,36 @@ var ZMFX = (function () {
 					var tt = tr[i]; tt.u += tt.v * dt * (1 + 1.5 * au.lvl); if (tt.u > 1) tt.u -= 1; if (tt.u < 0) tt.u += 1;
 					q = pt(L[tt.l], tt.u, w, h); ctx.fillStyle = '#1b1b1b'; ctx.beginPath(); ctx.arc(q[0], q[1], s * 0.75, 0, TAU); ctx.fill();
 				}
+			}
+		};
+	};
+	ENG.snow = function () {
+		var F = [], DR = [];
+		return {
+			reset: function (w, h) {
+				var i, n = Math.max(10, Math.min(120, Math.round(w * h / 1100))), dn = Math.max(10, Math.round(w / 4));
+				F = []; DR = [];
+				for (i = 0; i < n; i++) F.push({ x: Math.random() * w, y: Math.random() * h, r: rnd(0.7, 2.4), v: rnd(16, 52), p: rnd(0, TAU), s: rnd(0.4, 1.3) });
+				for (i = 0; i < dn; i++) DR.push(h * (0.03 + 0.032 * (0.5 + 0.5 * Math.sin(i * 0.55 + 0.8)) + 0.018 * Math.sin(i * 1.7 + 2.1)));
+			},
+			draw: function (ctx, w, h, t, dt, au) {
+				var i, f;
+				ctx.fillStyle = vgrad(ctx, h, '#0b1222', '#151d33');
+				ctx.fillRect(0, 0, w, h);
+				ctx.fillStyle = '#ffffff';
+				for (i = 0; i < F.length; i++) {
+					f = F[i];
+					f.y += f.v * dt * (1 + 0.25 * (au ? au.lvl : 0));
+					f.p += dt * f.s;
+					if (f.y > h + 3) { f.y = rnd(-18, -2); f.x = Math.random() * w; }
+					ctx.globalAlpha = 0.3 + 0.55 * (f.r / 2.4);
+					ctx.beginPath(); ctx.arc(f.x + Math.sin(f.p) * 3, f.y, f.r, 0, TAU); ctx.fill();
+				}
+				ctx.globalAlpha = 1;
+				ctx.beginPath(); ctx.moveTo(0, h);
+				for (i = 0; i < DR.length; i++) ctx.lineTo(i / (DR.length - 1) * w, h - DR[i]);
+				ctx.lineTo(w, h); ctx.closePath();
+				ctx.fillStyle = 'rgba(230,240,255,0.9)'; ctx.fill();
 			}
 		};
 	};
@@ -75772,7 +75976,8 @@ function dustStart(kind) {
 		};
 	}
 	var tfx = '';
-	eng = kind === 'matrix' ? mtx() : kind === 'neon' ? neon() : kind === 'synth' ? synth() : kind === 'noir' ? noir() : kind === 'metro' ? metro() : kind === 'traffic' ? traffic() : kind === 'music' ? music() : kind !== 'stars' && ZMFX.ENG[kind] ? zfx(kind) : stars();
+	function snowIdle() { return { keep: true, resize: function () {}, draw: function () {} }; }
+	eng = kind === 'matrix' ? mtx() : kind === 'neon' ? neon() : kind === 'synth' ? synth() : kind === 'noir' ? noir() : kind === 'metro' ? metro() : kind === 'traffic' ? traffic() : kind === 'music' ? music() : kind === 'snow' ? snowIdle() : kind !== 'stars' && ZMFX.ENG[kind] ? zfx(kind) : stars();
 	function tall() {
 		var vh = window.innerHeight, touch = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
 		if (!touch) return { h: vh, touch: false };
@@ -76251,10 +76456,8 @@ function lookPage() {
 			var lpk = animPicker(function () { paint(); }), lrr = animReactRow(function () { paint(); });
 			kids.push(lookCard('Живой фон', 'Анимация за карточками панели. Фон входит в тему: при выборе темы ставится её родной, а «Своя тема» запоминает ваш.', [
 				E('div', { 'class': 'zm-lk-bgpick' }, [ E('div', { 'class': 'zm-lk-bgname' }, [ ak ? 'Сейчас: ' + ANIMS.filter(function (a) { return a.id === ak; })[0].name : 'Сейчас: фон выключен' ]), lpk.el, lrr.el,
+					ak === 'snow' && !L.motion ? E('p', { 'class': 'zm-hint' }, [ 'Снег появляется, когда включены «Анимации интерфейса» — сейчас они выключены.' ]) : null,
 					E('button', { 'type': 'button', 'class': 'cbi-button', 'disabled': ak ? null : '', 'click': function () { bgoEnter(); } }, [ 'Скрыть панель — оставить только фон' ]) ])
-			]));
-			kids.push(lookCard('Снег за окном', 'Зимнее оформление для любой темы: снег идёт за окном и наметает сугроб вдоль нижнего края. За несколько минут вал поднимается до середины экрана — проведите по нему мышкой, чтобы расчистить. Включён по умолчанию — выключить можно только здесь.', [
-				lookSw(!!L.snow, 'Снег', L.snow ? 'Наметает сугроб внизу окна; проведите по нему мышкой — расчищает. Выключите, если мешает или экономите заряд' : 'Выключен — панель выглядит как обычно', function () { lookSet('snow', L.snow ? 0 : 1); paint(); })
 			]));
 			kids.push(lookCard('Плавность', 'Эти настройки ваши личные: они не входят в тему и не сбрасываются при её смене.', [
 				lookRow('Кадров в секунду', lookSeg([ [ 15, '15' ], [ 30, '30' ], [ 60, '60' ] ], L.fps, function (v) { lookSet('fps', +v); paint(); })),
@@ -77216,10 +77419,11 @@ function closeLogin() {
 function authLost() {
 	if (authLostShown || loginEl) return;
 	authLostShown = true;
+	if (sessGuard) { var g = sessGuard; sessGuard = null; clearTimeout(g.t); }
+	poll._reset();
+	ermDrop();
 	sid = null;
 	sset(K_SID, null);
-	poll._reset();
-	termDrop();
 	freshLogin('Сессия истекла — войдите снова.', 'warning');
 }
 
@@ -77286,6 +77490,7 @@ function startApp() {
 function boot() {
 	root = document.getElementById('zmw-root');
 	document.body.classList.add('zmw-body');
+	snowLegacyMigrate();
 	applyTheme();
 	animFix();
 	themeSync();
@@ -77331,8 +77536,19 @@ function boot() {
 			startApp();
 		}, function () { startApp(); });
 	}).catch(function (e) {
-		sid = null; sset(K_SID, null);
-		showLogin(e && e.noUbus ? e.message : null, 'error');
+		var was = sid, n = 0;
+		if (!was) { sset(K_SID, null); showLogin(e && e.noUbus ? e.message : null, 'error'); return; }
+		if (e && e.noUbus) { sid = null; sset(K_SID, null); showLogin(e.message, 'error'); return; }
+		(function retry() {
+			sessionProbe(was).then(function (v) {
+				if (sid !== was) { showLogin(); return; }
+				if (v === 1) { startApp(); return; }
+				n++;
+				if (v === 0 && n >= SESS_DEAD) { sid = null; sset(K_SID, null); showLogin('Сессия истекла — войдите снова.', 'warning'); return; }
+				if (n > SESS_TRIES) { showLogin('Роутер не отвечает — проверьте связь с роутером и обновите страницу.', 'warning'); return; }
+				setTimeout(retry, 2000);
+			});
+		})();
 	});
 }
 
@@ -77825,8 +78041,7 @@ var ZMSNOW = (function () {
 })();
 function snowSync() {
 	if (typeof ZMSNOW === 'undefined' || !ZMSNOW) return;
-	var on = !!LOOK.snow && !!LOOK.motion && !lookOnBattery() && !bgo;
-	ZMSNOW.sync(on);
+	ZMSNOW.sync(animKind() === 'snow' && !!LOOK.motion && !lookOnBattery());
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
@@ -79306,7 +79521,7 @@ html[data-theme="bento"] #zmw-view .zm-seg-item.zm-active, html[data-theme="retr
 .zmw-bg-chk:disabled { opacity: .75; }
 .zmw-bg-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .zmw-bg-txt b { font-size: 13px; font-weight: 600; color: var(--text); }
-html.zm-bg-only body > :not(.zmw-dust):not(.zmw-bgo):not(.zmw-bgo-hint) { opacity: 0 !important; pointer-events: none !important; transition: opacity .3s ease; }
+html.zm-bg-only body > :not(.zmw-dust):not(.zmw-snow):not(.zmw-bgo):not(.zmw-bgo-hint) { opacity: 0 !important; pointer-events: none !important; transition: opacity .3s ease; }
 html.zm-bgo-idle, html.zm-bgo-idle * { cursor: none !important; }
 .zmw-bgo { position: fixed; top: 14px; right: 14px; z-index: 2000; display: flex; gap: 6px; padding: 5px; border-radius: 14px; background: rgba(10,14,28,.55); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); border: 1px solid rgba(255,255,255,.14); transition: opacity .35s ease, transform .35s ease; }
 .zmw-bgo.zmw-bgo-off { opacity: 0; transform: translateY(-6px); pointer-events: none; }
@@ -80463,7 +80678,6 @@ html[data-zm-motion="0"] #zmw-view .zm-node.zm-active, html[data-zm-motion="0"] 
 
 .zmw-snow { position: fixed; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; z-index: 250; }
 html[data-zm-motion="0"] .zmw-snow { display: none !important; }
-html.zm-bg-only .zmw-snow { display: none !important; }
 @media print { .zmw-snow { display: none !important; } }
 ZM_INSTALLER_EOF
 cat > '/www/zm-webui.html' << 'ZM_INSTALLER_EOF'
@@ -80712,17 +80926,32 @@ if [ "$ZM_INST_MODE" = pc ]; then
 fi
 ( /opt/zapret-manager-luci/backend.sh zm_stats_hit ) >/dev/null 2>&1 </dev/null &
 _zm_login_restart() {
+	_zm_sn="/tmp/zm-sessions.$$"; _zm_had=0
 	if [ -x /etc/init.d/rpcd ]; then
-		/etc/init.d/rpcd restart >/dev/null 2>&1 || true
-		sleep 2
-		pidof rpcd >/dev/null 2>&1 || { /etc/init.d/rpcd start >/dev/null 2>&1 || true; sleep 2; }
+		/etc/init.d/rpcd reload >/dev/null 2>&1 || true
+		sleep 1
 		_zm_i=0
-		while command -v ubus >/dev/null 2>&1 && [ "$_zm_i" -lt 15 ] && ! ubus -t 3 list zapret-manager >/dev/null 2>&1; do sleep 1; _zm_i=$((_zm_i + 1)); done
+		while command -v ubus >/dev/null 2>&1 && [ "$_zm_i" -lt 10 ] && ! ubus -t 3 list zapret-manager >/dev/null 2>&1; do sleep 1; _zm_i=$((_zm_i + 1)); done
+		if command -v ubus >/dev/null 2>&1 && ! ubus -t 3 list zapret-manager >/dev/null 2>&1; then
+			[ -d /var/run/rpcd/sessions ] && { rm -rf "$_zm_sn"; cp -a /var/run/rpcd/sessions "$_zm_sn" 2>/dev/null && _zm_had=1; }
+			/etc/init.d/rpcd stop >/dev/null 2>&1 || true
+			sleep 1
+			[ "$_zm_had" = 1 ] && { mkdir -p /var/run/rpcd/sessions; cp -a "$_zm_sn/." /var/run/rpcd/sessions/ 2>/dev/null || true; }
+			/etc/init.d/rpcd start >/dev/null 2>&1 || true
+			sleep 1
+			rm -rf "$_zm_sn"
+			pidof rpcd >/dev/null 2>&1 || { /etc/init.d/rpcd start >/dev/null 2>&1 || true; sleep 2; }
+			_zm_i=0
+			while command -v ubus >/dev/null 2>&1 && [ "$_zm_i" -lt 15 ] && ! ubus -t 3 list zapret-manager >/dev/null 2>&1; do sleep 1; _zm_i=$((_zm_i + 1)); done
+		fi
 	fi
 	if [ -x /etc/init.d/uhttpd ]; then
-		/etc/init.d/uhttpd restart >/dev/null 2>&1 || true
-		sleep 2
-		pidof uhttpd >/dev/null 2>&1 || { /etc/init.d/uhttpd start >/dev/null 2>&1 || true; sleep 2; }
+		if pidof uhttpd >/dev/null 2>&1; then
+			/etc/init.d/uhttpd reload >/dev/null 2>&1 || true
+		else
+			/etc/init.d/uhttpd start >/dev/null 2>&1 || true
+			sleep 2
+		fi
 	fi
 }
 _zm_login_ok() {
