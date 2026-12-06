@@ -9686,7 +9686,7 @@ _ab_stats_applied() {
 	[ "$n" = 1 ]
 }
 
-ZM_MULTI_OK=' status system_info health versions zm_update_status lan_ip bytetube_installed zsw_status zsw_probe '
+ZM_MULTI_OK=' status system_info health versions zm_update_status lan_ip bytetube_installed '
 _zm_multi_ok() {
 	case "$1" in *[!a-z0-9_]*|'') return 1 ;; multi) return 1 ;; *_status|*_get|strategy_list_*|mixomo_proxies) return 0 ;; esac
 	case "$ZM_MULTI_OK" in *" $1 "*) return 0 ;; esac
@@ -9797,13 +9797,9 @@ case "$cmd" in
 	z2_strat_set)                                    z2_strat_set "$1" ;;
 	z2_strat_block_get)                              z2_strat_block_get "$1" ;;
 	z2_strat_block_set)                              z2_strat_block_set "$1" "$2" ;;
-	zsw_status)                                    zsw_status ;;
-	zsw_use)                                       zsw_use "$1" ;;
-	zsw_next)                                      zsw_next ;;
-	zsw_probe)                                     zsw_probe ;;
-	zsw_test)                                      zsw_test ;;
-	zsw_auto)                                      zsw_auto "$1" ;;
-	zsw_watch)                                     zsw_watch ;;
+	fs2_list)                                      fs2_list ;;
+	fs2_blocks)                                    fs2_blocks "$1" ;;
+	fs2_apply)                                     fs2_apply "$1" "$2" "$3" ;;
 	z2_blob_set)                                    z2_blob_set "$1" ;;
 	strategy_list_v)            strategy_list_v ;;
 	strategy_set_v)              strategy_set_v "$1" ;;
@@ -12292,7 +12288,7 @@ _pg_st_dir() {
 _pg_trace() {
 	case "$1" in
 		zapret) echo "pkg:luci-i18n-zapret-ru pkg:luci-app-zapret pkg:zapret /opt/zapret /etc/config/zapret /etc/config/zapret-opkg /etc/init.d/zapret /etc/rc.d/*[0-9]zapret /etc/firewall.zapret /etc/hotplug.d/*/*zapret /etc/config/zapret.apk-new /tmp/zapret $(_zm_luci_files zapret) nft:zapret cron:zm-autobest cron:zm-excl-auto $ZO_RKN_FLAG $ZO_USER_FLAG $ZO_IPID_FLAG $ZO_DOH_FLAG $ZA_MODE_FILE $ZA_LAST $ZA_YT_FILE $ZA_LAST_YT $ZA_TS $ZA_TIME_FILE $ZA_LOG $TEST_KEEP $TEST_BACKUP $ZC_FILE $ZC_BAK $ZC_AFTER $YV_OFF_FLAG $DV_OFF_FLAG $MAIN_OFF_FLAG $ZG_FAKE_FILE $TEST_DIR $TEST_CUSTOM_FILE $ZP_OWN $ZP_MANUAL $ZS2_DIR" ;;
-		zapret2) echo "pkg:luci-i18n-zapret2-ru pkg:luci-app-zapret2 pkg:zapret2 /opt/zapret2 /etc/config/zapret2 /etc/config/zapret2-opkg /etc/init.d/zapret2 /etc/rc.d/*zapret2 /etc/hotplug.d/*/*zapret2 /etc/config/zapret2.apk-new /tmp/zapret2* $(_zm_luci_files zapret2) nft:zapret2 cronrx:zapret2 cron:zm-zswitch $ZM_STATE_DIR/zswitch" ;;
+		zapret2) echo "pkg:luci-i18n-zapret2-ru pkg:luci-app-zapret2 pkg:zapret2 /opt/zapret2 /etc/config/zapret2 /etc/config/zapret2-opkg /etc/init.d/zapret2 /etc/rc.d/*zapret2 /etc/hotplug.d/*/*zapret2 /etc/config/zapret2.apk-new /tmp/zapret2* $(_zm_luci_files zapret2) nft:zapret2 cronrx:zapret2 $ZM_STATE_DIR/fs2" ;;
 		bytetube)
 			echo "pkg:byedpi /usr/bin/ciadpi /etc/init.d/byedpi /etc/rc.d/*byedpi /etc/config/byedpi /etc/config/byedpi-opkg /usr/bin/bytetube /etc/config/bytetube /etc/init.d/bytetube /etc/rc.d/*bytetube /usr/libexec/bytetube /usr/share/bytetube /etc/bytetube /etc/hotplug.d/firewall/90-bytetube /usr/share/nftables.d/chain-pre/forward/50-bytetube.nft /var/etc/bytetube /var/run/bytetube.started /tmp/bytetube-test /lib/upgrade/keep.d/bytetube /tmp/dhcp.ytb.bak dnsconf:bytetube.conf cronrx:bytetube"
 			_mx_installed || echo "pkg:hev-socks5-tunnel /usr/bin/hev-socks5-tunnel /etc/config/hev-socks5-tunnel /etc/config/hev-socks5-tunnel-opkg /etc/init.d/hev-socks5-tunnel /etc/rc.d/*hev-socks5-tunnel /etc/hev-socks5-tunnel" ;;
@@ -23552,436 +23548,540 @@ zsec2_sync() {
 	return 0
 }
 ZM_INSTALLER_EOF
-cat > "$_zmi_st/mod/zswitch.sh" << 'ZM_INSTALLER_EOF'
-# Смена стратегий Zapret2 по принципу Flowseal/zapret-discord-youtube:
-#   1. Порядок ротации = порядок блоков в /etc/config/zapret2 (его задаёт
-#      перетаскивание в панели), а не алфавит — как плоский список .bat у Flowseal.
-#   2. Смена = полный перезапуск демона с заново собранными аргументами
-#      (через z2_strat_set, он же откатывает конфиг, если zapret2 не поднялся).
-#   3. Имя текущей стратегии хранится ВНЕ описания стратегии — в state-файле.
-#   4. Проверка = перебор целей со счётом OK, выбор максимума (как test zapret.ps1).
+cat > "$_zmi_st/mod/fs2.sh" << 'ZM_INSTALLER_EOF'
+FS2_DIR="$ZM_STATE_DIR/fs2"
+FS2_BAT="$FS2_DIR/bat"
+FS2_LIST="$FS2_DIR/list"
+FS2_FAKE="${FS2_FAKE:-/opt/zapret2/files/fake}"
+FS2_REPO="Flowseal/zapret-discord-youtube"
+FS2_BRANCH="main"
 
-ZSW_DIR="$ZM_STATE_DIR/zswitch"
-ZSW_CURF="$ZSW_DIR/cur"
-ZSW_STATEF="$ZSW_DIR/state"
-ZSW_SET="$ZSW_DIR/settings"
-ZSW_TGT="$ZSW_DIR/targets"
-ZSW_CRON_TAG="# zm-zswitch"
+FS2_ALIST="general.bat
+general (ALT).bat
+general (ALT2).bat
+general (ALT3).bat
+general (ALT4).bat
+general (ALT5).bat
+general (ALT6).bat
+general (ALT7).bat
+general (ALT8).bat
+general (ALT9).bat
+general (ALT10).bat
+general (ALT11).bat
+general (ALT12).bat
+general (ALT13).bat
+general (ALT14).bat
+general (EXP).bat
+general (FAKE TLS AUTO).bat
+general (FAKE TLS AUTO ALT).bat
+general (FAKE TLS AUTO ALT2).bat
+general (FAKE TLS AUTO ALT3).bat
+general (FAKE TLS AUTO ALT4).bat
+general (SIMPLE FAKE).bat
+general (SIMPLE FAKE ALT).bat
+general (SIMPLE FAKE ALT2).bat"
 
-_zsw_get() {
-	local v
-	v="$(sed -n "s/^$1=//p" "$ZSW_SET" 2>/dev/null | head -n1)"
-	printf '%s' "${v:-$2}"
-}
-
-_zsw_put() {
-	mkdir -p "$ZSW_DIR" || return 1
-	local t="$ZSW_SET.zm.$$"
-	grep -v "^$1=" "$ZSW_SET" 2>/dev/null > "$t"
-	printf '%s=%s\n' "$1" "$2" >> "$t"
-	mv -f "$t" "$ZSW_SET"
-}
-
-# Цели по умолчанию — тот же набор, что в utils/targets.txt у Flowseal.
-_zsw_seed() {
-	mkdir -p "$ZSW_DIR" || return 1
-	[ -s "$ZSW_TGT" ] && return 0
-	cat > "$ZSW_TGT" <<'ZSW_TGT_EOF'
-# Цели для проверки стратегий. Формат как у Flowseal:
-#   Имя = "https://host"   — HTTP/TLS + реальный поток байт
-#   Имя = "PING:1.2.3.4"   — только ping
-DiscordMain      = "https://discord.com"
-DiscordGateway   = "https://gateway.discord.gg"
-DiscordCDN       = "https://cdn.discordapp.com"
-YouTubeWeb       = "https://www.youtube.com"
-YouTubeShort     = "https://youtu.be"
-YouTubeImage     = "https://i.ytimg.com"
-GoogleMain       = "https://www.google.com"
-GoogleGstatic    = "https://www.gstatic.com"
-CloudflareWeb    = "https://www.cloudflare.com"
-CloudflareDNS    = "PING:1.1.1.1"
-GoogleDNS        = "PING:8.8.8.8"
-ZSW_TGT_EOF
-}
-
-_zsw_names() {
-	[ -f "$Z2_CONF" ] || return 1
-	tr -d '\r' < "$Z2_CONF" | awk -F"'" '/^config strategy / { print $2 }'
-}
-
-# "имя ВКЛ" в порядке файла. Отсутствие option enabled значит «включена» —
-# ровно так это понимает uci2config в zapret2.
-_zsw_flags() {
-	[ -f "$Z2_CONF" ] || return 1
-	tr -d '\r' < "$Z2_CONF" | awk -F"'" '
-		/^config / {
-			if (n != "") print n, e
-			n = ""; e = 1
-			if ($0 ~ /^config strategy /) n = $2
-			next
+FS2_AWK='function tokenize(s,   i, n, c, cur, q) {
+	n = 0; cur = ""; q = ""
+	for (i = 1; i <= length(s); i++) {
+		c = substr(s, i, 1)
+		if (q != "") {
+			if (c == q) q = ""
+			else cur = cur c
+		} else if (c == "\"" || c == "\047") {
+			q = c
+		} else if (c == " " || c == "\t") {
+			if (cur != "") { tok[++n] = cur; cur = "" }
+		} else {
+			cur = cur c
 		}
-		n != "" && /^[ \t]*option enabled / { e = ($2 == "1") }
-		END { if (n != "") print n, e }'
+	}
+	if (cur != "") tok[++n] = cur
+	return n
 }
 
-_zsw_groups() {
-	[ -f "$Z2_CONF" ] || return 1
-	tr -d '\r' < "$Z2_CONF" | awk -F"'" '
-		/^config / {
-			if (n != "") print n "\t" g
-			n = ""; g = ""
-			if ($0 ~ /^config strategy /) n = $2
-			next
-		}
-		n != "" && /^[ \t]*option group / { g = $2 }
-		END { if (n != "") print n "\t" g }'
+function base(v,   x) {
+	x = v
+	sub(/^.*[\\\/]/, "", x)
+	sub(/^%[^%]+%/, "", x)
+	return x
 }
 
-_zsw_has() { _zsw_names 2>/dev/null | grep -qxF -- "$1"; }
-
-_zsw_cur() {
-	local c first="" on1=""
-	c="$(cat "$ZSW_CURF" 2>/dev/null)"
-	if [ -n "$c" ] && _zsw_has "$c"; then printf '%s' "$c"; return 0; fi
-	while read -r n f; do
-		[ -n "$n" ] || continue
-		[ -n "$first" ] || first="$n"
-		[ -z "$on1" ] && [ "$f" = 1 ] && on1="$n"
-	done <<ZSW_EOF
-$(_zsw_flags)
-ZSW_EOF
-	printf '%s' "${on1:-$first}"
-}
-
-# Применить стратегию: включить её (и её группу), остальные выключить.
-_zsw_apply() {
-	local name="$1" grp="" l on out i=0 g
-	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
-	mkdir -p "$ZSW_DIR" || return 1
-	_zsw_has "$name" || { printf '{"error":"%s"}\n' "$(esc "нет такой стратегии: $name")"; return 1; }
-
-	_zsw_groups > "$ZSW_DIR/groups.$$" 2>/dev/null
-	grp="$(awk -F'\t' -v N="$name" '$1 == N { print $2; exit }' "$ZSW_DIR/groups.$$" 2>/dev/null)"
-	l=""
-	while read -r g on; do
-		[ -n "$g" ] || continue
-		if [ "$g" = "$name" ]; then on=1
-		elif [ -n "$grp" ] && [ "$(awk -F'\t' -v N="$g" '$1 == N { print $2; exit }' "$ZSW_DIR/groups.$$" 2>/dev/null)" = "$grp" ]; then on=1
-		else on=0; fi
-		l="$l$g $on
-"
-	done <<ZSW_EOF
-$(_zsw_flags)
-ZSW_EOF
-	rm -f "$ZSW_DIR/groups.$$"
-
-	out="$(z2_strat_set "$l")"
-	case "$out" in
-		*'"error"'*) printf '%s\n' "$out"; return 1 ;;
-	esac
-
-	while [ "$i" -lt 8 ]; do _z2_run && break; sleep 1; i=$((i + 1)); done
-	mkdir -p "$ZSW_DIR"
-	printf '%s\n' "$name" > "$ZSW_CURF"
+function builtin(a) {
+	if (a ~ /^(fake_default_tls|fake_default_http|fake_default_quic|cloned_tls)$/) return 1
+	if (a ~ /^0x[0-9A-Fa-f]+$/) return 1
+	if (a ~ /^zero[0-9]*$/) return 1
 	return 0
 }
 
-# --------------------------------------------------------------- проверка
-
-_zsw_healthy() {
-	local need pct
-	[ "${ZSW_TOTAL:-0}" -gt 0 ] || return 1
-	pct="$(_zsw_get min_ok_percent 70)"
-	need=$(( (ZSW_TOTAL * pct + 99) / 100 ))
-	[ "$need" -lt 1 ] && need=1
-	[ "$ZSW_OK" -ge "$need" ]
+function blobsec(alias,   bare, file) {
+	bare = alias
+	sub(/^blob_/, "", bare)
+	file = (bare in ALIAS) ? ALIAS[bare] : bare
+	if (builtin(file)) return file
+	if (file !~ /\.bin$/) file = file ".bin"
+	BL[file] = 1
+	sub(/\.bin$/, "", file)
+	gsub(/[^A-Za-z0-9]/, "_", file)
+	return "blob_" file
 }
 
-_zsw_probe() {
-	local f to b ok=0 total=0 sum=0 u res code t ms
-	_zsw_seed
-	f="$(_zsw_get targets "")"
-	[ -n "$f" ] && [ -f "$f" ] || f="$ZSW_TGT"
-	ZSW_OK=0; ZSW_TOTAL=0; ZSW_MS=0
-	[ -f "$f" ] || return 1
-
-	to="$(_zsw_get timeout 8)"
-	b="$(_zsw_get range_bytes 262144)"
-	mkdir -p "$ZSW_DIR"
-	sed -n 's/^[[:space:]]*[A-Za-z0-9_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p' "$f" > "$ZSW_DIR/t.$$"
-
-	while IFS= read -r u; do
-		[ -n "$u" ] || continue
-		total=$((total + 1))
-		case "$u" in
-			PING:*)
-				ping -c 1 -W "$to" "${u#PING:}" >/dev/null 2>&1 && ok=$((ok + 1))
-				;;
-			*)
-				# качаем настоящие байты: заглушка DPI чаще рвёт поток, чем отдаёт 200
-				res="$(curl -sS -o /dev/null -r "0-$((b - 1))" --max-time "$to" \
-					--connect-timeout "$to" -w '%{http_code} %{time_total}' "$u" 2>/dev/null)"
-				code="${res%% *}"
-				case "$code" in 2??|3??) ok=$((ok + 1)) ;; esac
-				t="${res##* }"
-				ms="$(awk -v t="${t:-0}" 'BEGIN { printf "%d", t * 1000 }')"
-				sum=$((sum + ms))
-				;;
-		esac
-	done < "$ZSW_DIR/t.$$"
-	rm -f "$ZSW_DIR/t.$$"
-
-	ZSW_OK=$ok; ZSW_TOTAL=$total; ZSW_MS=$sum
-	[ "$total" -gt 0 ]
+function rewrite(t,   out, pre, alias, mid, val, key) {
+	out = ""
+	while (match(t, /blob=[A-Za-z0-9_]+/)) {
+		pre = substr(t, 1, RSTART - 1)
+		alias = substr(t, RSTART + 5, RLENGTH - 5)
+		t = substr(t, RSTART + RLENGTH)
+		out = out pre "blob=" blobsec(alias)
+	}
+	t = out t
+	out = ""
+	while (match(t, /(seqovl_pattern|pattern)=[A-Za-z0-9_]+/)) {
+		pre = substr(t, 1, RSTART - 1)
+		val = substr(t, RSTART, RLENGTH)
+		t = substr(t, RSTART + RLENGTH)
+		key = val
+		sub(/=.*/, "", key)
+		alias = val
+		sub(/^.*=/, "", alias)
+		if (alias in ALIAS) out = out pre key "=" blobsec(alias)
+		else out = out pre key "=" alias
+	}
+	return out t
 }
 
-# Интернет вообще жив? Иначе крутить стратегии бессмысленно.
-_zsw_base_ok() {
-	local h to
-	h="$(_zsw_get baseline 1.1.1.1)"
-	[ -n "$h" ] || return 0
-	to="$(_zsw_get timeout 8)"
-	ping -c 1 -W "$to" "$h" >/dev/null 2>&1 && return 0
-	curl -sS -o /dev/null --max-time "$to" --connect-timeout "$to" "https://$h" >/dev/null 2>&1
+function addord(map, list, n, v) {
+	if (v == "") return n
+	if (v in map) return n
+	map[v] = 1
+	list[++n] = v
+	return n
 }
 
-# -------------------------------------------------------------- состояние
-
-_zsw_fails() {
-	local v
-	v="$(sed -n 1p "$ZSW_STATEF" 2>/dev/null)"
-	case "$v" in ''|*[!0-9]*) v=0 ;; esac
-	printf '%s' "$v"
+function expand(b,   k, t, nm) {
+	for (k = 1; k <= cnt[b]; k++) {
+		t = tk[b, k]
+		if (t ~ /^--import=/) {
+			nm = substr(t, 10)
+			if ((nm in tpl) && !(nm in seen)) {
+				seen[nm] = 1
+				expand(tpl[nm])
+				delete seen[nm]
+			}
+		}
+	}
+	for (k = 1; k <= cnt[b]; k++) {
+		t = tk[b, k]
+		if (t !~ /^--import=/) emit[++ec] = t
+	}
 }
 
-_zsw_ts() {
-	local v
-	v="$(sed -n 2p "$ZSW_STATEF" 2>/dev/null)"
-	case "$v" in ''|*[!0-9]*) v=0 ;; esac
-	printf '%s' "$v"
+function proc(t, si,   v, a, k, i) {
+	if (t ~ /^--name=/) { NAME = substr(t, 8); return }
+	if (t ~ /^--filter-tcp=/) { PORT = substr(t, 14); PROTO["tcp"] = 1; return }
+	if (t ~ /^--filter-udp=/) { if (PORT == "") PORT = substr(t, 14); PROTO["udp"] = 1; return }
+	if (t ~ /^--filter-l7=/) {
+		v = substr(t, 13); k = split(v, a, ",")
+		for (i = 1; i <= k; i++) nL7 = addord(L7M, L7L, nL7, a[i])
+		return
+	}
+	if (t ~ /^--filter-l3=/) return
+	if (t ~ /^--hostlist=/) {
+		v = base(substr(t, 12))
+		if (v in LISTMAP) nHL = addord(HLM, HLL, nHL, LISTMAP[v])
+		else print si "\tSKIP\tнезнакомый список хостов: " v
+		return
+	}
+	if (t ~ /^--hostlist-exclude=/) {
+		v = base(substr(t, 20))
+		if (v in LISTMAP) nHX = addord(HXM, HXL, nHX, LISTMAP[v])
+		else print si "\tSKIP\tнезнакомый список исключений: " v
+		return
+	}
+	if (t ~ /^--ipset-exclude=/) {
+		v = base(substr(t, 17))
+		if (v in LISTMAP) nIPX = addord(IPXM, IPXL, nIPX, LISTMAP[v])
+		else print si "\tSKIP\tнезнакомый ipset исключений: " v
+		return
+	}
+	if (t ~ /^--ipset=/) {
+		print si "\tSKIP\tстратегии по IP не переносятся: " base(substr(t, 9))
+		IPBAD = 1
+		return
+	}
+	if (t ~ /^--template=/) return
+	if (t ~ /^--import=/) return
+	if (t ~ /^--blob=/) { BD[++nbd] = t; return }
+	if (t ~ /^--lua-init=/) { print si "\tSKIP\tтолько для Windows: " t; return }
+	if (t ~ /^(--wf-tcp|--wf-udp)/) return
+	if (t ~ /^%/) return
+	if (t ~ /blobs\.lua/) { print si "\tSKIP\tтолько для Windows: " t; return }
+	if (t ~ /wssize_compensate/) { print si "\tSKIP\tне поддержано ядром: " t; return }
+	SC[++nsc] = rewrite(t)
 }
 
-_zsw_state() {
-	mkdir -p "$ZSW_DIR"
-	printf '%s\n%s\n' "$1" "$(_zsw_ts)" > "$ZSW_STATEF"
+BEGIN {
+	ALIAS["ACTIVE_DISCORD"] = "ACTIVE_DISCORD_UDP.bin"
+	ALIAS["ACTIVE_GAME"] = "ACTIVE_GAME_UDP.bin"
+	ALIAS["quic_4pda"] = "quic_initial_4pda_to.bin"
+	ALIAS["quic_5ka"] = "quic_initial_5ka_ru.bin"
+	ALIAS["quic_lemana"] = "quic_initial_lemana_pro.bin"
+	ALIAS["quic_rutube"] = "quic_initial_rutube_ru.bin"
+	ALIAS["quic_steam_chat"] = "quic_initial_steam_chat_com.bin"
+	ALIAS["quic_steamcomm"] = "quic_initial_steamcommunity_com.bin"
+	ALIAS["quic_steamstatic"] = "quic_initial_steamstatic_com.bin"
+	ALIAS["quic_tencent"] = "quic_initial_tencent_com.bin"
+	ALIAS["quic_google"] = "quic_initial_www_google_com.bin"
+	ALIAS["quic_google2"] = "quic_initial_www_google_com_2.bin"
+	ALIAS["quic_google3"] = "quic_initial_www_google_com_3.bin"
+	ALIAS["stun"] = "stun.bin"
+	ALIAS["stun2"] = "stun2.bin"
+	ALIAS["tls_4pda"] = "tls_clienthello_4pda_to.bin"
+	ALIAS["tls_5ka"] = "tls_clienthello_5ka_ru.bin"
+	ALIAS["tls_awswaf"] = "tls_clienthello_awswaf_com.bin"
+	ALIAS["tls_onetrust"] = "tls_clienthello_max_ru.bin"
+	ALIAS["tls_sochi_park"] = "tls_clienthello_sochi_park.bin"
+	ALIAS["tls_steam_chat"] = "tls_clienthello_steam_chat_com.bin"
+	ALIAS["tls_steamstatic"] = "tls_clienthello_steamstatic_com.bin"
+	ALIAS["tls_teamspeak"] = "tls_clienthello_teamspeak_com.bin"
+	ALIAS["tls_google"] = "tls_clienthello_www_google_com.bin"
+	ALIAS["tls_google2"] = "tls_clienthello_www_google_com_2.bin"
+	ALIAS["tls_google3"] = "tls_clienthello_www_google_com_3.bin"
+	ALIAS["tls_sferum"] = "tls_clienthello_www_sferum_ru.bin"
+	ALIAS["live_tls"] = "cloned_tls"
+
+	LISTMAP["list-general.txt"] = "list_hosts_user"
+	LISTMAP["list-google.txt"] = "list_hosts_youtube"
+	LISTMAP["list-exclude.txt"] = "list_hosts_user_exclude"
+	LISTMAP["ipset-exclude.txt"] = "list_zapret_ip_exclude"
+	LISTMAP["ipset-all.txt"] = "list_zapret_ip_exclude"
+	LISTMAP["list-general-user.txt"] = "list_hosts_user"
+	LISTMAP["list-exclude-user.txt"] = "list_hosts_user_exclude"
+	LISTMAP["ipset-exclude-user.txt"] = "list_zapret_ip_exclude"
 }
 
-# --------------------------------------------------------------- команды
-
-zsw_status() {
-	local cur n f sep="" first=1 run=false
-	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
-	_zsw_seed
-	cur="$(_zsw_cur)"
-	_z2_run && run=true
-	printf '{"ok":true,"current":"%s","running":%s,"list":[' "$(esc "$cur")" "$run"
-	while read -r n f; do
-		[ -n "$n" ] || continue
-		[ "$first" = 1 ] && { sep=""; first=0; } || sep=","
-		printf '%s{"name":"%s","on":%s,"cur":%s}' "$sep" "$(esc "$n")" \
-			"$([ "$f" = 1 ] && echo true || echo false)" \
-			"$([ "$n" = "$cur" ] && echo true || echo false)"
-	done <<ZSW_EOF
-$(_zsw_flags)
-ZSW_EOF
-	printf '],"auto":{"on":%s,"interval":%s,"threshold":%s,"cooldown":%s,"mode":"%s"},"probe":{"ok":%s,"total":%s,"ms":%s,"min":%s},"fails":%s}\n' \
-		"$([ "$(_zsw_get on 0)" = 1 ] && echo true || echo false)" \
-		"$(_zsw_get interval 120)" "$(_zsw_get threshold 3)" "$(_zsw_get cooldown 600)" \
-		"$(esc "$(_zsw_get mode next)")" \
-		"$(_zsw_get last_ok 0)" "$(_zsw_get last_total 0)" "$(_zsw_get last_ms 0)" \
-		"$(_zsw_get min_ok_percent 70)" "$(_zsw_fails)"
+{
+	line = $0
+	gsub(/\r/, "", line)
+	sub(/[ \t]+$/, "", line)
+	if (line ~ /\^[ \t]*$/) {
+		pend = pend substr(line, 1, length(line) - 1) " "
+		next
+	}
+	line = pend line
+	pend = ""
+	if (line ~ /^[ \t]*$/) next
+	l = tolower(line)
+	if (l ~ /^@?echo([ \t:=(]|\.|$)/) next
+	if (l ~ /^(chcp|cd|call|set|exit|start|title|color|cls|pause)([ \t]|$)/) next
+	if (l ~ /^::/) next
+	if (l ~ /^rem([ \t]|$)/) next
+	all = all " " line
 }
 
-zsw_use() {
-	local name="$1" out
-	case "$name" in ''|*[!A-Za-z0-9_.-]*) printf '{"error":"неверное имя стратегии"}\n'; return 1 ;; esac
-	out="$(_zsw_apply "$name")" || { [ -n "$out" ] && printf '%s\n' "$out"; return 1; }
-	printf '{"ok":true,"current":"%s"}\n' "$(esc "$name")"
+END {
+	if (pend != "") all = all " " pend
+	nt = tokenize(all)
+	nb = 0
+	for (i = 1; i <= nt; i++) {
+		if (tok[i] == "--new") { nb++; cnt[nb] = 0; continue }
+		if (nb == 0) continue
+		tk[nb, ++cnt[nb]] = tok[i]
+	}
+	for (i = 1; i <= nb; i++) {
+		hn = 0; tn = ""
+		for (j = 1; j <= cnt[i]; j++) {
+			t = tk[i, j]
+			if (t ~ /^--name=/) hn = 1
+			if (t ~ /^--template=/) tn = substr(t, 12)
+		}
+		if (tn != "" && !hn) tpl[tn] = i
+		else if (hn) hasname[i] = 1
+	}
+	si = 0
+	for (i = 1; i <= nb; i++) {
+		if (!(i in hasname)) continue
+		split("", PROTO); split("", L7M); split("", HLM); split("", HXM)
+		split("", IPXM); split("", SC); split("", BD); split("", BL); split("", seen)
+		split("", L7L); split("", HLL); split("", HXL); split("", IPXL)
+		NAME = ""; PORT = ""; IPBAD = 0
+		nsc = 0; nbd = 0; ec = 0; nL7 = 0; nHL = 0; nHX = 0; nIPX = 0
+		si++
+		expand(i)
+		for (j = 1; j <= ec; j++) proc(emit[j], si)
+		if (PORT ~ /%/) { print si "\tSKIP\tпеременная в порте не раскрыта: " PORT; continue }
+		print si "\tNAME\t" NAME
+		if (IPBAD) { print si "\tBAD\t1"; continue }
+		print si "\tPORT\t" (PORT == "" ? "443" : PORT)
+		if ("tcp" in PROTO) print si "\tPROTO\t" "tcp"
+		if ("udp" in PROTO) print si "\tPROTO\t" "udp"
+		if (nL7 == 0 && ("tcp" in PROTO)) print si "\tL7\t" "tls"
+		for (k = 1; k <= nL7; k++) print si "\tL7\t" L7L[k]
+		for (k = 1; k <= nHL; k++) print si "\tHL\t" HLL[k]
+		for (k = 1; k <= nHX; k++) print si "\tHX\t" HXL[k]
+		for (k = 1; k <= nIPX; k++) print si "\tIPX\t" IPXL[k]
+		for (k = 1; k <= nbd; k++) print si "\tBD\t" BD[k]
+		for (k in BL) print si "\tBLOB\t" k
+		for (k = 1; k <= nsc; k++) print si "\tSC\t" SC[k]
+		print si "\tEND\t" nsc
+	}
+}'
+
+# Процентное кодирование имени файла: в именах Flowseal есть пробелы и скобки.
+_fs2_enc() {
+	printf '%s' "$1" | sed 's/ /%20/g; s/(/%28/g; s/)/%29/g'
 }
 
-zsw_next() {
-	local cur nxt="" first="" seen=0 out
-	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен"}\n'; return 1; }
-	cur="$(_zsw_cur)"
-	while read -r n f; do
-		[ -n "$n" ] || continue
-		[ -n "$first" ] || first="$n"
-		[ "$seen" = 1 ] && [ -z "$nxt" ] && nxt="$n"
-		[ "$n" = "$cur" ] && seen=1
-	done <<ZSW_EOF
-$(_zsw_flags)
-ZSW_EOF
-	[ -n "$nxt" ] || nxt="$first"
-	[ -n "$nxt" ] || { printf '{"error":"стратегий нет"}\n'; return 1; }
-	out="$(_zsw_apply "$nxt")" || { [ -n "$out" ] && printf '%s\n' "$out"; return 1; }
-	_zsw_state 0
-	printf '{"ok":true,"current":"%s","was":"%s"}\n' "$(esc "$nxt")" "$(esc "$cur")"
+# Разбор .bat в таблицу: индекс<TAB>ключ<TAB>значение.
+_fs2_parse() { awk "$FS2_AWK" "$1" 2>/dev/null; }
+
+_fs2_slug() {
+	printf '%s' "$1" | sed 's/[^A-Za-z0-9._-]/_/g'
 }
 
-zsw_probe() {
-	local cur h=false
-	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен"}\n'; return 1; }
-	_zsw_probe
-	_zsw_healthy && h=true
-	_zsw_put last_ok "$ZSW_OK"
-	_zsw_put last_total "$ZSW_TOTAL"
-	_zsw_put last_ms "$ZSW_MS"
-	cur="$(_zsw_cur)"
-	printf '{"ok":true,"healthy":%s,"current":"%s","probe":{"ok":%s,"total":%s,"ms":%s,"min":%s}}\n' \
-		"$h" "$(esc "$cur")" "$ZSW_OK" "$ZSW_TOTAL" "$ZSW_MS" "$(_zsw_get min_ok_percent 70)"
+_fs2_seed() {
+	mkdir -p "$FS2_BAT" || return 1
 }
 
-# Перебор всех стратегий со счётом OK — аналог utils/test zapret.ps1.
-# Идёт фоном (job), как остальные долгие операции панели.
-zsw_test() {
-	job_start zsw_test do_zsw_test
-}
-
-do_zsw_test() {
-	local cur s ok best="" bestok=-1 bestms=999999999 settle
-	cur="$(_zsw_cur)"
-	settle="$(_zsw_get settle 3)"
-	_zsw_names > "$ZSW_DIR/all.$$" || { echo '!! стратегий нет'; return 1; }
-	echo "==> Перебираем стратегии Zapret2: $(wc -l < "$ZSW_DIR/all.$$" | tr -d ' ')"
-	echo ""
-	while IFS= read -r s; do
-		[ -n "$s" ] || continue
-		printf '   %-44s ' "$s"
-		if ! _zsw_apply "$s" >/dev/null 2>&1; then
-			echo "не запустилась"
-			continue
-		fi
-		sleep "$settle"
-		_zsw_probe
-		ok="$ZSW_OK"
-		printf 'OK %2d/%-2d %6d ms\n' "$ok" "$ZSW_TOTAL" "$ZSW_MS"
-		if [ "$ok" -gt "$bestok" ]; then
-			bestok="$ok"; best="$s"; bestms="$ZSW_MS"
-		elif [ "$ok" -eq "$bestok" ] && [ "$ZSW_MS" -lt "$bestms" ]; then
-			best="$s"; bestms="$ZSW_MS"
-		fi
-	done < "$ZSW_DIR/all.$$"
-	rm -f "$ZSW_DIR/all.$$"
-	echo ""
-	echo "Best strategy: ${best:-(нет)} (OK ${bestok})"
-	# возвращаем то, что было до перебора — как test zapret.ps1 возвращает ipset
-	if [ -n "$cur" ] && [ "$cur" != "$best" ]; then
-		_zsw_apply "$cur" >/dev/null 2>&1 && echo "   · вернули $cur"
+# Список general*.bat: GitHub API, запасной jsDelivr, запасной встроенный.
+fs2_list() {
+	local tmp="$JOBS_DIR/fs2.tree.$$" now age n sep=""
+	_fs2_seed
+	now="$(date +%s)"
+	age=999999
+	if [ -s "$FS2_LIST" ]; then
+		age=$((now - $(date -r "$FS2_LIST" +%s 2>/dev/null || echo 0)))
 	fi
-	_zsw_put last_ok "$bestok"
-	_zsw_state 0
+	if [ "$age" -gt 86400 ]; then
+		if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$tmp" 25; then
+			sed -n 's/.*"path": *"\(general[^"]*\.bat\)".*/\1/p' "$tmp" | sort -u > "$FS2_LIST.new"
+			[ -s "$FS2_LIST.new" ] && mv -f "$FS2_LIST.new" "$FS2_LIST"
+			rm -f "$FS2_LIST.new"
+		elif _zm_fetch "https://data.jsdelivr.com/v1/package/gh/$FS2_REPO@$FS2_BRANCH" "$tmp" 25; then
+			sed -n 's/.*"name": *"\(general[^"]*\.bat\)".*/\1/p' "$tmp" | sort -u > "$FS2_LIST.new"
+			[ -s "$FS2_LIST.new" ] && mv -f "$FS2_LIST.new" "$FS2_LIST"
+			rm -f "$FS2_LIST.new"
+		fi
+		rm -f "$tmp"
+	fi
+	[ -s "$FS2_LIST" ] || printf '%s\n' "$FS2_ALIST" > "$FS2_LIST"
+	printf '{"ok":true,"last":{%s},"items":[' "$(_fs2_last_json)"
+	while IFS= read -r n; do
+		[ -n "$n" ] || continue
+		printf '%s{"path":"%s","name":"%s"}' "$sep" "$(esc "$n")" "$(esc "$(_fs2_short "$n")")"
+		sep=","
+	done < "$FS2_LIST"
+	printf ']}\n'
 }
 
-# Лучшая стратегия из всех — для режима mode=best.
-_zsw_best() {
-	local cur s ok best="" bestok=-1
-	cur="$(_zsw_cur)"
-	_zsw_names > "$ZSW_DIR/all.$$" || return 1
-	while IFS= read -r s; do
-		[ -n "$s" ] || continue
-		[ "$s" = "$cur" ] && continue
-		_zsw_apply "$s" >/dev/null 2>&1 || continue
-		sleep "$(_zsw_get settle 3)"
-		_zsw_probe
-		ok="$ZSW_OK"
-		echo "   · $s — $ok/$ZSW_TOTAL"
-		[ "$ok" -gt "$bestok" ] && { bestok="$ok"; best="$s"; }
-	done < "$ZSW_DIR/all.$$"
-	rm -f "$ZSW_DIR/all.$$"
-	if [ -n "$best" ]; then
-		_zsw_apply "$best" >/dev/null 2>&1
+_fs2_last_json() {
+	local p n
+	[ -s "$FS2_DIR/last" ] || { printf '"path":"","name":""'; return; }
+	p="$(sed -n 1p "$FS2_DIR/last" 2>/dev/null)"
+	n="$(sed -n 2p "$FS2_DIR/last" 2>/dev/null)"
+	printf '"path":"%s","name":"%s"' "$(esc "$p")" "$(esc "$n")"
+}
+
+_fs2_short() {
+	local n="$1"
+	n="${n#general}"
+	n="${n%.bat}"
+	n="$(printf '%s' "$n" | sed 's/^ *//; s/ *$//')"
+	printf '%s' "${n:-по умолчанию}"
+}
+
+# Скачиваем .bat в кэш; повторно не тянем.
+_fs2_get() {
+	local p="$1" f enc u
+	case "$p" in ''|*".."*) return 1 ;; esac
+	case "$p" in general*.bat) ;; *) return 1 ;; esac
+	_fs2_seed
+	f="$FS2_BAT/$(_fs2_slug "$p")"
+	if [ -s "$f" ] && grep -q -- '--name=' "$f" 2>/dev/null; then
+		printf '%s' "$f"
 		return 0
 	fi
-	[ -n "$cur" ] && _zsw_apply "$cur" >/dev/null 2>&1
+	enc="$(_fs2_enc "$p")"
+	for u in \
+		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/$enc" \
+		"$GH_RAW/$FS2_REPO/refs/heads/$FS2_BRANCH/$enc" \
+		"https://cdn.jsdelivr.net/gh/$FS2_REPO@$FS2_BRANCH/$enc"; do
+		rm -f "$f.zmdl"
+		if _zm_fetch "$u" "$f.zmdl" 30 && grep -q -- '--name=' "$f.zmdl" 2>/dev/null; then
+			mv -f "$f.zmdl" "$f"
+			printf '%s' "$f"
+			return 0
+		fi
+	done
+	rm -f "$f.zmdl"
+	FS2_ERR="${ZM_FETCH_ERR:-не скачался}"
 	return 1
 }
 
-# ------------------------------------------------------- авто-переключение
-
-_zsw_cron() {
-	local l="*/5 * * * * /opt/zapret-manager-luci/backend.sh zsw_watch >/dev/null 2>&1 $ZSW_CRON_TAG"
-	if [ "$1" = on ]; then
-		[ "$(grep -cF "$ZSW_CRON_TAG" "$CRON_FILE" 2>/dev/null)" = 1 ] &&
-			grep -qxF "$l" "$CRON_FILE" && return 0
-	else
-		grep -qF "$ZSW_CRON_TAG" "$CRON_FILE" 2>/dev/null || return 0
-	fi
-	sed -i "\\|$ZSW_CRON_TAG|d" "$CRON_FILE" 2>/dev/null
-	[ "$1" = on ] && echo "$l" >> "$CRON_FILE"
-	/etc/init.d/cron restart >/dev/null 2>&1
-	return 0
+# Блоки внутри файла: имя, порт, протоколы, фильтры, число строк скрипта.
+fs2_blocks() {
+	local f out n sep=""
+	f="$(_fs2_get "$1")" || { printf '{"error":"%s"}\n' "$(esc "файл не скачался: $FS2_ERR")"; return 1; }
+	out="$(_fs2_parse "$f")"
+	printf '{"ok":true,"file":"%s","items":[' "$(esc "$1")"
+	printf '%s\n' "$out" | awk -F'\t' '
+		function j(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+		$2 == "NAME" { idx = $1; name[idx] = $3; ord[++n] = idx }
+		$2 == "PORT" { port[idx] = $3 }
+		$2 == "PROTO" { proto[idx] = (proto[idx] == "" ? $3 : proto[idx] "," $3) }
+		$2 == "L7" { l7[idx] = (l7[idx] == "" ? $3 : l7[idx] "," $3) }
+		$2 == "HL" { hl[idx] = (hl[idx] == "" ? $3 : hl[idx] ", " $3) }
+		$2 == "END" { lines[idx] = $3 }
+		$2 == "SKIP" { skip[$1] = (skip[$1] == "" ? $3 : skip[$1] "; " $3) }
+		$2 == "BAD" { bad[$1] = 1 }
+		END {
+			for (i = 1; i <= n; i++) {
+				k = ord[i]
+				printf "%s{\"name\":\"%s\",\"port\":\"%s\",\"proto\":\"%s\",\"l7\":\"%s\",\"lists\":\"%s\",\"lines\":%s,\"skip\":\"%s\",\"bad\":%s}", (i > 1 ? "," : ""), j(name[k]), j(port[k]), j(proto[k]), j(l7[k]), j(hl[k]), (lines[k] == "" ? 0 : lines[k]), j(skip[k]), (bad[k] ? "true" : "false")
+			}
+		}'
+	printf ']}\n'
 }
 
-zsw_auto() {
-	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен"}\n'; return 1; }
-	case "$1" in
-		on)
-			_zsw_put on 1
-			_zsw_cron on
-			printf '{"ok":true,"on":true,"interval":%s,"threshold":%s}\n' \
-				"$(_zsw_get interval 120)" "$(_zsw_get threshold 3)" ;;
-		off)
-			_zsw_put on 0
-			_zsw_cron off
-			printf '{"ok":true,"on":false}\n' ;;
-		*)
-			printf '{"ok":true,"on":%s}\n' "$([ "$(_zsw_get on 0)" = 1 ] && echo true || echo false)" ;;
+_fs2_cur() {
+	[ -f "$Z2_CONF" ] || return 1
+	tr -d '\r' < "$Z2_CONF" | awk -F"'" '
+		/^config strategy / { if (n != "") print n, e; n = $2; e = 1; next }
+		/^config / { if (n != "") print n, e; n = ""; next }
+		/^[ \t]*option enabled / { if (n != "") e = ($2 == "1") }
+		END { if (n != "") print n, e }' | awk '$2 == "1" { print $1; exit }'
+}
+
+# Файл блоба тянем из bin/ того же репозитория.
+_fs2_dl_blob() {
+	local b="$1" u
+	mkdir -p "$FS2_FAKE" || return 1
+	[ -s "$FS2_FAKE/$b" ] && [ "$(wc -c < "$FS2_FAKE/$b")" -ge 64 ] && return 0
+	for u in \
+		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/bin/$b" \
+		"$GH_RAW/$FS2_REPO/refs/heads/$FS2_BRANCH/bin/$b" \
+		"https://cdn.jsdelivr.net/gh/$FS2_REPO@$FS2_BRANCH/bin/$b"; do
+		rm -f "$FS2_FAKE/$b.zmdl"
+		if _zm_fetch "$u" "$FS2_FAKE/$b.zmdl" 40 && [ "$(wc -c < "$FS2_FAKE/$b.zmdl")" -ge 64 ]; then
+			mv -f "$FS2_FAKE/$b.zmdl" "$FS2_FAKE/$b"
+			chmod 0644 "$FS2_FAKE/$b" 2>/dev/null
+			return 0
+		fi
+	done
+	rm -f "$FS2_FAKE/$b.zmdl"
+	return 1
+}
+
+# Секция blob добавляется перед первой стратегией — так её не заденет ни
+# пересборка списка стратегий, ни откат конфига.
+_fs2_add_blob() {
+	local sec="$1" p="$2" tmp="$Z2_CONF.zm-new"
+	tr -d '\r' < "$Z2_CONF" | awk -v S="$sec" -v P="$p" '
+		BEGIN { q = sprintf("%c", 39); done = 0 }
+		!done && /^config strategy / {
+			printf "config blob %s%s%s\n\toption path %s%s%s\n\toption enabled %s1%s\n\n", q, S, q, q, P, q, q, q
+			done = 1
+		}
+		{ print }
+		END {
+			if (!done)
+				printf "\nconfig blob %s%s%s\n\toption path %s%s%s\n\toption enabled %s1%s\n", q, S, q, q, P, q, q, q
+		}' > "$tmp" || { rm -f "$tmp"; return 1; }
+	_z2c_valid "$tmp" || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$Z2_CONF"
+}
+
+_fs2_blobs() {
+	local out="$1" idx="$2" f sec ok=1
+	for f in $(printf '%s\n' "$out" | awk -F'\t' -v I="$idx" '$1 == I && $2 == "BLOB" { print $3 }'); do
+		case "$f" in ''|*/*) continue ;; esac
+		sec="blob_$(printf '%s' "${f%.bin}" | sed 's/[^A-Za-z0-9]/_/g')"
+		grep -qxF "config blob '$sec'" "$Z2_CONF" && continue
+		if ! _fs2_dl_blob "$f"; then
+			echo "   !! блоб $f не скачался" >&2
+			ok=0
+			continue
+		fi
+		if _fs2_add_blob "$sec" "$FS2_FAKE/$f"; then
+			echo "   · добавлен блоб $sec" >&2
+		else
+			echo "   !! секция $sec не добавилась" >&2
+			ok=0
+		fi
+	done
+	[ "$ok" = 1 ]
+}
+
+fs2_apply() {
+	local target="$1" path="$2" want="$3" f out idx body tmp rc
+	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
+	case "$path" in general*.bat) ;; *) printf '{"error":"неверный файл Flowseal"}\n'; return 1 ;; esac
+	case "$want" in ''|*"'"*) printf '{"error":"неверное имя стратегии"}\n'; return 1 ;; esac
+
+	[ "$target" = current ] && target="$(_fs2_cur)"
+	case "$target" in ''|*[!A-Za-z0-9_.-]*) printf '{"error":"выберите блок Zapret2, который заменяем"}\n'; return 1 ;; esac
+	[ "$(tr -d '\r' < "$Z2_CONF" | grep -cxF "config strategy '$target'")" = 1 ] ||
+		{ printf '{"error":"%s"}\n' "$(esc "блок $target не найден в конфиге")"; return 1; }
+
+	f="$(_fs2_get "$path")" || { printf '{"error":"%s"}\n' "$(esc "файл не скачался: ${FS2_ERR:-неизвестно}")"; return 1; }
+	out="$(_fs2_parse "$f")"
+	[ -n "$out" ] || { printf '{"error":"файл не разобрался"}\n'; return 1; }
+
+	idx="$(printf '%s\n' "$out" | awk -F'\t' -v W="$want" '$2 == "NAME" && $3 == W { print $1; exit }')"
+	if [ -z "$idx" ]; then
+		printf '{"error":"%s"}\n' "$(esc "в файле нет стратегии «$want» — обновите список")"
+		return 1
+	fi
+	printf '%s\n' "$out" | awk -F'\t' -v I="$idx" '$1 == I && $2 == "BAD" { f = 1 } END { exit !f }' &&
+		{ printf '{"error":"%s"}\n' "$(esc "«$want» работает по общему ipset — такие стратегии в Zapret2 не переносятся")"; return 1; }
+
+	echo "==> Заменяем блок «$target» на «$want» из $path" >&2
+	_fs2_blobs "$out" "$idx" || { printf '{"error":"не все blob-файлы скачались — блок не тронут"}\n'; return 1; }
+
+	port="$(printf '%s\n' "$out" | awk -F'\t' -v I="$idx" '$1 == I && $2 == "PORT" { print $3; exit }')"
+	case "$port" in ''|*[!0-9,-]*) printf '{"error":"%s"}\n' "$(esc "порт «$port» не годится для Zapret2")"; return 1 ;; esac
+
+	tmp="$ZM_STATE_DIR/fs2.body.$$"
+	printf '%s\n' "$out" | awk -F'\t' -v I="$idx" -v Q="'" '
+		$1 == I && $2 == "PORT" { printf "\toption port %s%s%s\n", Q, $3, Q }
+		$1 == I && $2 == "PROTO" { printf "\tlist protocol %s%s%s\n", Q, $3, Q }
+		$1 == I && $2 == "L7" { printf "\tlist filter_l7 %s%s%s\n", Q, $3, Q }
+		$1 == I && $2 == "HL" { printf "\tlist hostlist %s%s%s\n", Q, $3, Q }
+		$1 == I && $2 == "HX" { printf "\tlist hostlist_exclude %s%s%s\n", Q, $3, Q }
+		$1 == I && $2 == "IPX" { printf "\tlist ipset_exclude %s%s%s\n", Q, $3, Q }
+		$1 == I && $2 == "SC" {
+			line = $3
+			gsub(/\047/, "", line)
+			sub(/\\+$/, "", line)
+			sc = sc line "\n"
+		}
+		END {
+			printf "\tlist filter_l3 %sipv4%s\n", Q, Q
+			if (sc != "") printf "\toption script %s%s%s\n", Q, substr(sc, 1, length(sc) - 1), Q
+		}' > "$tmp"
+	[ -s "$tmp" ] || { rm -f "$tmp"; printf '{"error":"блок собрался пустым"}\n'; return 1; }
+	if ! printf '%s\n' "$out" | awk -F'\t' -v I="$idx" '$1 == I && $2 == "SC" { f = 1 } END { exit !f }'; then
+		rm -f "$tmp"
+		printf '{"error":"%s"}\n' "$(esc "у «$want» после переноса не осталось ни одного аргумента — такой блок ставить нечем")"
+		return 1
+	fi
+
+	body="$(cat "$tmp")"
+	rm -f "$tmp"
+	rc=0
+	out="$(z2_strat_block_set "$target" "$body")" || rc=1
+	case "$out" in
+		*'"error"'*) printf '%s\n' "$out"; return 1 ;;
 	esac
-}
+	[ "$rc" = 0 ] || { printf '%s\n' "$out"; return 1; }
 
-# Сторож: раз в 5 минут. Молча выходит, если авто выключено.
-zsw_watch() {
-	local fails th now last mode
-	[ -f "$Z2_CONF" ] || return 0
-	[ "$(_zsw_get on 0)" = 1 ] || return 0
-	_zsw_seed
-
-	if ! mkdir "$ZSW_DIR/lock" 2>/dev/null; then
-		# снимаем залипший замок старше 10 минут
-		last="$(date -r "$ZSW_DIR/lock" +%s 2>/dev/null || echo 0)"
-		now="$(date +%s)"
-		[ "$last" -gt 0 ] && [ $((now - last)) -gt 600 ] && rmdir "$ZSW_DIR/lock" 2>/dev/null
-		return 0
-	fi
-	trap 'rmdir "$ZSW_DIR/lock" 2>/dev/null' EXIT INT TERM
-
-	_zsw_base_ok || { logger -t zapret-manager "Zapret2 сторож: интернета нет, пропуск"; return 0; }
-
-	th="$(_zsw_get threshold 3)"
-	if _zsw_probe && _zsw_healthy; then
-		[ "$(_zsw_fails)" != 0 ] && logger -t zapret-manager "Zapret2 сторож: восстановилось на $(_zsw_cur) ($ZSW_OK/$ZSW_TOTAL)"
-		_zsw_state 0
-		return 0
-	fi
-
-	fails=$(( $(_zsw_fails) + 1 ))
-	_zsw_state "$fails"
-	logger -t zapret-manager "Zapret2 сторож: $ZSW_OK/$ZSW_TOTAL на $(_zsw_cur) [$fails/$th]"
-	[ "$fails" -ge "$th" ] || return 0
-
-	now="$(date +%s)"
-	last="$(_zsw_ts)"
-	if [ "$last" -gt 0 ] && [ $((now - last)) -lt "$(_zsw_get cooldown 600)" ]; then
-		logger -t zapret-manager "Zapret2 сторож: пауза после переключения, ждём"
-		return 0
-	fi
-
-	mode="$(_zsw_get mode next)"
-	if [ "$mode" = best ]; then
-		logger -t zapret-manager "Zapret2 сторож: режим best — перебираем все"
-		_zsw_best >> "$ZSW_DIR/watch.log" 2>&1
-	else
-		zsw_next >/dev/null 2>&1
-	fi
-	_zsw_state 0
-	printf '0\n%s\n' "$now" > "$ZSW_STATEF"
-	logger -t zapret-manager "Zapret2 сторож: переключились на $(_zsw_cur)"
-	sleep "$(_zsw_get settle 3)"
-	_zsw_probe && _zsw_healthy &&
-		logger -t zapret-manager "Zapret2 сторож: после смены работает ($ZSW_OK/$ZSW_TOTAL)"
-	return 0
+	mkdir -p "$FS2_DIR"
+	printf '%s\n%s\n' "$path" "$want" > "$FS2_DIR/last"
+	printf '{"ok":true,"block":"%s","file":"%s","name":"%s"}\n' \
+		"$(esc "$target")" "$(esc "$path")" "$(esc "$want")"
 }
 ZM_INSTALLER_EOF
+
 cat > "$_zmi_st/mod/test.sh" << 'ZM_INSTALLER_EOF'
 _test_results_file() { echo "$TEST_DIR/results_$1.txt"; }
 
@@ -45026,14 +45126,11 @@ list_methods() {
 	json_add_object "z2_blob_check_result";          json_close_object
 	json_add_object "z2_strat_set";                   json_add_string "content" "string"; json_close_object
 	json_add_object "z2_strat_block_get";           json_add_string "name" "string"; json_close_object
-	json_add_object "zsw_status";                   json_close_object
-	json_add_object "zsw_probe";                    json_close_object
-	json_add_object "zsw_use";                      json_add_string "name" "string"; json_close_object
-	json_add_object "zsw_next";                     json_close_object
-	json_add_object "zsw_test";                     json_close_object
-	json_add_object "zsw_auto";                     json_add_string "mode" "string"; json_close_object
 	json_add_object "z2_strat_block_set";           json_add_string "name" "string"; json_add_string "content" "string"; json_close_object
 	json_add_object "z2_blob_set";                   json_add_string "content" "string"; json_close_object
+	json_add_object "fs2_list";                     json_close_object
+	json_add_object "fs2_blocks";                   json_add_string "path" "string"; json_close_object
+	json_add_object "fs2_apply";                    json_add_string "block" "string"; json_add_string "path" "string"; json_add_string "name" "string"; json_close_object
 	json_add_object "tg_status";                   json_close_object
 	json_add_object "tg_action";                   json_add_string "variant" "string"; json_add_string "action" "string"; json_close_object
 	json_add_object "tg_restart_all";              json_close_object
@@ -45239,12 +45336,9 @@ call_method() {
 		z2_strat_block_get)             json_get_var name name; "$BACKEND" z2_strat_block_get "$name" ;;
 		z2_strat_block_set)             json_get_var name name; json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_strat_block_set "$name" @stdin ;;
 		z2_blob_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_blob_set @stdin ;;
-		zsw_status)                    "$BACKEND" zsw_status ;;
-		zsw_probe)                     "$BACKEND" zsw_probe ;;
-		zsw_use)                       json_get_var name name; "$BACKEND" zsw_use "$name" ;;
-		zsw_next)                      "$BACKEND" zsw_next ;;
-		zsw_test)                      "$BACKEND" zsw_test ;;
-		zsw_auto)                      json_get_var mode mode; "$BACKEND" zsw_auto "$mode" ;;
+		fs2_list)                     "$BACKEND" fs2_list ;;
+		fs2_blocks)                   json_get_var path path; "$BACKEND" fs2_blocks "$path" ;;
+		fs2_apply)                    json_get_var block block; json_get_var path path; json_get_var name name; "$BACKEND" fs2_apply "$block" "$path" "$name" ;;
 		tg_status)                     "$BACKEND" tg_status ;;
 		tg_action)                     json_get_var variant variant; json_get_var action action; "$BACKEND" tg_action "$variant" "$action" ;;
 		tg_restart_all)                "$BACKEND" tg_restart_all ;;
@@ -45405,8 +45499,8 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"z2_conf_get",
 					"z2_strat_get",
 					"z2_blob_get",
-					"zsw_status",
-					"zsw_probe",
+					"fs2_list",
+					"fs2_blocks",
 					"zapret_ports_get",
 					"zapret_lists_status",
 					"zapret_list_get",
@@ -45469,10 +45563,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 				"zapret-manager": [
 					"zapret_action",
 					"zapret2_action",
-					"zsw_use",
-					"zsw_next",
-					"zsw_test",
-					"zsw_auto",
+					"fs2_apply",
 					"strategy_set_v",
 					"strategy_set_flowseal",
 					"strategy_set_youtube",
@@ -45854,12 +45945,9 @@ var callZ2ConfGet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_get',
 var callZ2ConfSet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_set', params: ['content'], expect: {} });
 var callZ2ConfRestore = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_restore', expect: {} });
 var callZ2StratGet = zmDeclare({ object: 'zapret-manager', method: 'z2_strat_get', expect: {} });
-var callZswStatus = zmDeclare({ object: 'zapret-manager', method: 'zsw_status', expect: {} });
-var callZswProbe = zmDeclare({ object: 'zapret-manager', method: 'zsw_probe', expect: {} });
-var callZswUse = zmDeclare({ object: 'zapret-manager', method: 'zsw_use', params: ['name'], expect: {} });
-var callZswNext = zmDeclare({ object: 'zapret-manager', method: 'zsw_next', expect: {} });
-var callZswTest = zmDeclare({ object: 'zapret-manager', method: 'zsw_test', expect: {} });
-var callZswAuto = zmDeclare({ object: 'zapret-manager', method: 'zsw_auto', params: ['mode'], expect: {} });
+var callFs2List = zmDeclare({ object: 'zapret-manager', method: 'fs2_list', expect: {} });
+var callFs2Blocks = zmDeclare({ object: 'zapret-manager', method: 'fs2_blocks', params: ['path'], expect: {} });
+var callFs2Apply = zmDeclare({ object: 'zapret-manager', method: 'fs2_apply', params: ['block', 'path', 'name'], expect: {} });
 var callZ2BlobGet = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_get', expect: {} });
 var callZ2BlobCheck = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_check', expect: {} });
 var callZ2BlobCheckResult = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_check_result', expect: {} });
@@ -48779,12 +48867,9 @@ return baseclass.extend({
 	z2ConfSet: bigText(callZ2ConfSet),
 	z2ConfRestore: callZ2ConfRestore,
 	z2StratGet: callZ2StratGet,
-	zswStatus: callZswStatus,
-	zswProbe: callZswProbe,
-	zswUse: callZswUse,
-	zswNext: callZswNext,
-	zswTest: callZswTest,
-	zswAuto: callZswAuto,
+	fs2List: callFs2List,
+	fs2Blocks: callFs2Blocks,
+	fs2Apply: callFs2Apply,
 	z2BlobGet: callZ2BlobGet,
 	z2BlobCheck: callZ2BlobCheck,
 	z2BlobCheckResult: callZ2BlobCheckResult,
@@ -61088,7 +61173,6 @@ function z2StratCard(view) {
 					zm.changed({ svc: 'zapret2' });
 					load(true);
 					if (view.z2EditorLoad) view.z2EditorLoad();
-					if (view.zswLoad) view.zswLoad();
 					if (view.z2BlobLoad) view.z2BlobLoad();
 					return true;
 				}, function() { fail(); return false; });
@@ -61134,7 +61218,6 @@ function z2StratCard(view) {
 					zm.changed({ svc: 'zapret2' });
 					load(true);
 					if (view.z2EditorLoad) view.z2EditorLoad();
-					if (view.zswLoad) view.zswLoad();
 					if (view.z2BlobLoad) view.z2BlobLoad();
 					return true;
 				}, function() { fail(); return false; });
@@ -61157,105 +61240,140 @@ function z2StratCard(view) {
 			return node;
 		}
 
-		function z2SwitchCard(view) {
-			var data = null, busy = false, probing = false;
-			var curEl = E('span', { 'class': 'zm-z2-count' });
+		function z2FlowsealCard(view) {
+			var files = [], blocks = [];
+			var fileSel = E('select', { 'class': 'cbi-input-select', 'style': 'max-width:100%' });
+			var blockSel = E('select', { 'class': 'cbi-input-select', 'style': 'max-width:100%' });
+			var targetSel = E('select', { 'class': 'cbi-input-select', 'style': 'max-width:100%' });
+			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Заменить блок');
+			var reloadB = E('button', { 'class': 'cbi-button', 'click': function() { loadFiles(); } }, 'Обновить список');
 			var note = E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' });
-			var listBox = E('div', { 'class': 'zm-z2-list' });
-			var nextB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { act('next'); } }, 'Следующая');
-			var probeB = E('button', { 'class': 'cbi-button', 'click': function() { act('probe'); } }, 'Проверить');
-			var testB = E('button', { 'class': 'cbi-button', 'click': function() { act('test'); } }, 'Перебрать все');
-			var autoB = E('button', { 'class': 'cbi-button', 'click': function() { act('auto'); } }, 'Авто: выкл');
+			var info = E('p', { 'class': 'zm-hint' });
+			var busy = false;
 
-			function say(t, bad) { note.textContent = t || ''; note.style.color = bad ? '#b00020' : ''; }
-			function sync() {
-				var on = !busy && !probing;
-				nextB.disabled = !on; probeB.disabled = !on; testB.disabled = !on; autoB.disabled = !on;
+			function say(t, bad) {
+				note.textContent = t || '';
+				note.style.color = bad ? '#b00020' : '';
 			}
-			function draw() {
-				listBox.innerHTML = '';
-				if (!data || !data.list || !data.list.length) {
-					listBox.appendChild(E('p', { 'class': 'zm-hint' }, 'Стратегий нет — импортируйте их в Zapret2.'));
-					curEl.textContent = '';
+
+			function opt(sel, value, label) {
+				var o = document.createElement('option');
+				o.value = value;
+				o.textContent = label;
+				sel.appendChild(o);
+			}
+
+			function pick(name) {
+				var got = null;
+				blocks.forEach(function(b) { if (b.name === name) got = b; });
+				return got;
+			}
+
+			function showInfo() {
+				var b = pick(blockSel.value);
+				if (!b) {
+					info.textContent = '';
 					return;
 				}
-				data.list.forEach(function(it, i) {
-					listBox.appendChild(E('div', { 'class': 'zm-z2-row' + (it.cur ? '' : ' zm-z2-off') + (it.on ? '' : ' zm-z2-dis') }, [
-						E('span', { 'class': 'zm-z2-num' }, String(i + 1)),
-						E('span', { 'class': 'zm-z2-name', 'title': it.name }, it.name),
-						E('span', { 'class': 'zm-z2-mv-box' }, [
-							it.cur ? E('span', { 'class': 'zm-badge' }, 'текущая')
-								: E('button', {
-									'class': 'cbi-button zm-z2-ed',
-									'click': function() {
-										if (busy || probing) return;
-										busy = true; sync(); say('Переключаем…');
-										zm.zswUse(it.name).then(function(res) {
-											busy = false; sync();
-											if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
-											say('Стратегия: ' + it.name);
-											zm.toast('Стратегия: ' + it.name, 'info');
-											zm.changed({ svc: 'zapret2' });
-											load(true);
-										}).catch(function() { busy = false; sync(); say('Роутер не ответил', true); });
-									}
-								}, 'Переключить')
-						])
-					]));
+				var t = 'порт ' + b.port + ', ' + (b.proto || 'tcp');
+				if (b.l7) t += ', L7: ' + b.l7;
+				if (b.lists) t += ', списки: ' + b.lists;
+				t += ', строк скрипта: ' + b.lines;
+				if (b.bad) t += '. Работает по общему ipset — такой блок не перенести.';
+				else if (b.skip) t += '. Пропущено: ' + b.skip;
+				info.textContent = t;
+			}
+
+			function loadTargets() {
+				return zm.z2StratGet().then(function(res) {
+					var items = (res && res.items) || [];
+					var cur = '';
+					items.forEach(function(it) { if (it.on && !cur) cur = it.name; });
+					targetSel.innerHTML = '';
+					opt(targetSel, 'current', 'текущая' + (cur ? ' — ' + cur : ''));
+					items.forEach(function(it) { opt(targetSel, it.name, it.name + (it.on ? '' : ' · выкл')); });
+				}).catch(function() {});
+			}
+
+			function loadBlocks(prefer) {
+				var p = fileSel.value;
+				blocks = [];
+				blockSel.innerHTML = '';
+				info.textContent = '';
+				if (!p) return;
+				say('Читаем ' + p + '…');
+				return zm.fs2Blocks(p).then(function(res) {
+					if (!res || res.error) {
+						say((res && res.error) || 'Роутер не ответил', true);
+						return;
+					}
+					blocks = res.items || [];
+					blocks.forEach(function(b) { opt(blockSel, b.name, b.name + (b.bad ? ' — не переносится' : '')); });
+					if (prefer && blocks.some(function(b) { return b.name === prefer; })) blockSel.value = prefer;
+					say(blocks.length ? 'Стратегий в файле: ' + blocks.length : 'В файле нет стратегий', !blocks.length);
+					showInfo();
+				}).catch(function() { say('Роутер не ответил', true); });
+			}
+
+			function loadFiles() {
+				say('Спрашиваем список файлов у GitHub…');
+				return zm.fs2List().then(function(res) {
+					if (!res || res.error) {
+						say((res && res.error) || 'Роутер не ответил', true);
+						return;
+					}
+					files = res.items || [];
+					fileSel.innerHTML = '';
+					files.forEach(function(f) { opt(fileSel, f.path, f.name); });
+					var last = res.last || {};
+					if (last.path && files.some(function(f) { return f.path === last.path; })) fileSel.value = last.path;
+					return loadBlocks(last.name);
+				}).catch(function() { say('Роутер не ответил', true); });
+			}
+
+			function apply() {
+				if (busy) return;
+				var p = fileSel.value, n = blockSel.value, t = targetSel.value;
+				if (!p || !n) { say('Выберите файл и стратегию', true); return; }
+				if (!t) { say('Выберите блок, который заменяем', true); return; }
+				var b = pick(n);
+				if (b && b.bad) { say('«' + n + '» работает по общему ipset — в Zapret2 её не перенести', true); return; }
+				busy = true;
+				applyB.disabled = true;
+				say('Скачиваем файл и пересобираем блок…');
+				zm.fs2Apply(t, p, n).then(function(res) {
+					busy = false;
+					applyB.disabled = false;
+					if (!res || res.error) {
+						say((res && res.error) || 'Роутер не ответил', true);
+						return;
+					}
+					say('Блок «' + res.block + '» теперь как «' + res.name + '» из ' + res.file + '. Имя и включённость блока остались прежними.');
+					zm.toast('Блок «' + res.block + '» заменён', 'info');
+					zm.changed({ svc: 'zapret2' });
+					if (view.z2StratLoad) view.z2StratLoad();
+					loadTargets();
+				}).catch(function() {
+					busy = false;
+					applyB.disabled = false;
+					say('Роутер не ответил', true);
 				});
-				curEl.textContent = 'Текущая: ' + (data.current || '—');
-				autoB.textContent = 'Авто: ' + ((data.auto && data.auto.on) ? 'вкл' : 'выкл');
 			}
-			function load(silent) {
-				return zm.zswStatus().then(function(res) {
-					if (!res || res.error) { if (!silent) say((res && res.error) || 'Роутер не ответил', true); return; }
-					data = res; draw(); sync();
-				}).catch(function() { if (!silent) say('Роутер не ответил', true); });
-			}
-			function act(kind) {
-				if (busy || probing) return;
-				if (kind === 'probe') {
-					probing = true; sync(); say('Проверяем цели…');
-					zm.zswProbe().then(function(res) {
-						probing = false; sync();
-						if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
-						say(res.healthy
-							? 'Проходит ' + res.probe.ok + ' из ' + res.probe.total + ' — стратегия работает'
-							: 'Проходит ' + res.probe.ok + ' из ' + res.probe.total + ' — стратегия не работает', !res.healthy);
-						load(true);
-					}).catch(function() { probing = false; sync(); say('Роутер не ответил', true); });
-					return;
-				}
-				if (kind === 'test') {
-					busy = true; sync(); say('Перебираем стратегии — смотрите журнал ниже');
-					zm.zswTest().then(function(res) {
-						if (!res || res.error) { busy = false; sync(); say((res && res.error) || 'Роутер не ответил', true); return; }
-						zm.pollJob('zsw_test', logEl, function(ok) {
-							busy = false; sync();
-							zm.toast(ok ? 'Перебор закончился' : 'Перебор закончился с ошибкой', ok ? 'info' : 'error');
-							load(true);
-						});
-					}).catch(function() { busy = false; sync(); say('Роутер не ответил', true); });
-					return;
-				}
-				busy = true; sync(); say('');
-				var call = kind === 'next'
-					? zm.zswNext()
-					: zm.zswAuto((data && data.auto && data.auto.on) ? 'off' : 'on');
-				call.then(function(res) {
-					busy = false; sync();
-					if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
-					load(true);
-				}).catch(function() { busy = false; sync(); say('Роутер не ответил', true); });
-			}
-			sync();
-			load(true);
-			view.zswLoad = function() { load(true); };
-			return E('div', { 'class': 'zm-card zm-z2-editor' }, [
-				E('div', { 'class': 'zm-z2-head' }, [ E('h3', {}, 'Смена стратегий'), curEl ]),
-				E('p', { 'class': 'zm-hint' }, 'Переключение по кругу в порядке списка выше — как альтернативы у Flowseal. «Авто» проверяет цели по расписанию и при провалах уходит на следующую стратегию.'),
-				listBox,
-				E('div', { 'class': 'zm-actions' }, [ nextB, probeB, testB, autoB ]),
+
+			fileSel.addEventListener('change', function() { loadBlocks(); });
+			blockSel.addEventListener('change', showInfo);
+
+			loadTargets();
+			loadFiles();
+
+			return E('div', { 'class': 'zm-card zm-z2-fs2' }, [
+				E('h3', {}, 'Стратегии Flowseal'),
+				E('p', { 'class': 'zm-hint' }, 'Берём general*.bat из Flowseal/zapret-discord-youtube и кладём его аргументы в выбранный блок Zapret2 вместо прежних. Имя блока, его включённость и место в списке не меняются — меняется только начинка.'),
+				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Файл'), fileSel ]),
+				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Стратегия'), blockSel ]),
+				info,
+				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Заменить блок'), targetSel ]),
+				E('div', { 'class': 'zm-actions' }, [ applyB, reloadB ]),
 				note
 			]);
 		}
@@ -61422,7 +61540,6 @@ function z2StratCard(view) {
 					zm.changed({ svc: 'zapret2' });
 					load(true);
 					if (view.z2EditorLoad) view.z2EditorLoad();
-					if (view.zswLoad) view.zswLoad();
 					return true;
 				}, function() { fail(); return false; });
 			}
@@ -61646,20 +61763,19 @@ function z2StratCard(view) {
 			if (d.zapret2 === 'installed') {
 				var z2Reopen = !view.z2Shown, z2Had = !!view.z2StratNode;
 				if (!view.z2StratNode) view.z2StratNode = z2StratCard(view);
+				if (!view.z2Fs2Node) view.z2Fs2Node = z2FlowsealCard(view);
 				if (!view.z2BlobNode) view.z2BlobNode = z2BlobCard(view);
-				if (!view.zswNode) view.zswNode = z2SwitchCard(view);
 				if (!view.z2ConfCard) view.z2ConfCard = z2ConfCard(view);
 				z2PanelBox.appendChild(view.z2StratNode);
+				z2PanelBox.appendChild(view.z2Fs2Node);
 				z2PanelBox.appendChild(view.z2BlobNode);
 				z2PanelBox.appendChild(view.z2ConfCard);
-				z2PanelBox.appendChild(view.zswNode);
 				z2PanelBox.style.display = '';
 				view.z2Shown = true;
 				if (z2Had && z2Reopen) {
 					if (view.z2StratLoad) view.z2StratLoad();
 					if (view.z2BlobLoad) view.z2BlobLoad();
 					if (view.z2EditorLoad) view.z2EditorLoad();
-					if (view.zswLoad) view.zswLoad();
 				}
 			} else {
 				view.z2Shown = false;
