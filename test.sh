@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.119
+# Version: 5.120
 ZM_VERSION_EOF
 set -e
 
@@ -25358,25 +25358,24 @@ E
 	fi
 
 	# переключатель «Пользовательский список» помним между установками:
-	# 1 — добавить list_hosts_user в Domain_TLS, 0 — убрать, файла нет — как в батнике
+	# 1 — добавить list_hosts_user в Domain_TLS, 0 или файла нет — убрать.
+	# по умолчанию список ВЫКЛЮЧЕН, даже если он есть в файле стратегии Flowseal
 	ulw="$(cat "$FS2_DIR/ulist" 2>/dev/null)"
-	case "$ulw" in
-		1|0)
-			if grep -q "^config strategy '$FS2_ULIST_SEC'" "$body" 2>/dev/null; then
-				ulm=off
-				[ "$ulw" = 1 ] && ulm=on
-				if _fs2_ulist_filter "$body" "$ulm" > "$body.u" 2>/dev/null && [ -s "$body.u" ]; then
-					mv -f "$body.u" "$body"
-					if [ "$ulm" = on ]; then
-						_fs2_log 66 "   ✓ $FS2_ULIST_SEC: добавлен $FS2_ULIST_LIST"
-					else
-						_fs2_log 66 "   ✓ $FS2_ULIST_SEC: убран $FS2_ULIST_LIST"
-					fi
-				fi
-				rm -f "$body.u"
+	ulm=off
+	if [ "$ulw" = 1 ]; then ulm=on; fi
+	if grep -q "^config strategy '$FS2_ULIST_SEC'" "$body" 2>/dev/null; then
+		if _fs2_ulist_filter "$body" "$ulm" > "$body.u" 2>/dev/null && [ -s "$body.u" ]; then
+			mv -f "$body.u" "$body"
+			if [ "$ulm" = on ]; then
+				_fs2_log 66 "   ✓ $FS2_ULIST_SEC: добавлен $FS2_ULIST_LIST"
+			elif [ "$ulw" = 0 ]; then
+				_fs2_log 66 "   ✓ $FS2_ULIST_SEC: убран $FS2_ULIST_LIST"
+			else
+				_fs2_log 66 "   · $FS2_ULIST_SEC: $FS2_ULIST_LIST не добавлен — по умолчанию выключен"
 			fi
-			;;
-	esac
+		fi
+		rm -f "$body.u"
+	fi
 	_fs2_log 70 "   ✓ стратегии записаны в /etc/config/zapret2"
 	FS2_RUN=false
 	rc=0
@@ -47954,6 +47953,8 @@ function logBar(logEl) {
 }
 
 function renderLog(logEl, text) {
+	// любой вывод сразу показываем: блок журнала больше не прячется
+	if (logEl && String(text || '').trim() !== '') logEl.classList.add('zm-show');
 	logEl.innerHTML = '';
 	var lines = (text || '').split('\n');
 	if (lines.some(function(l) { return l !== ''; })) logEl.appendChild(logBar(logEl));
@@ -62734,10 +62735,14 @@ function z2StratCard(view) {
 			var note = E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' });
 			drawUl();
 
-			// ---- вывод: стандартный блок скрипта (==> , ✓ , !), как в остальных карточках
-			var logEl = E('pre', { 'class': 'zm-log' });
+			// ---- вывод: стандартный блок скрипта (==> , ✓ , !), как в остальных карточках.
+			// zm-show стоит сразу: журнал виден всегда, даже до первого действия
+			var logEl = E('pre', { 'class': 'zm-log zm-show' });
 
-			function openOut() { logEl.innerHTML = ''; }
+			function openOut(what) {
+				logEl.classList.add('zm-show');
+				drawAll(['==> ' + (what || 'Работа') + '…', '   Подождите, это может занять до минуты.']);
+			}
 
 			function drawAll(lines) {
 				zm.renderLog(logEl, lines.join('\n'));
@@ -62817,17 +62822,18 @@ function z2StratCard(view) {
 
 			function drawList() {
 				listBox.innerHTML = '';
-				if (!items.length) return;
+				// в таблице только то, что реально встанет: блоки с причиной пропуска сюда не попадают
+				var vis = items.filter(function(b) { return !b.why; });
+				if (!vis.length) return;
 				var tb = E('table', { 'class': 'zm-fs2-table' });
 				var head = E('tr', {});
 				['Стратегия', 'Порты', 'Что встанет'].forEach(function(h) { head.appendChild(E('th', {}, h)); });
 				tb.appendChild(head);
-				items.forEach(function(b) {
-					var mark = b.why ? b.why : (b.game ? 'игровой блок' : 'ok');
-					tb.appendChild(E('tr', { 'class': b.why ? 'zm-fs2-off' : '' }, [
+				vis.forEach(function(b) {
+					tb.appendChild(E('tr', {}, [
 						E('td', {}, b.name),
 						E('td', { 'class': 'zm-fs2-mono' }, b.port + (b.proto ? ' ' + b.proto : '')),
-						E('td', { 'class': 'zm-hint' }, mark)
+						E('td', { 'class': 'zm-hint' }, b.game ? 'игровой блок' : 'ok')
 					]));
 				});
 				listBox.appendChild(tb);
@@ -62867,7 +62873,7 @@ function z2StratCard(view) {
 
 			function drawWill(res) {
 				var g = good();
-				listBox.style.display = items.length ? '' : 'none';
+				listBox.style.display = g.length ? '' : 'none';
 				willLine.textContent = items.length ? ('Встанет ' + g.length + ' из ' + items.length + ' блоков.') : '';
 				say('');
 				previewLog(res);
