@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.112
+# Version: 5.114
 ZM_VERSION_EOF
 set -e
 
@@ -1127,6 +1127,7 @@ fs2_replace() { _zmE zapret fs2 && fs2_replace "$@"; }
 fs2_default() { _zmE zapret fs2 && fs2_default "$@"; }
 fs2_bins() { _zmE zapret fs2 && fs2_bins "$@"; }
 fs2_job() { _zmE zapret fs2 && fs2_job "$@"; }
+fs2_check() { _zmE zapret fs2 && fs2_check "$@"; }
 z2_blob_set() { _zmL zapret && z2_blob_set "$@"; }
 do_str_refresh() { _zmL zapret && do_str_refresh "$@"; }
 str_refresh() { _zmL zapret && str_refresh "$@"; }
@@ -9809,6 +9810,7 @@ case "$cmd" in
 	fs2_default)                                   fs2_default ;;
 	fs2_bins)                                      fs2_bins ;;
 	fs2_job)                                       fs2_job ;;
+	fs2_check)                                     fs2_check ;;
 	z2_blob_set)                                    z2_blob_set "$1" ;;
 	strategy_list_v)            strategy_list_v ;;
 	strategy_set_v)              strategy_set_v "$1" ;;
@@ -23583,11 +23585,25 @@ FS2_GF_PORTS="1024-65535"
 FS2_OVRG="${FS2_OVRG:-}"
 FS2_OVRD="${FS2_OVRD:-}"
 
+# Какая lua-функция из какого файла. Так же выбирает конвертер F2N: по имени
+# desync-функции, а не только по --lua-init. Иначе блок с quic_upgrade без
+# объявленного lua-init уедет на роутер без своего lua и молча не сработает.
+FS2_LUAMAP="quic_upgrade|quic-upgrade.lua
+wssize_compensate|wssize-compensate.lua
+wssize_first_retry|wssize-retry.lua
+wssize_retry|wssize-retry.lua"
+
+# Файлы, которые уже лежат в пакете nfqws2 и подключаются им самим
+# (zapret2/init.d/openwrt/zapret2: LUAOPT=--lua-init=@.../{zapret-lib,zapret-antidpi,zapret-auto}.lua).
+# blobs.lua не переносим: его работу делают секции blob.
+
 # Роли списков: файл Flowseal -> роль -> секция uci и файл на роутере.
+# Списки доменов роутера — ровно те четыре, что заведены в Zapret2.
+# Других не создаём: имена секций и пути должны совпадать с панелью один в один.
 FS2_ROLES="user|list_hosts_user|zapret_hosts_user.txt
-exclude|list_hosts_user_exclude|zapret_hosts_user_exclude.txt
+user_exclude|list_hosts_user_exclude|zapret_hosts_user_exclude.txt
 youtube|list_hosts_youtube|zapret_hosts_youtube.txt
-ipex|list_zapret_ip_exclude|zapret-ip-exclude.txt"
+discord|list_hosts_discord|zapret_hosts_discord.txt"
 
 # Эти lua-файлы не переносим: blobs.lua заменяется секциями blob, а
 # zapret-lib/zapret-antidpi уже лежат в пакете nfqws2 на роутере.
@@ -23654,9 +23670,8 @@ function base(v,   x) {
 function role(v,   f) {
 	f = base(v)
 	if (f == "list-general.txt" || f == "list-general-user.txt") return "user"
-	if (f == "list-exclude.txt" || f == "list-exclude-user.txt") return "exclude"
+	if (f == "list-exclude.txt" || f == "list-exclude-user.txt") return "user_exclude"
 	if (f == "list-google.txt" || f == "list-youtube.txt") return "youtube"
-	if (f == "ipset-exclude.txt" || f == "ipset-exclude-user.txt") return "ipex"
 	if (f == "list-discord.txt") return "discord"
 	return ""
 }
@@ -23711,12 +23726,52 @@ function rewrite(t,   out, pre, alias, key, val, sec) {
 		alias = val
 		sub(/^.*=/, "", alias)
 		sub(/\.bin$/, "", alias)
-		if ((alias in BLFILE) || alias ~ /^(quic_|tls_|stun|ACTIVE_|blob_)/)
+		if ((alias in BLFILE) || (alias in INLINE) || alias ~ /^(quic_|tls_|stun|ACTIVE_|blob_)/)
 			out = out pre key "=" blobsec(alias)
 		else
 			out = out pre key "=" alias
 	}
 	return out t
+}
+
+# Символ -> два hex-разряда (печатаемый ASCII).
+function ch2hex(s,   i, out) {
+	out = ""
+	for (i = 1; i <= length(s); i++) {
+		c = substr(s, i, 1)
+		if (c in HEX) out = out HEX[c]
+		else if (c == "\n") out = out "0a"
+		else return ""
+	}
+	return out
+}
+
+# Инлайновый lua вида zero256=string.rep(string.char(0),256) -> hex-содержимое.
+function expr2hex(ex,   inner, pos, arg, cnt, unit, out, i, n) {
+	if (ex ~ /^string\.rep\(/) {
+		inner = substr(ex, 12)
+		sub(/\)$/, "", inner)
+		pos = 0
+		for (i = length(inner); i > 0; i--) if (substr(inner, i, 1) == ",") { pos = i; break }
+		if (pos == 0) return ""
+		arg = substr(inner, 1, pos - 1)
+		cnt = substr(inner, pos + 1) + 0
+		gsub(/^[ \t]+|[ \t]+$/, "", arg)
+		if (arg ~ /^string\.char\([0-9]+\)$/) {
+			n = arg
+			gsub(/[^0-9]/, "", n)
+			unit = sprintf("%02x", n + 0)
+		} else if (arg ~ /^".*"$/) {
+			unit = ch2hex(substr(arg, 2, length(arg) - 2))
+		} else return ""
+	} else if (ex ~ /^".*"$/) {
+		unit = ch2hex(substr(ex, 2, length(ex) - 2))
+		cnt = 1
+	} else return ""
+	if (unit == "" || cnt <= 0 || cnt > 8192) return ""
+	out = ""
+	for (i = 0; i < cnt; i++) out = out unit
+	return out
 }
 
 function addord(map, list, n, v) {
@@ -23728,19 +23783,21 @@ function addord(map, list, n, v) {
 }
 
 # --import=ИМЯ подставляет профиль-шаблон на место своего вызова.
-function expand(b,   k, t, nm) {
-	for (k = 1; k <= cnt[b]; k++) {
+# st — с какого токена начинать: у шаблона всё, что стоит ДО --template=ИМЯ,
+# относится к общим аргументам запуска, а не к блоку.
+function expand(b, st,   k, t, nm) {
+	for (k = st; k <= cnt[b]; k++) {
 		t = tk[b, k]
 		if (t ~ /^--import=/) {
 			nm = substr(t, 10)
 			if ((nm in tpl) && !(nm in seen)) {
 				seen[nm] = 1
-				expand(tpl[nm])
+				expand(tpl[nm], tploff[nm])
 				delete seen[nm]
 			}
 		}
 	}
-	for (k = 1; k <= cnt[b]; k++) {
+	for (k = st; k <= cnt[b]; k++) {
 		t = tk[b, k]
 		if (t !~ /^--/) continue
 		if (t ~ /^--(import|template|wf-tcp|wf-udp)=/) continue
@@ -23749,6 +23806,7 @@ function expand(b,   k, t, nm) {
 }
 
 function proc(t, si,   v, a, k, i, r, nm, val) {
+	if (t !~ /^--/) return
 	if (t ~ /^--name=/) { NAME = substr(t, 8); gsub(/"/, "", NAME); return }
 	if (t ~ /^--filter-tcp=/) {
 		v = substr(t, 14)
@@ -23779,14 +23837,21 @@ function proc(t, si,   v, a, k, i, r, nm, val) {
 	if (t ~ /^--payload=/) { PAY = substr(t, 11); SC[++nsc] = t; return }
 	if (t ~ /^--out-range=/ || t ~ /^--in-range=/) { SC[++nsc] = t; return }
 	if (t ~ /^--filter-l3=/) return
+	if (t ~ /^--hostlist-exclude-domains=/) {
+		v = substr(t, 28)
+		gsub(/"/, "", v)
+		if (v != "") print si "\tDOMX\t" v
+		return
+	}
 	if (t ~ /^--hostlist-domains=/) {
-		print si "\tNOTE\tдомены в строке отброшены: " substr(t, 20)
+		v = substr(t, 20)
+		gsub(/"/, "", v)
+		if (v != "") print si "\tDOM\t" v
 		return
 	}
 	if (t ~ /^--hostlist-exclude=/) {
 		r = role(substr(t, 20))
 		if (r != "") nHX = addord(HXM, HXL, nHX, r)
-		else print si "\tSKIP\tнезнакомый список исключений: " base(substr(t, 20))
 		return
 	}
 	if (t ~ /^--hostlist=/) {
@@ -23798,11 +23863,11 @@ function proc(t, si,   v, a, k, i, r, nm, val) {
 	if (t ~ /^--ipset-exclude=/) {
 		r = role(substr(t, 17))
 		if (r != "") nIPX = addord(IPXM, IPXL, nIPX, r)
-		else print si "\tSKIP\tнезнакомый ipset исключений: " base(substr(t, 17))
 		return
 	}
 	if (t ~ /^--ipset=/) {
-		print si "\tNOTE\tобщий ipset отброшен — блок работает по портам"
+		v = base(substr(t, 9))
+		if (v != "") print si "\tIPSET\t" v
 		return
 	}
 	# --blob=ИМЯ:0xДАННЫЕ — блоб, объявленный прямо в батнике
@@ -23817,6 +23882,12 @@ function proc(t, si,   v, a, k, i, r, nm, val) {
 		}
 		return
 	}
+	if (t ~ /^--lua-desync=/) {
+		v = substr(t, 14)
+		fn = v
+		sub(/:.*/, "", fn)
+		if (fn in LUAFN) print si "\tLUA\t" LUAFN[fn]
+	}
 	if (t ~ /^--lua-init=@/) {
 		v = base(substr(t, 13))
 		if (v == "") return
@@ -23826,6 +23897,18 @@ function proc(t, si,   v, a, k, i, r, nm, val) {
 	}
 	if (t ~ /^--lua-init=/) {
 		v = substr(t, 12)
+		if (v ~ /^[A-Za-z0-9_]+=/) {
+			nm = v
+			sub(/=.*/, "", nm)
+			ex = v
+			sub(/^[^=]*=/, "", ex)
+			hx = expr2hex(ex)
+			if (hx != "") {
+				# имя -> настоящий блоб, как --blob=ИМЯ:0x...
+				if (nm != "") print si "\tINLBLOB\t" nm "\t0x" hx
+				return
+			}
+		}
 		if (v != "") print si "\tLUACODE\t" v
 		return
 	}
@@ -23843,8 +23926,16 @@ BEGIN {
 	GFU = ENVIRON["FS2_GF_UDP"]
 	GF = ENVIRON["FS2_GF"]
 	SKIPLUA = ENVIRON["FS2_LUASKIP"]
+	for (hc = 32; hc <= 126; hc++) HEX[sprintf("%c", hc)] = sprintf("%02x", hc)
 	OVRG = ENVIRON["FS2_OVRG"]
 	OVRD = ENVIRON["FS2_OVRD"]
+	lm = ENVIRON["FS2_LUAMAP"]
+	n = split(lm, la, "\n")
+	for (i = 1; i <= n; i++) {
+		if (la[i] == "") continue
+		split(la[i], lb, "|")
+		if (lb[1] != "" && lb[2] != "") LUAFN[lb[1]] = lb[2]
+	}
 	m = ENVIRON["FS2_BLMAP"]
 	if (m != "") {
 		while ((getline l < m) > 0) {
@@ -23891,7 +23982,7 @@ BEGIN {
 
 	l = tolower(line)
 	if (l ~ /^@?echo([ \t:=(]|\.|$)/) next
-	if (l ~ /^(chcp|cd|call|set|exit|start|title|color|cls|pause)([ \t]|$)/) next
+	if (l ~ /^(chcp|cd|call|set|exit|start|title|color|cls|pause)([ \t]|$)/ && l !~ /--/) next
 	if (l ~ /^::/) next
 	if (l ~ /^rem([ \t]|$)/) next
 	all = all " " line
@@ -23912,13 +24003,67 @@ END {
 	# профили-шаблоны (--template=ИМЯ без --name)
 	for (i = 1; i <= nb; i++) {
 		hn = 0; tn = ""
+		toff = 1
 		for (j = 1; j <= cnt[i]; j++) {
 			t = tk[i, j]
 			if (t ~ /^--name=/) hn = 1
-			if (t ~ /^--template=/) tn = substr(t, 12)
+			if (t ~ /^--template=/) { tn = substr(t, 12); toff = j + 1 }
 		}
-		if (tn != "" && !hn) tpl[tn] = i
+		if (tn != "" && !hn) { tpl[tn] = i; tploff[tn] = toff; istpl[i] = 1 }
 		else if (hn) hasname[i] = 1
+	}
+
+	# Общие аргументы запуска: всё, что стоит до первого --template=ИМЯ.
+	# Именно здесь лежат --blob=ИМЯ:0x... и --lua-init, они действуют на весь запуск.
+	for (b = 1; b <= nb; b++) {
+		if (b in hasname) continue
+		for (k = 1; k <= cnt[b]; k++) {
+			t = tk[b, k]
+			if (t ~ /^--template=/) break
+			if (t ~ /^--blob=/) {
+				v = substr(t, 8)
+				if (index(v, ":")) {
+					nm = v; sub(/:.*/, "", nm)
+					val = v; sub(/^[^:]*:/, "", val)
+					if (nm != "" && val != "") print 0 "\tINLBLOB\t" nm "\t" val
+				}
+				continue
+			}
+			if (t ~ /^--lua-init=@/) {
+				v = base(substr(t, 13))
+				if (v != "" && !index(SKIPLUA, " " v " ")) print 0 "\tLUA\t" v
+				continue
+			}
+			if (t ~ /^--lua-init=/) {
+				v = substr(t, 12)
+				gsub(/"/, "", v)
+				if (v ~ /^[A-Za-z0-9_]+=/) {
+					nm = v; sub(/=.*/, "", nm)
+					ex = v; sub(/^[^=]*=/, "", ex)
+					hx = expr2hex(ex)
+					if (hx != "") { print 0 "\tINLBLOB\t" nm "\t0x" hx; continue }
+				}
+				if (v != "") print 0 "\tLUACODE\t" v
+				continue
+			}
+			if (t ~ /^--/ && t !~ /^--(wf-tcp|wf-udp|wf-icmp|wf-ip|template|import|ipcache)=/)
+				print 0 "\tNOTE\tобщий аргумент не переносится: " t
+		}
+	}
+
+	# что объявлено прямо в батнике: --blob=ИМЯ:0x... и --lua-init=ИМЯ=...
+	for (b = 1; b <= nb; b++) {
+		for (k = 1; k <= cnt[b]; k++) {
+			t = tk[b, k]
+			if (t ~ /^--blob=/) {
+				v = substr(t, 8)
+				if (index(v, ":")) { nm = v; sub(/:.*/, "", nm); if (nm != "") INLINE[nm] = 1 }
+			} else if (t ~ /^--lua-init=/ && t !~ /^--lua-init=@/) {
+				v = substr(t, 12)
+				gsub(/"/, "", v)
+				if (v ~ /^[A-Za-z0-9_]+=/) { nm = v; sub(/=.*/, "", nm); if (nm != "") INLINE[nm] = 1 }
+			}
+		}
 	}
 
 	si = 0
@@ -23930,7 +24075,7 @@ END {
 		NAME = ""; PORT = ""; PAY = ""; GAME = 0; GAMEOFF = 0
 		nsc = 0; ec = 0; nL7 = 0; nHL = 0; nHX = 0; nIPX = 0
 		si++
-		expand(i)
+		expand(i, 1)
 		for (j = 1; j <= ec; j++) proc(emit[j], si)
 		print si "\tNAME\t" NAME
 		if (GAME) print si "\tGAME\t1"
@@ -24018,6 +24163,16 @@ _fs2_add_list() {
 	mv -f "$tmp" "$Z2_CONF"
 }
 
+# Секция есть?
+_fs2_sec_exists() { grep -qxF "config list '$1'" "$Z2_CONF" 2>/dev/null; }
+
+# Заводит секцию списка с указанным путём, если её ещё нет.
+_fs2_ensure_list_sec() {
+	local sec="$1" f="$2"
+	_fs2_sec_exists "$sec" || _fs2_add_list "$sec" "$f" || return 1
+	printf '%s' "$sec"
+}
+
 _fs2_ensure_list() {
 	local role="$1" want_sec want_file cur
 	want_sec="$(_fs2_role_sec "$role")"
@@ -24035,18 +24190,32 @@ $want_sec	$FS2_IPSET/$want_file"
 }
 
 _fs2_list_file() {
-	local role="$1" src f
+	local role="$1" src ex f t
 	case "$role" in
-		user) src="list-general.txt"; f="$FS2_IPSET/zapret_hosts_user.txt" ;;
-		exclude) src="list-exclude.txt"; f="$FS2_IPSET/zapret_hosts_user_exclude.txt" ;;
-		youtube) src="list-google.txt"; f="$FS2_IPSET/zapret_hosts_youtube.txt" ;;
+		user) src="list-general.txt"; ex="list-general-user.txt"; f="$FS2_IPSET/zapret_hosts_user.txt" ;;
+		user_exclude) src="list-exclude.txt"; ex="list-exclude-user.txt"; f="$FS2_IPSET/zapret_hosts_user_exclude.txt" ;;
+		youtube) src="list-google.txt"; ex=""; f="$FS2_IPSET/zapret_hosts_youtube.txt" ;;
+		discord) src="list-discord.txt"; ex=""; f="$FS2_IPSET/zapret_hosts_discord.txt" ;;
 		*) return 0 ;;
 	esac
-	[ -s "$f" ] && return 0
-	mkdir -p "$FS2_IPSET" 2>/dev/null
-	_zm_fetch "$FS2_ALISTS/$src" "$f.zmdl" 25 && mv -f "$f.zmdl" "$f" 2>/dev/null
-	rm -f "$f.zmdl" 2>/dev/null
-	[ -f "$f" ] || : > "$f" 2>/dev/null
+	[ -f "$f" ] || {
+		mkdir -p "$FS2_IPSET" 2>/dev/null
+		_zm_fetch "$FS2_ALISTS/$src" "$f.zmdl" 25 && mv -f "$f.zmdl" "$f" 2>/dev/null
+		rm -f "$f.zmdl" 2>/dev/null
+		[ -f "$f" ] || : > "$f" 2>/dev/null
+	}
+	# У Flowseal часть доменов лежит во втором файле (*-user.txt).
+	# На роутере список один, поэтому дописываем недостающее.
+	if [ -n "$ex" ] && [ -s "$f" ]; then
+		t="$f.zmex"
+		if _zm_fetch "$FS2_ALISTS/$ex" "$t" 20; then
+			grep -v '^[[:space:]]*#' "$t" 2>/dev/null | grep -v '^[[:space:]]*$' |
+				grep -vxF -f "$f" > "$t.new" 2>/dev/null || true
+			[ -s "$t.new" ] && cat "$t.new" >> "$f"
+			rm -f "$t.new"
+		fi
+		rm -f "$t"
+	fi
 	return 0
 }
 
@@ -24191,13 +24360,16 @@ _fs2_blob_path() {
 		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/bin/$b" \
 		"$GH_RAW/$FS2_REPO/refs/heads/$FS2_BRANCH/bin/$b" \
 		"https://cdn.jsdelivr.net/gh/$FS2_REPO@$FS2_BRANCH/bin/$b"; do
-		rm -f "$f.zmdl"
-		if _zm_fetch "$u" "$f.zmdl" 40 && [ "$(wc -c < "$f.zmdl" 2>/dev/null)" -ge 1 ]; then
-			mv -f "$f.zmdl" "$f"
-			chmod 0644 "$f" 2>/dev/null
-			printf '%s' "$f"
-			return 0
-		fi
+		for try in 1 2; do
+			rm -f "$f.zmdl"
+			if _zm_fetch "$u" "$f.zmdl" 40 && [ "$(wc -c < "$f.zmdl" 2>/dev/null)" -ge 1 ]; then
+				mv -f "$f.zmdl" "$f"
+				chmod 0644 "$f" 2>/dev/null
+				printf '%s' "$f"
+				return 0
+			fi
+			sleep 1
+		done
 	done
 	rm -f "$f.zmdl" 2>/dev/null
 	return 1
@@ -24266,8 +24438,10 @@ _fs2_del_sec() {
 
 # Убираем только свои секции: те, чей path ведёт в наш каталог.
 _fs2_prune() {
-	local kind="$1" dir="$2" keep="$3" sec tmp="$ZM_STATE_DIR/fs2.pr.$$"
-	tr -d '\r' < "$Z2_CONF" | awk -v K="$kind" -v D="$dir/" -v L="$keep" '
+	# mode = "prefix" — считать $2 началом пути файла, а не каталогом
+	local kind="$1" dir="$2" keep="$3" mode="$4" sec tmp="$ZM_STATE_DIR/fs2.pr.$$"
+	[ "$mode" = "prefix" ] || dir="$dir/"
+	tr -d '\r' < "$Z2_CONF" | awk -v K="$kind" -v D="$dir" -v L="$keep" '
 		function q(s) { gsub(/\047/, "", s); gsub(/"/, "", s); return s }
 		BEGIN {
 			while (L != "" && (getline l < L) > 0) keep[l] = 1
@@ -24299,13 +24473,16 @@ _fs2_lua_fetch() {
 		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/lua/$name" \
 		"$GH_RAW/$FS2_REPO/refs/heads/$FS2_BRANCH/lua/$name" \
 		"https://cdn.jsdelivr.net/gh/$FS2_REPO@$FS2_BRANCH/lua/$name"; do
-		rm -f "$f.zmdl"
-		if _zm_fetch "$u" "$f.zmdl" 30 && grep -q 'function' "$f.zmdl" 2>/dev/null; then
-			mv -f "$f.zmdl" "$f"
-			chmod 0644 "$f" 2>/dev/null
-			FS2_LUA_HIT="$f"
-			return 0
-		fi
+		for try in 1 2; do
+			rm -f "$f.zmdl"
+			if _zm_fetch "$u" "$f.zmdl" 30 && grep -q 'function' "$f.zmdl" 2>/dev/null; then
+				mv -f "$f.zmdl" "$f"
+				chmod 0644 "$f" 2>/dev/null
+				FS2_LUA_HIT="$f"
+				return 0
+			fi
+			sleep 1
+		done
 	done
 	rm -f "$f.zmdl" 2>/dev/null
 	return 1
@@ -24433,6 +24610,135 @@ fs2_bins() {
 	printf ']}\n'
 }
 
+# ------------------------------------------------------------- проверка
+# Разбор конфига: blob / luascript / какие функции desync реально используются.
+# Секции списков, которые заводили прошлые версии модуля. На роутере
+# списков ровно четыре, поэтому лишние убираем вместе с их файлами.
+_fs2_drop_legacy() {
+	local secs
+	secs="$(tr -d '\r' < "$Z2_CONF" 2>/dev/null | sed -n "s/^config list '\(.*\)'$/\1/p" |
+		grep -E '^(list_hosts_user_own|list_hosts_user_exclude_own|list_zapret_ip_exclude_own|list_ipset_all|list_hosts_dom_[0-9]+|list_hosts_domx_[0-9]+)$')"
+	[ -n "$secs" ] || return 0
+	while IFS= read -r sec; do
+		[ -n "$sec" ] || continue
+		_fs2_del_sec list "$sec"
+	done <<E
+$secs
+E
+	rm -f "$FS2_IPSET"/zapret_hosts_dom_*.txt "$FS2_IPSET"/zapret_hosts_domx_*.txt 2>/dev/null
+	rm -f "$FS2_IPSET"/zapret_hosts_user_own.txt "$FS2_IPSET"/zapret_hosts_user_exclude_own.txt 2>/dev/null
+	return 0
+}
+
+_fs2_scan() {
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" '
+		function flush() {
+			if (kind == "blob") { b++; bn[b] = nm; bp[b] = pth; be[b] = en }
+			else if (kind == "lua") { l++; ln[l] = nm; lp[l] = pth; le[l] = en }
+		}
+		/^config / {
+			flush(); kind = ""; nm = ""; pth = ""; en = 0
+			if ($0 ~ /^config blob /) { kind = "blob"; nm = $2 }
+			else if ($0 ~ /^config luascript /) { kind = "lua"; nm = $2 }
+			else if ($0 ~ /^config strategy /) { kind = "s"; ns++ }
+			next
+		}
+		kind != "" && /^[ \t]*option enabled / { en = ($2 == "1") }
+		kind != "" && /^[ \t]*option path / { pth = $2 }
+		kind == "s" {
+			line = $0
+			while (match(line, /blob_[A-Za-z0-9_]+/)) {
+				ref[substr(line, RSTART, RLENGTH)] = 1
+				line = substr(line, RSTART + RLENGTH)
+			}
+			line = $0
+			while (match(line, /--lua-desync=[A-Za-z0-9_]+/)) {
+				f = substr(line, RSTART, RLENGTH)
+				sub(/^--lua-desync=/, "", f)
+				usedfn[f] = 1
+				line = substr(line, RSTART + RLENGTH)
+			}
+		}
+		END {
+			flush()
+			for (j = 1; j <= b; j++) {
+				u = (bn[j] in ref)
+				printf "blob\t%s\t%s\t%d\t%d\n", bn[j], (bp[j] == "" ? "-" : bp[j]), be[j], u
+			}
+			for (j = 1; j <= l; j++) printf "lua\t%s\t%s\t%d\t0\n", ln[j], (lp[j] == "" ? "-" : lp[j]), le[j]
+			for (f in usedfn) printf "fn\t%s\t-\t1\t0\n", f
+			printf "count\t%d\t-\t0\t0\n", ns
+		}'
+}
+
+# Проверка «как Журнал проверки»: каждая строка — в job.log, панель их показывает.
+fs2_check() {
+	local scan="$ZM_STATE_DIR/fs2.chk.$$" need=0 on=0 have=0 probs=0 lneed=0 lon=0
+	local kind a b c d f bin lst nm
+	_fs2_job_reset
+	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
+	_fs2_log 12 "==> Проверка блобов и lua Zapret2"
+	_fs2_scan > "$scan"
+	# поля скана: kind name path enabled used
+	while IFS="$FS2_TAB" read -r kind a b c d; do
+		[ "$kind" = "blob" ] || continue
+		[ "$d" = 1 ] || continue
+		need=$((need + 1))
+		bin="${a#blob_}"
+		case "$bin" in *.bin) ;; *) bin="$bin.bin" ;; esac
+		[ "$b" != "-" ] && [ -s "$b" ] && have=$((have + 1))
+		if [ "$c" = 1 ] && [ "$b" != "-" ] && [ -s "$b" ]; then
+			on=$((on + 1))
+			_fs2_log 40 "   ✓ $bin — включён"
+		elif [ "$c" != 1 ]; then
+			probs=$((probs + 1))
+			_fs2_log 40 "   ! $a выключен, но нужен стратегиям — включите в карточке «Блобы»"
+		else
+			probs=$((probs + 1))
+			_fs2_log 40 "   ! $bin — файл не найден по пути $b"
+		fi
+	done < "$scan"
+	# lua: что нужно по функциям desync
+	while IFS="$FS2_TAB" read -r kind a b c d; do
+		[ "$kind" = "fn" ] || continue
+		nm="$(printf '%s\n' "$FS2_LUAMAP" | awk -F'|' -v F="$a" '$1 == F { print $2; exit }')"
+		[ -n "$nm" ] || continue
+		lneed=$((lneed + 1))
+		f="$(_fs2_blob_meta_lua "$(_fs2_lua_sec "$nm")")"
+		if ! _fs2_has_luascript "$(_fs2_lua_sec "$nm")"; then
+			probs=$((probs + 1))
+			_fs2_log 70 "   ! lua: $nm нет — нужен функции $a"
+		elif [ "$f" = "-" ] || [ ! -s "$f" ]; then
+			probs=$((probs + 1))
+			_fs2_log 70 "   ! lua: $nm включён, но файла нет: $f"
+		else
+			lon=$((lon + 1))
+			_fs2_log 70 "   ✓ lua: $nm — включён"
+		fi
+	done < "$scan"
+	nm="$(awk -F'\t' '$1 == "count" { print $2 }' "$scan")"
+	rm -f "$scan"
+	_fs2_log 88 "==> Стратегий в конфиге: ${nm:-0}"
+	if [ "$probs" = 0 ]; then
+		_fs2_log 96 "==> Всё совпадает: блобов $on из $need, lua $lon из $lneed — включены, файлы на месте"
+		_fs2_job_done "{\"ok\":true,\"problems\":0,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0}}"
+	else
+		_fs2_log 96 "==> Есть проблемы: не включено или не хватает файлов — $probs"
+		_fs2_job_done "{\"ok\":true,\"problems\":$probs,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0}}"
+	fi
+	fs2_job
+}
+
+# enabled + путь у секции luascript
+_fs2_blob_meta_lua() {
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v H="config luascript '$1'" '
+		$0 == H { f = 1; en = 0; p = ""; next }
+		f && /^config / { exit }
+		f && /^[ \t]*option enabled / { en = ($2 == "1") }
+		f && /^[ \t]*option path / { p = $2 }
+		END { print (p == "" ? "-" : p) }'
+}
+
 # ------------------------------------------------------------- служебное
 fs2_list() {
 	local tmp="$JOBS_DIR/fs2.tree.$$" now age n sep=""
@@ -24478,12 +24784,15 @@ _fs2_get() {
 		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/$enc" \
 		"$GH_RAW/$FS2_REPO/refs/heads/$FS2_BRANCH/$enc" \
 		"https://cdn.jsdelivr.net/gh/$FS2_REPO@$FS2_BRANCH/$enc"; do
-		rm -f "$f.zmdl"
-		if _zm_fetch "$u" "$f.zmdl" 30 && grep -q -- '--name=' "$f.zmdl" 2>/dev/null; then
-			mv -f "$f.zmdl" "$f"
-			printf '%s' "$f"
-			return 0
-		fi
+		for try in 1 2; do
+			rm -f "$f.zmdl"
+			if _zm_fetch "$u" "$f.zmdl" 30 && grep -q -- '--name=' "$f.zmdl" 2>/dev/null; then
+				mv -f "$f.zmdl" "$f"
+				printf '%s' "$f"
+				return 0
+			fi
+			sleep 1
+		done
 	done
 	rm -f "$f.zmdl"
 	FS2_ERR="${ZM_FETCH_ERR:-не скачался}"
@@ -24493,7 +24802,7 @@ _fs2_get() {
 # Таблицы ролей списков для вывода
 _fs2_roles_json() {
 	local rmf="$1" out="" r sec
-	for r in user exclude youtube ipex; do
+	for r in user user_exclude youtube discord; do
 		sec="$(printf '%s\n' "$FS2_LMAP" | awk -F'\t' -v F="$(_fs2_role_file "$r")" '$2 ~ F"$" { print $1; exit }')"
 		[ -n "$sec" ] || sec="$(_fs2_role_sec "$r")"
 		out="$out$r	$sec
@@ -24519,9 +24828,9 @@ fs2_preview() {
 	udp="$(_fs2_ports_calc "$out" udp)"
 
 	missing_bl=""
-	inline=" $(printf '%s\n' "$out" | awk -F'\t' '$1 != 0 && $2 == "INLBLOB" { print $3 }' | sort -u | tr '\n' ' ') "
-	for bl in $(printf '%s\n' "$out" | awk -F'\t' '$1 != 0 && $2 == "BLOB" { print $3 }' | sort -u); do
-		case "$inline" in *" $bl "*) continue ;; esac
+	inline=" $(printf '%s\n' "$out" | awk -F'\t' '$2 == "INLBLOB" { print $3 }' | sed 's/\.bin$//' | sort -u | tr '\n' ' ') "
+	for bl in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "BLOB" { print $3 }' | sort -u); do
+		case "$inline" in *" ${bl%.bin} "*) continue ;; esac
 		[ -f "$FS2_FAKE/$bl" ] || [ -f "$FS2_BLOB/$bl" ] || missing_bl="$missing_bl $bl"
 	done
 	missing_lua=""
@@ -24627,7 +24936,8 @@ fs2_replace() {
 	local path="$1" gf="$2" gft="$3" gfu="$4" ovg="$5" ovd="$6"
 	local f out map need role_map body bl sec role lname lp n skipn total rc tcp udp
 	local drop missing_bl missing_lua p h meta en cur vsec blst res_json
-	local badded=0 benabled=0 bdl=0 bskip=0 fixed=0 ladded=0 bad=0
+	local badded=0 benabled=0 bdl=0 bskip=0 fixed=0 ladded=0
+	local dmap dxmap imap dline df hsh ips ipf domn ipn lsec dkeep
 	_fs2_job_reset
 	_fs2_log 3 "Проверяем конфигурацию Zapret2"
 	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
@@ -24640,28 +24950,33 @@ fs2_replace() {
 	case "$ovd" in ''|*[!A-Za-z0-9._-]*) ovd="" ;; esac
 	FS2_OVRG="$ovg"; FS2_OVRD="$ovd"
 
+	_fs2_drop_legacy
 	_fs2_log 8 "Скачиваем $path из Flowseal"
 	f="$(_fs2_get "$path")" || { _fs2_err "файл не скачался: $FS2_ERR"; return 1; }
-	_fs2_log 16 "Файл на месте — разбираем стратегии"
+	_fs2_log 15 "Файл на месте — разбираем стратегии"
 	_fs2_blobmap
 	out="$(_fs2_parse "$gf" "$gft" "$gfu" "$f")"
 	[ -n "$out" ] || { _fs2_err "файл не разобрался"; return 1; }
-	mkdir -p "$ZM_STATE_DIR"
+	mkdir -p "$ZM_STATE_DIR" "$FS2_IPSET" "$FS2_BLOB"
 	FS2_LMAP="$(_fs2_list_map)"
 
 	map="$ZM_STATE_DIR/fs2.map.$$"
 	need="$ZM_STATE_DIR/fs2.need.$$"
 	role_map="$ZM_STATE_DIR/fs2.role.$$"
 	drop="$ZM_STATE_DIR/fs2.drop.$$"
-	: > "$need"; : > "$role_map"; : > "$drop"
+	dmap="$ZM_STATE_DIR/fs2.dom.$$"
+	dxmap="$ZM_STATE_DIR/fs2.domx.$$"
+	imap="$ZM_STATE_DIR/fs2.ips.$$"
+	: > "$need"; : > "$role_map"; : > "$drop"; : > "$dmap"; : > "$dxmap"; : > "$imap"
 	missing_bl=""; missing_lua=""
 
-	# 1) блобы из батника (--blob=ИМЯ:0x...) раскладываем в файлы
-	printf '%s\n' "$out" | awk -F'\t' '$1 != 0 && $2 == "INLBLOB" { print $3 "\t" $4 }' |
+	# 1) блобы, объявленные в батнике hex'ом (--blob=ИМЯ:0x...)
+	printf '%s\n' "$out" | awk -F'\t' '$2 == "INLBLOB" { print $3 "\t" $4 }' |
 		while IFS="$FS2_TAB" read -r bl sec; do
 			[ -n "$bl" ] || continue
 			_fs2_inline_blob "$bl" "$sec" || true
 		done
+	_fs2_log 22 "Блобы из батника разложены в файлы"
 
 	# 2) отбираем блоки, для которых есть аргументы
 	printf '%s\n' "$out" | awk -F'\t' '
@@ -24689,29 +25004,82 @@ fs2_replace() {
 			}
 		}' > "$map"
 	[ -s "$map" ] || {
-		rm -f "$map" "$need" "$role_map" "$drop"
-		printf '{"error":"%s"}\n' "$(esc "в этом файле нет ни одной переносимой стратегии")"
+		rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf"
+		_fs2_err "в этом файле нет ни одной переносимой стратегии"
 		return 1
 	}
 
-	# 3) списки
+	# 3) списки доменов по ролям
 	while IFS= read -r role; do
 		[ -n "$role" ] || continue
 		sec="$(_fs2_ensure_list "$role")" || {
-			rm -f "$map" "$need" "$role_map" "$drop"
-			printf '{"error":"%s"}\n' "$(esc "не удалось завести секцию списка для $role")"
+			rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$imap"
+			_fs2_err "не удалось завести секцию списка для $role"
 			return 1
 		}
 		printf '%s\t%s\n' "$role" "$sec" >> "$role_map"
 		_fs2_list_file "$role"
 	done <<E
-$(printf '%s\n' "$out" | awk -F'\t' '$1 != 0 && ($2 == "HL" || $2 == "HX" || $2 == "IPX") { print $3 }' | sort -u)
+$(printf '%s\n' "$out" | awk -F'\t' '$2 == "HL" || $2 == "HX" || $2 == "IPX" { print $3 }' | sort -u)
 E
 	_fs2_log 30 "Списки домена и ip подготовлены"
 
-	# 4) блобы: файл ищем, секцию доводим до рабочего вида (путь + enabled 1)
-	_fs2_log 40 "Блобы: ищем файлы в пакете и в bin Flowseal"
-	for bl in $(printf '%s\n' "$out" | awk -F'\t' '$1 != 0 && $2 == "BLOB" { print $3 }' | sort -u); do
+	# 3b) Домены, записанные прямо в стратегии (--hostlist-domains),
+	# дописываем в подходящий из четырёх списков и ссылаемся на него.
+	_dom_role() {
+		case "$1" in
+			*discord*) printf 'discord' ;;
+			*googlevideo*|*youtube*|*google*) printf 'youtube' ;;
+			*) printf 'user' ;;
+		esac
+	}
+	_dom_add() {
+		local r="$1" dline="$2" f t
+		f="$FS2_IPSET/$(_fs2_role_file "$r")"
+		[ -n "$f" ] && [ "$f" != "$FS2_IPSET/" ] || return 1
+		mkdir -p "$FS2_IPSET" 2>/dev/null
+		[ -f "$f" ] || : > "$f"
+		t="$f.zmdl"
+		printf '%s\n' "$dline" | tr ',' '\n' |
+			sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' |
+			grep -vxF -f "$f" > "$t" 2>/dev/null || true
+		[ -s "$t" ] && cat "$t" >> "$f"
+		rm -f "$t"
+		return 0
+	}
+	while IFS="$FS2_TAB" read -r dkind dline; do
+		[ -n "$dline" ] || continue
+		if [ "$dkind" = "DOMX" ]; then r="user_exclude"; else r="$(_dom_role "$dline")"; fi
+		sec="$(awk -F'\t' -v R="$r" '$1 == R { print $2; exit }' "$role_map" 2>/dev/null)"
+		if [ -z "$sec" ]; then
+			sec="$(_fs2_ensure_list "$r")" || continue
+			_fs2_list_file "$r"
+			printf '%s\t%s\n' "$r" "$sec" >> "$role_map"
+		fi
+		_dom_add "$r" "$dline"
+		if [ "$dkind" = "DOMX" ]; then
+			printf '%s\t%s\n' "$dline" "$sec" >> "$dxmap"
+		else
+			printf '%s\t%s\n' "$dline" "$sec" >> "$dmap"
+		fi
+	done <<E
+$(printf '%s\n' "$out" | awk -F'\t' '$2 == "DOM" || $2 == "DOMX" { print $2 "\t" $3 }' | sort -u)
+E
+	domn="$(wc -l < "$dmap" 2>/dev/null)"
+	_fs2_log 34 "Домены из стратегий разложены по спискам: ${domn:-0}"
+
+	# 3c) ipset-all.txt в набор списков не входит. Блоки, которые держались
+	# только на нём, пропускаются на шаге 6 — иначе они накрыли бы весь порт.
+	ipf="$FS2_IPSET/ipset-all.txt"
+	if [ -s "$ipf" ]; then
+		_fs2_log 38 "ipset-all.txt найден, но списков IP в наборе нет — блоки с ipset пропускаются"
+	else
+		_fs2_log 38 "Блоки с ipset пропускаются: списка IP в наборе нет"
+	fi
+
+	# 4) блобы: файл ищем, секцию доводим до рабочего вида
+	_fs2_log 44 "Блобы: ищем файлы в пакете и в bin Flowseal"
+	for bl in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "BLOB" { print $3 }' | sort -u); do
 		case "$bl" in ''|*/*) continue ;; esac
 		sec="blob_$(printf '%s' "${bl%.bin}" | sed 's/[^A-Za-z0-9]/_/g')"
 		printf '%s\n' "$sec" >> "$need"
@@ -24733,13 +25101,14 @@ E
 	done
 	_fs2_log 52 "Блобы: новых $badded, включено $benabled, скачано $bdl, уже было $bskip"
 
-	# 5) lua: качаем и объявляем секциями luascript (глобально, как --lua-init)
+	# 5) lua: по --lua-init и по именам desync-функций
 	lp="$ZM_STATE_DIR/fs2.luakeep.$$"
 	: > "$lp"
-	for lname in $(printf '%s\n' "$out" | awk -F'\t' '$1 != 0 && $2 == "LUA" { print $3 }' | sort -u); do
+	for lname in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "LUA" { print $3 }' | sort -u); do
+		[ -n "$lname" ] || continue
 		sec="$(_fs2_lua_sec "$lname")"
 		printf '%s\n' "$sec" >> "$lp"
-		_fs2_has_luascript "$sec" && continue
+		_fs2_has_luascript "$sec" && { lsec="$(_fs2_blob_meta_lua "$sec")"; [ -s "$lsec" ] && continue; }
 		FS2_LUA_HIT=""
 		if ! _fs2_lua_fetch "$lname"; then
 			missing_lua="$missing_lua $lname"
@@ -24756,7 +25125,10 @@ E
 
 	# 6) тело конфига
 	body="$ZM_STATE_DIR/fs2.body.$$"
-	printf '%s\n' "$out" | awk -F'\t' -v MAP="$map" -v RM="$role_map" -v Q="'" -v DROPF="$drop" '
+	ipsf="$ZM_STATE_DIR/fs2.ips.$$"
+	: > "$ipsf"
+	printf '%s\n' "$out" | awk -F'\t' -v MAP="$map" -v RM="$role_map" -v Q="'" -v DROPF="$drop" \
+		-v DOMF="$dmap" -v DOMXF="$dxmap" -v IPF="$ipsf" '
 		BEGIN {
 			while ((getline l < MAP) > 0) { split(l, a, "\t"); sec[a[1]] = a[2]; ord[++m] = a[1] }
 			close(MAP)
@@ -24764,6 +25136,12 @@ E
 			close(RM)
 			while ((getline l < DROPF) > 0) if (l != "") bad[++nb] = l
 			close(DROPF)
+			while ((getline l < DOMF) > 0) { split(l, a, "\t"); dom[a[1]] = a[2] }
+			close(DOMF)
+			while ((getline l < DOMXF) > 0) { split(l, a, "\t"); domx[a[1]] = a[2] }
+			close(DOMXF)
+			while ((getline l < IPSF) > 0) { split(l, a, "\t"); ips[a[1]] = a[2] }
+			close(IPSF)
 		}
 		function dropped(line,   x) {
 			for (x = 1; x <= nb; x++) if (index(line, bad[x]) > 0) return 1
@@ -24778,6 +25156,9 @@ E
 			else if (k == "HL") { if (v in role) hl[i] = hl[i] role[v] "\n" }
 			else if (k == "HX") { if (v in role) hx[i] = hx[i] role[v] "\n" }
 			else if (k == "IPX") { if (v in role) ipx[i] = ipx[i] role[v] "\n" }
+			else if (k == "DOM") { if (v in dom) hl[i] = hl[i] dom[v] "\n" }
+			else if (k == "DOMX") { if (v in domx) hx[i] = hx[i] domx[v] "\n" }
+			else if (k == "IPSET") { needip[i] = 1 }
 			else if (k == "SC") {
 				line = v
 				gsub(/\047/, "", line)
@@ -24791,6 +25172,8 @@ E
 			for (o = 1; o <= m; o++) {
 				i = ord[o]
 				if (sc[i] == "" || ds[i] == 0) continue
+				# блок жил только на списке IP — без него он накрыл бы весь порт
+				if (needip[i]) { print sec[i] >> IPF; continue }
 				printf "config strategy %s%s%s\n", Q, sec[i], Q
 				printf "\toption enabled %s1%s\n", Q, Q
 				if (port[i] != "") printf "\toption port %s%s%s\n", Q, port[i], Q
@@ -24803,12 +25186,16 @@ E
 					t = split(l7[i], a, ",")
 					for (x = 1; x <= t; x++) if (a[x] != "") printf "\tlist filter_l7 %s%s%s\n", Q, a[x], Q
 				}
+				# один и тот же список не должен попасть в блок дважды
+				split("", uu)
 				t = split(hl[i], a, "\n")
-				for (x = 1; x <= t; x++) if (a[x] != "") printf "\tlist hostlist %s%s%s\n", Q, a[x], Q
+				for (x = 1; x <= t; x++) if (a[x] != "" && !(a[x] in uu)) { uu[a[x]] = 1; printf "\tlist hostlist %s%s%s\n", Q, a[x], Q }
+				split("", uu)
 				t = split(hx[i], a, "\n")
-				for (x = 1; x <= t; x++) if (a[x] != "") printf "\tlist hostlist_exclude %s%s%s\n", Q, a[x], Q
+				for (x = 1; x <= t; x++) if (a[x] != "" && !(a[x] in uu)) { uu[a[x]] = 1; printf "\tlist hostlist_exclude %s%s%s\n", Q, a[x], Q }
+				split("", uu)
 				t = split(ipx[i], a, "\n")
-				for (x = 1; x <= t; x++) if (a[x] != "") printf "\tlist ipset_exclude %s%s%s\n", Q, a[x], Q
+				for (x = 1; x <= t; x++) if (a[x] != "" && !(a[x] in uu)) { uu[a[x]] = 1; printf "\tlist ipset_exclude %s%s%s\n", Q, a[x], Q }
 				body = sc[i]
 				sub(/\n$/, "", body)
 				if (body != "") printf "\toption script %s%s%s\n", Q, body, Q
@@ -24823,7 +25210,7 @@ E
 	_fs2_log 62 "Порты захвата: TCP $tcp / UDP $udp"
 
 	if [ ! -s "$body" ]; then
-		rm -f "$map" "$need" "$role_map" "$drop" "$lp" "$body"
+		[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$lp" "$body"
 		_fs2_err "ни один блок не собрался — конфиг не тронут"
 		return 1
 	fi
@@ -24833,13 +25220,16 @@ E
 	rc=0
 	_fs2_put "$body" || rc=1
 	if [ "$rc" != 0 ]; then
-		rm -f "$map" "$need" "$role_map" "$drop" "$lp" "$body"
+		[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$lp" "$body"
 		_fs2_log 100 "Конфиг не записан — файл не тронут"
 		_fs2_job_done '{"error":"конфиг не прошёл проверку — файл не тронут"}'
 		return 1
 	fi
 
-	_fs2_log 84 "Проверяем блобы: включены и файлы на месте"
+	if [ -s "$ipsf" ]; then
+		_fs2_log 76 "Пропущены блоки с ipset: $(tr '\n' ' ' < "$ipsf" | sed 's/ $//')"
+	fi
+	_fs2_log 80 "Проверяем блобы: включены и файлы на месте"
 	while IFS= read -r vsec; do
 		[ -n "$vsec" ] || continue
 		meta="$(_fs2_blob_meta "$vsec")"
@@ -24850,13 +25240,22 @@ E
 		p="$(_fs2_blob_path "${vsec#blob_}.bin")" || continue
 		_fs2_blob_ensure "$vsec" "$p" >/dev/null 2>&1 && fixed=$((fixed + 1))
 	done < "$need"
-	[ "$fixed" -gt 0 ] && _fs2_log 88 "Довели до рабочего вида блобов: $fixed"
+	[ "$fixed" -gt 0 ] && _fs2_log 84 "Довели до рабочего вида блобов: $fixed"
 
-	_fs2_log 92 "Убираем неиспользуемые секции"
+	_fs2_log 88 "Убираем неиспользуемые секции"
 	_fs2_prune blob "$FS2_BLOB" "$need"
 	_fs2_prune luascript "$FS2_LUA" "$lp"
+	# Списки доменов из --hostlist-domains тоже не должны копиться:
+	# секция ищется по тому же хешу, но при смене набора старые остаются висеть.
+	dkeep="$ZM_STATE_DIR/fs2.dkeep.$$"
+	{ cut -f2 "$dmap" 2>/dev/null; cut -f2 "$dxmap" 2>/dev/null; } | grep -v '^$' > "$dkeep"
+	[ "$(wc -l < "$dkeep")" -gt 0 ] && {
+		_fs2_prune list "$FS2_IPSET/zapret_hosts_dom_" "$dkeep" prefix
+		_fs2_prune list "$FS2_IPSET/zapret_hosts_domx_" "$dkeep" prefix
+	}
+	rm -f "$dkeep"
 
-	# контрольная проверка: каждый нужный блоб включён и файл читается
+	# контроль: каждый нужный блоб включён, файл читается
 	bad=0
 	while IFS= read -r vsec; do
 		[ -n "$vsec" ] || continue
@@ -24866,11 +25265,17 @@ E
 		[ "$cur" = "-" ] && cur=""
 		[ "$en" = 1 ] && [ -n "$cur" ] && [ -s "$cur" ] || bad=$((bad + 1))
 	done < "$need"
+	while IFS= read -r vsec; do
+		[ -n "$vsec" ] || continue
+		p="$(_fs2_blob_meta_lua "$vsec")"
+		[ -s "$p" ] || bad=$((bad + 1))
+	done < "$lp"
 	if [ "$bad" = 0 ]; then
-		_fs2_log 95 "Проверка пройдена: все блобы включены, файлы на месте"
+		_fs2_log 92 "Проверка пройдена: блобы и lua включены, файлы на месте"
 	else
-		_fs2_log 95 "Внимание: проблемных блобов $bad"
+		_fs2_log 92 "Внимание: проблемных блобов или lua — $bad"
 	fi
+
 	n="$(grep -c '^config strategy ' "$body" 2>/dev/null)"
 	total="$(printf '%s\n' "$out" | awk -F'\t' '
 		$1 == 0 { next }
@@ -24879,15 +25284,15 @@ E
 		END { print (t + 0) - length(s) }')"
 	skipn=$(( ${total:-0} - ${n:-0} ))
 	[ "$skipn" -ge 0 ] 2>/dev/null || skipn=0
-	rm -f "$map" "$need" "$role_map" "$drop" "$lp" "$body"
+	[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$lp" "$body"
 	mkdir -p "$FS2_DIR"
 	printf '%s\n%s\n%s\n' "$path" "$(_fs2_short "$path")" "$gf" > "$FS2_DIR/last"
-	res_json="$(printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","blobs_added":%s,"blobs_enabled":%s,"blobs_downloaded":%s,"blobs_fixed":%s,"lua_added":%s,"running":%s}' \
+	res_json="$(printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","blobs_added":%s,"blobs_enabled":%s,"blobs_downloaded":%s,"blobs_fixed":%s,"lua_added":%s,"problems":%s,"running":%s}' \
 		"${n:-0}" "$skipn" "$(esc "$path")" "$(esc "$gf")" "$(esc "$gft")" "$(esc "$gfu")" \
 		"$(esc "$tcp")" "$(esc "$udp")" \
 		"$(esc "$(printf '%s' "$missing_bl" | sed 's/^ //; s/ /, /g')")" \
 		"$(esc "$(printf '%s' "$missing_lua" | sed 's/^ //; s/ /, /g')")" \
-		"$badded" "$benabled" "$bdl" "$fixed" "$ladded" "$FS2_RUN")"
+		"$badded" "$benabled" "$bdl" "$fixed" "$ladded" "$bad" "$FS2_RUN")"
 	_fs2_log 98 "Готово: блоков $n, пропущено $skipn"
 	printf '%s\n' "$res_json"
 	_fs2_job_done "$res_json"
@@ -45988,6 +46393,7 @@ list_methods() {
 	json_add_object "fs2_default";                  json_close_object
 	json_add_object "fs2_bins";                     json_close_object
 	json_add_object "fs2_job";                      json_close_object
+	json_add_object "fs2_check";                    json_close_object
 	json_add_object "tg_status";                   json_close_object
 	json_add_object "tg_action";                   json_add_string "variant" "string"; json_add_string "action" "string"; json_close_object
 	json_add_object "tg_restart_all";              json_close_object
@@ -46198,6 +46604,7 @@ call_method() {
 		fs2_replace)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; "$BACKEND" fs2_replace "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" ;;
 		fs2_bins)                     "$BACKEND" fs2_bins ;;
 		fs2_job)                      "$BACKEND" fs2_job ;;
+		fs2_check)                    "$BACKEND" fs2_check ;;
 		fs2_default)                  "$BACKEND" fs2_default ;;
 		tg_status)                     "$BACKEND" tg_status ;;
 		tg_action)                     json_get_var variant variant; json_get_var action action; "$BACKEND" tg_action "$variant" "$action" ;;
@@ -46363,6 +46770,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"fs2_preview",
 					"fs2_bins",
 					"fs2_job",
+					"fs2_check",
 					"zapret_ports_get",
 					"zapret_lists_status",
 					"zapret_list_get",
@@ -46811,6 +47219,7 @@ var callZ2StratGet = zmDeclare({ object: 'zapret-manager', method: 'z2_strat_get
 var callFs2List = zmDeclare({ object: 'zapret-manager', method: 'fs2_list', expect: {} });
 var callFs2Job = zmDeclare({ object: 'zapret-manager', method: 'fs2_job', expect: {} });
 var callFs2Bins = zmDeclare({ object: 'zapret-manager', method: 'fs2_bins', expect: {} });
+var callFs2Check = zmDeclare({ object: 'zapret-manager', method: 'fs2_check', expect: {} });
 var callFs2Preview = zmDeclare({ object: 'zapret-manager', method: 'fs2_preview', params: ['path', 'gf', 'gf_tcp', 'gf_udp', 'fake_game', 'fake_discord'], expect: {} });
 var callFs2Replace = zmDeclare({ object: 'zapret-manager', method: 'fs2_replace', params: ['path', 'gf', 'gf_tcp', 'gf_udp', 'fake_game', 'fake_discord'], expect: {} });
 var callFs2Default = zmDeclare({ object: 'zapret-manager', method: 'fs2_default', expect: {} });
@@ -49739,6 +50148,7 @@ return baseclass.extend({
 	fs2Default: callFs2Default,
 	fs2Bins: callFs2Bins,
 	fs2Job: callFs2Job,
+	fs2Check: callFs2Check,
 	z2BlobGet: callZ2BlobGet,
 	z2BlobCheck: callZ2BlobCheck,
 	z2BlobCheckResult: callZ2BlobCheckResult,
@@ -62127,105 +62537,71 @@ function z2StratCard(view) {
 			var portsLine = E('p', { 'class': 'zm-hint' });
 			var listBox = E('div', { 'class': 'zm-fs2-list' });
 			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Заменить');
+			var checkB = E('button', { 'class': 'cbi-button', 'click': function() { runCheck(); } }, 'Проверить');
 			var defB = E('button', { 'class': 'cbi-button', 'click': function() { backToDefault(); } }, 'Вернуть как при установке');
 			var note = E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' });
 
-			// ---- окно прогресса
-			var ovLog = E('div', { 'class': 'zm-fs2-log' });
-			var ovBar = E('div', { 'class': 'zm-fs2-bar' });
-			var ovPct = E('span', { 'class': 'zm-fs2-pct' }, '0%');
-			var ovSpin = E('span', { 'class': 'zm-toast-spin' });
-			var ovSub = E('p', { 'class': 'zm-fs2-sub' }, '');
-			var ovTitle = E('h4', {}, 'Установка стратегии');
-			var ovClose = E('button', { 'class': 'cbi-button', 'click': function() { hideOv(); } }, 'Закрыть');
-			var ov = E('div', { 'class': 'zm-fs2-ov' }, [ E('div', { 'class': 'zm-fs2-dlg' }, [
-				E('div', { 'class': 'zm-fs2-head' }, [ ovSpin, ovTitle ]),
-				ovSub,
-				E('div', { 'class': 'zm-fs2-track' }, [ ovBar ]),
-				E('div', { 'class': 'zm-fs2-pctrow' }, [ ovPct ]),
-				ovLog,
-				E('div', { 'class': 'zm-actions' }, [ ovClose ])
-			])]);
+			// ---- журнал снизу карточки, как «Журнал проверки»
+			var outBox = E('pre', { 'class': 'zm-z2-out zm-fs2-out' });
+			var pctEl = E('span', { 'class': 'zm-fs2-pct' }, '');
+			var barEl = E('div', { 'class': 'zm-fs2-bar' });
+			var outHead = E('span', {}, 'Журнал установки');
+			var outWrap = E('div', { 'class': 'zm-z2-outwrap zm-fs2-ow', 'style': 'display:none' }, [
+				E('div', { 'class': 'zm-z2-outhead' }, [
+					outHead, pctEl,
+					E('button', { 'class': 'zm-z2-x', 'title': 'Закрыть', 'click': function() { outWrap.style.display = 'none'; } }, '\u00d7')
+				]),
+				E('div', { 'class': 'zm-fs2-track' }, [ barEl ]),
+				outBox
+			]);
 
-			function showOv(title, sub) {
-				ovTitle.textContent = title || 'Установка стратегии';
-				ovSub.textContent = sub || '';
-				ovLog.innerHTML = '';
-				ovBar.style.width = '0%';
-				ovPct.textContent = '0%';
+			function openOut(title) {
+				outHead.textContent = title || 'Журнал установки';
+				outWrap.style.display = '';
+				outBox.textContent = '';
 				shown = 0;
-				ovClose.disabled = true;
-				ovSpin.style.display = '';
-				ovSpin.classList.add('zm-toast-spin');
-				if (!ov.parentNode) document.body.appendChild(ov);
-				ov.classList.add('zm-fs2-ov-show');
+				setPct(0);
 			}
 
-			function hideOv() { ov.classList.remove('zm-fs2-ov-show'); }
+			function setPct(p) {
+				p = Math.max(0, Math.min(100, Number(p) || 0));
+				barEl.style.width = p + '%';
+				pctEl.textContent = p ? p + '%' : '';
+			}
 
-			function logLine(t, kind) {
-				var d = E('div', { 'class': 'zm-fs2-line' + (kind ? ' zm-fs2-' + kind : '') }, String(t));
-				ovLog.appendChild(d);
-				ovLog.scrollTop = ovLog.scrollHeight;
+			// та же раскраска, что в журнале проверки блобов
+			function drawLines(lines) {
+				for (var i = shown; i < lines.length; i++) {
+					var l = String(lines[i]);
+					var ok = /^\s*\u2713/.test(l);
+					var err = /^\s*!|\u041e\u0448\u0438\u0431\u043a\u0430|\u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c|\u0412\u043d\u0438\u043c\u0430\u043d\u0438\u0435/.test(l);
+					var arr = /^==>/.test(l);
+					var row = E('div', {
+						'class': 'zm-fs2-line' + (ok ? ' zm-fs2-ok' : (err ? ' zm-fs2-err' : (arr ? ' zm-fs2-head' : '')))
+					}, l);
+					outBox.appendChild(row);
+				}
+				shown = lines.length;
+				outBox.scrollTop = outBox.scrollHeight;
 			}
 
 			function drawJob(j) {
 				if (!j || !j.ok) return;
 				var lines = j.lines || [];
-				if (lines.length < shown) { ovLog.innerHTML = ''; shown = 0; }
-				for (var i = shown; i < lines.length; i++) {
-					var t = lines[i];
-					var kind = /^\u041e\u0448\u0438\u0431\u043a\u0430/.test(t) ? 'err'
-						: (/^\u0413\u043e\u0442\u043e\u0432\u043e/.test(t) ? 'ok'
-						: (/^Lua: |^\u0411\u043b\u043e\u0431\u044b: /.test(t) ? 'note' : ''));
-					logLine(t, kind);
-				}
-				shown = lines.length;
-				var p = Math.max(0, Math.min(100, Number(j.pct) || 0));
-				ovBar.style.width = p + '%';
-				ovPct.textContent = p + '%';
+				if (lines.length < shown) { outBox.textContent = ''; shown = 0; }
+				drawLines(lines);
+				setPct(j.pct);
+				if (j.done) { stopPoll(); if (checkB) checkB.disabled = false; }
 			}
 
 			function startPoll() {
 				stopPoll();
 				poll = setInterval(function() {
-					zm.fs2Job().then(function(j) { drawJob(j); }).catch(function() {});
+					zm.fs2Job().then(drawJob).catch(function() {});
 				}, 350);
 			}
 
 			function stopPoll() { if (poll) { clearInterval(poll); poll = null; } }
-
-			function finishOv(res, what) {
-				stopPoll();
-				zm.fs2Job().then(function(j) { drawJob(j); }).catch(function() {});
-				ovBar.style.width = '100%';
-				ovPct.textContent = '100%';
-				ovSpin.style.display = 'none';
-				ovClose.disabled = false;
-				ovTitle.textContent = what || 'Готово';
-				ovSub.textContent = '';
-				if (!res) return;
-				if (res.blobs_added) logLine('Блобов добавлено: ' + res.blobs_added, 'note');
-				if (res.blobs_enabled) logLine('Блобов включено: ' + res.blobs_enabled, 'note');
-				if (res.blobs_downloaded) logLine('Блобов скачано из Flowseal: ' + res.blobs_downloaded, 'note');
-				if (res.blobs_fixed) logLine('Блобов доведено до рабочего вида: ' + res.blobs_fixed, 'note');
-				if (res.lua_added) logLine('Lua подключено файлов: ' + res.lua_added, 'note');
-				if (res.ports_tcp) logLine('Порты: TCP ' + res.ports_tcp + ' / UDP ' + res.ports_udp, 'note');
-				if (res.missing_blobs) logLine('Не нашлись блобы: ' + res.missing_blobs, 'warn');
-				if (res.missing_lua) logLine('Не нашлись lua: ' + res.missing_lua, 'warn');
-				if (res.running === false) logLine('Zapret2 не запущен — включите его в разделе выше', 'warn');
-			}
-
-			function failOv(msg) {
-				stopPoll();
-				ovSpin.style.display = 'none';
-				ovClose.disabled = false;
-				ovTitle.textContent = 'Не получилось';
-				ovSub.textContent = '';
-				logLine(msg || 'Роутер не ответил', 'err');
-				ovBar.style.width = '100%';
-				ovPct.textContent = '';
-			}
 
 			function say(t, bad) {
 				note.textContent = t || '';
@@ -62248,6 +62624,7 @@ function z2StratCard(view) {
 				busy = !!on;
 				applyB.disabled = busy || !good().length;
 				defB.disabled = busy;
+				checkB.disabled = busy;
 				fileSel.disabled = busy;
 				gfSel.disabled = busy;
 				gameSel.disabled = busy;
@@ -62355,7 +62732,8 @@ function z2StratCard(view) {
 
 			function afterOk(res, what) {
 				lock(false);
-				finishOv(res, what);
+				openOut(what);
+				zm.fs2Job().then(drawJob).catch(function() {});
 				zm.toast(what + ': блоков ' + res.installed, 'info');
 				zm.changed({ svc: 'zapret2' });
 				if (view.z2StratLoad) view.z2StratLoad();
@@ -62382,8 +62760,7 @@ function z2StratCard(view) {
 				var name = fileSel.options[fileSel.selectedIndex].textContent;
 				var gm = gfSel.options[gfSel.selectedIndex].textContent;
 				var sub = [];
-				if (!gameOff()) sub.push('игровой фильтр ' + gm + ', порты ' + p.gfTcp + ' / ' + p.gfUdp);
-				else sub.push('игровой фильтр выключен');
+				sub.push(gameOff() ? 'игровой фильтр выключен' : 'игровой фильтр ' + gm + ', порты ' + p.gfTcp + ' / ' + p.gfUdp);
 				sub.push('фейки: game \u2192 ' + p.game.replace(/\.bin$/, '') + ', discord \u2192 ' + p.disc.replace(/\.bin$/, ''));
 				zm.ask('Заменить все стратегии Zapret2 на «' + name + '»?\n\n' +
 					'Текущие блоки удаляются целиком: имена, порядок и галочки не сохранятся. ' +
@@ -62393,14 +62770,27 @@ function z2StratCard(view) {
 					{ danger: true, okText: 'Заменить' }).then(function(ok) {
 					if (!ok) return;
 					lock(true);
-					showOv('Установка стратегии', name + ' \u2014 шаг за шагом');
+					openOut('Установка стратегии');
 					startPoll();
 					zm.fs2Replace(p.path, p.gf, p.gfTcp, p.gfUdp, p.game, p.disc)
 						.then(function(res) {
-							if (!res || res.error) { lock(false); failOv((res && res.error) || 'Роутер не ответил'); return; }
+							if (!res || res.error) { lock(false); stopPoll(); say((res && res.error) || 'Роутер не ответил', true); return; }
 							afterOk(res, 'Стратегия установлена');
-						}).catch(function(e) { lock(false); failOv(why(e)); });
+						}).catch(function(e) { lock(false); stopPoll(); say(why(e), true); });
 				});
+			}
+
+			function runCheck() {
+				if (busy) return;
+				lock(true);
+				openOut('Проверка блобов и lua');
+				startPoll();
+				zm.fs2Check().then(function(res) {
+					if (res && res.error) { say(res.error, true); }
+					lock(false);
+					stopPoll();
+					zm.fs2Job().then(drawJob).catch(function() {});
+				}).catch(function(e) { lock(false); stopPoll(); say(why(e), true); });
 			}
 
 			function backToDefault() {
@@ -62411,12 +62801,12 @@ function z2StratCard(view) {
 					{ danger: true, okText: 'Вернуть' }).then(function(ok) {
 					if (!ok) return;
 					lock(true);
-					showOv('Возврат к штатному конфигу', 'скачиваем и записываем');
+					openOut('Возврат к штатному конфигу');
 					startPoll();
 					zm.fs2Default().then(function(res) {
-						if (!res || res.error) { lock(false); failOv((res && res.error) || 'Роутер не ответил'); return; }
+						if (!res || res.error) { lock(false); stopPoll(); say((res && res.error) || 'Роутер не ответил', true); return; }
 						afterOk(res, 'Стратегии восстановлены');
-					}).catch(function(e) { lock(false); failOv(why(e)); });
+					}).catch(function(e) { lock(false); stopPoll(); say(why(e), true); });
 				});
 			}
 
@@ -62434,9 +62824,6 @@ function z2StratCard(view) {
 			gfSel.addEventListener('change', function() { lock(false); if (!busy) loadPreview(); });
 			gfTcp.addEventListener('change', function() { if (!busy) loadPreview(); });
 			gfUdp.addEventListener('change', function() { if (!busy) loadPreview(); });
-			ov.addEventListener('click', function(e) {
-				if (e.target === ov && !ovClose.disabled) hideOv();
-			});
 			gameSel.addEventListener('change', function() { if (!busy) loadPreview(); });
 			discSel.addEventListener('change', function() { if (!busy) loadPreview(); });
 			lock(false);
@@ -62446,7 +62833,7 @@ function z2StratCard(view) {
 				E('h3', {}, 'Стратегии Flowseal'),
 				E('p', { 'class': 'zm-hint' },
 					'Стратегия из Flowseal/zapret-discord-youtube встаёт вместо всех текущих блоков Zapret2. ' +
-					'Порты захвата, списки, блобы и lua подставляются из файла и докачиваются сами.'),
+					'Порты захвата, списки, домены, ipset, блобы и lua подставляются из файла и докачиваются сами.'),
 				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Стратегия'), fileSel ]),
 				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Игровой фильтр'), gfSel ]),
 				E('div', { 'class': 'zm-row' }, [
@@ -62463,9 +62850,9 @@ function z2StratCard(view) {
 				willLine,
 				portsLine,
 				listBox,
-				E('div', { 'class': 'zm-actions' }, [ applyB, defB ]),
+				E('div', { 'class': 'zm-actions' }, [ applyB, checkB, defB ]),
 				note,
-				ov
+				outWrap
 			]);
 		}
 
@@ -63072,6 +63459,16 @@ html.zm-theme-dark .zm-refresh-banner { color: #e3b341; }
 .zm-fs2-table tr:last-child td { border-bottom: 0; }
 .zm-fs2-mono { font-family: monospace; white-space: nowrap; }
 .zm-fs2-off td { opacity: .45; }
+.zm-fs2-ow { margin-top: 12px; }
+.zm-fs2-track { height: 4px; border-radius: 2px; background: rgba(128,128,128,.22); overflow: hidden; margin: 0 0 6px; }
+.zm-fs2-bar { height: 100%; width: 0; border-radius: 2px; background: linear-gradient(90deg, #2f81f7, #56d4dd); transition: width .35s ease; }
+.zm-fs2-pct { margin-left: auto; font-size: 11px; opacity: .6; padding: 0 8px; }
+.zm-fs2-out { max-height: 15em; overflow: auto; margin: 0; font-size: 12px; line-height: 1.55; font-family: monospace; }
+.zm-fs2-line { opacity: 0; animation: zmFs2Line .22s ease forwards; }
+@keyframes zmFs2Line { to { opacity: 1; } }
+.zm-fs2-ok { color: #3fb950; }
+.zm-fs2-err { color: #ff7b72; }
+.zm-fs2-head { color: #56d4dd; font-weight: 700; }
 .zm-fs2-ov { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none; align-items: center; justify-content: center; z-index: 9000; padding: 16px; }
 .zm-fs2-ov-show { display: flex; }
 .zm-fs2-dlg { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 12px; width: min(720px, 100%); max-height: 88vh; display: flex; flex-direction: column; padding: 16px 18px; box-shadow: 0 18px 60px rgba(0,0,0,.55); }
