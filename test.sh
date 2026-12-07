@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.108
+# Version: 5.109
 ZM_VERSION_EOF
 set -e
 
@@ -23560,9 +23560,23 @@ FS2_LIST="$FS2_DIR/list"
 FS2_SNAP="$FS2_DIR/z2.snapshot"
 FS2_TAB="$(printf '\t')"
 FS2_FAKE="${FS2_FAKE:-/opt/zapret2/files/fake}"
-FS2_DEFCONF="${FS2_DEFCONF:-/opt/zapret2/defaults/zapret2.uci}"
+FS2_IPSET="${FS2_IPSET:-/opt/zapret2/ipset}"
+FS2_DEF_URL="https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/zapret2"
+FS2_ALISTS="https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/lists"
 FS2_REPO="Flowseal/zapret-discord-youtube"
 FS2_BRANCH="main"
+
+# Игровые порты: в Flowseal это переменная %GameFilterTCP%, которую подставляет
+# service.bat. Берём набор из эталонного конфига Routerich — те же игры, но
+# фиксированные порты, без общего ipset.
+FS2_GAME_TCP="2802,2302,2502,3478-3480,3724,6000-8000,8085,8090,8100,8903,8904,25565,27015-27030,27036-27037,50001,60442"
+FS2_GAME_UDP="88,1024-2407,2409-4499,4502-19293,19345-49999,50101-65535"
+
+# Роли списков: имя файла Flowseal -> роль -> секция uci и путь на роутере.
+FS2_ROLES="user|list_hosts_user|zapret_hosts_user.txt
+exclude|list_hosts_user_exclude|zapret_hosts_user_exclude.txt
+youtube|list_hosts_youtube|zapret_hosts_youtube.txt
+ipex|list_zapret_ip_exclude|zapret-ip-exclude.txt"
 
 FS2_ALIST="general.bat
 general (ALT).bat
@@ -23610,9 +23624,19 @@ FS2_AWK='function tokenize(s,   i, n, c, cur, q) {
 
 function base(v,   x) {
 	x = v
+	sub(/^%[^%]*%/, "", x)
 	sub(/^.*[\\\/]/, "", x)
-	sub(/^%[^%]+%/, "", x)
 	return x
+}
+
+function role(v,   f) {
+	f = base(v)
+	if (f == "list-general.txt" || f == "list-general-user.txt") return "user"
+	if (f == "list-exclude.txt" || f == "list-exclude-user.txt") return "exclude"
+	if (f == "list-google.txt" || f == "list-youtube.txt") return "youtube"
+	if (f == "ipset-exclude.txt" || f == "ipset-exclude-user.txt") return "ipex"
+	if (f == "list-discord.txt") return "discord"
+	return ""
 }
 
 function builtin(a) {
@@ -23636,15 +23660,16 @@ function blobsec(alias,   bare, file) {
 
 function rewrite(t,   out, pre, alias, key, val) {
 	out = ""
-	while (match(t, /blob=[A-Za-z0-9_]+/)) {
+	while (match(t, /blob=[A-Za-z0-9_.]+/)) {
 		pre = substr(t, 1, RSTART - 1)
 		alias = substr(t, RSTART + 5, RLENGTH - 5)
+		sub(/\.bin$/, "", alias)
 		t = substr(t, RSTART + RLENGTH)
 		out = out pre "blob=" blobsec(alias)
 	}
 	t = out t
 	out = ""
-	while (match(t, /(seqovl_pattern|pattern)=[A-Za-z0-9_]+/)) {
+	while (match(t, /(seqovl_pattern|pattern)=[A-Za-z0-9_.]+/)) {
 		pre = substr(t, 1, RSTART - 1)
 		val = substr(t, RSTART, RLENGTH)
 		t = substr(t, RSTART + RLENGTH)
@@ -23652,7 +23677,8 @@ function rewrite(t,   out, pre, alias, key, val) {
 		sub(/=.*/, "", key)
 		alias = val
 		sub(/^.*=/, "", alias)
-		if (alias in ALIAS) out = out pre key "=" blobsec(alias)
+		sub(/\.bin$/, "", alias)
+		if ((alias in ALIAS) || alias ~ /^(quic_|tls_|stun|ACTIVE_)/) out = out pre key "=" blobsec(alias)
 		else out = out pre key "=" alias
 	}
 	return out t
@@ -23680,51 +23706,73 @@ function expand(b,   k, t, nm) {
 	}
 	for (k = 1; k <= cnt[b]; k++) {
 		t = tk[b, k]
-		if (t !~ /^--import=/) emit[++ec] = t
+		if (t !~ /^--/) continue
+		if (t ~ /^--(import|template|lua-init|wf-tcp|wf-udp)=/) continue
+		emit[++ec] = t
 	}
 }
 
-function proc(t, si,   v, a, k, i) {
+function proc(t, si,   v, a, k, i, r) {
 	if (t ~ /^--name=/) { NAME = substr(t, 8); return }
-	if (t ~ /^--filter-tcp=/) { PORT = substr(t, 14); PROTO["tcp"] = 1; return }
-	if (t ~ /^--filter-udp=/) { if (PORT == "") PORT = substr(t, 14); PROTO["udp"] = 1; return }
+	if (t ~ /^--filter-tcp=/) {
+		v = substr(t, 14)
+		if (v ~ /GameFilterTCP/) v = GAMETCP
+		PORT = v; PROTO["tcp"] = 1; return
+	}
+	if (t ~ /^--filter-udp=/) {
+		v = substr(t, 14)
+		if (v ~ /GameFilterUDP/) v = GAMEUDP
+		if (PORT == "") PORT = v
+		PROTO["udp"] = 1; return
+	}
 	if (t ~ /^--filter-l7=/) {
 		v = substr(t, 13); k = split(v, a, ",")
 		for (i = 1; i <= k; i++) nL7 = addord(L7M, L7L, nL7, a[i])
 		return
 	}
+	if (t ~ /^--payload=/) { PAY = substr(t, 11); SC[++nsc] = t; return }
+	if (t ~ /^--out-range=/ || t ~ /^--in-range=/) { SC[++nsc] = t; return }
 	if (t ~ /^--filter-l3=/) return
+	if (t ~ /^--hostlist-domains=/) {
+		print si "\tNOTE\tдомены в строке отброшены: " substr(t, 20)
+		return
+	}
 	if (t ~ /^--hostlist=/) {
 		v = base(substr(t, 12))
-		if (v in LISTMAP) nHL = addord(HLM, HLL, nHL, LISTMAP[v])
+		r = role(v)
+		if (r != "") nHL = addord(HLM, HLL, nHL, r)
 		else print si "\tSKIP\tнезнакомый список хостов: " v
 		return
 	}
 	if (t ~ /^--hostlist-exclude=/) {
 		v = base(substr(t, 20))
-		if (v in LISTMAP) nHX = addord(HXM, HXL, nHX, LISTMAP[v])
+		r = role(v)
+		if (r != "") nHX = addord(HXM, HXL, nHX, r)
 		else print si "\tSKIP\tнезнакомый список исключений: " v
 		return
 	}
 	if (t ~ /^--ipset-exclude=/) {
 		v = base(substr(t, 17))
-		if (v in LISTMAP) nIPX = addord(IPXM, IPXL, nIPX, LISTMAP[v])
+		r = role(v)
+		if (r != "") nIPX = addord(IPXM, IPXL, nIPX, r)
 		else print si "\tSKIP\tнезнакомый ipset исключений: " v
 		return
 	}
 	if (t ~ /^--ipset=/) {
-		print si "\tSKIP\tстратегия по общему ipset не переносится: " base(substr(t, 9))
-		IPBAD = 1
+		# В Flowseal это «все адреса из ipset-all.txt». В Zapret2 такой общей
+		# секции нет, а без неё блок работает по портам — как games_tcp
+		# в эталонном конфиге.
+		print si "\tNOTE\tобщий ipset отброшен — блок работает по портам"
 		return
 	}
 	if (t ~ /^--template=/) return
 	if (t ~ /^--import=/) return
-	if (t ~ /^--blob=/) { BD[++nbd] = t; return }
-	if (t ~ /^--lua-init=/) { print si "\tSKIP\tтолько для Windows: " t; return }
+	if (t ~ /^--blob=/) return
+	if (t ~ /^--lua-init=/) { print si "\tSKIP\tтолько для Windows: " base(t); return }
 	if (t ~ /^(--wf-tcp|--wf-udp)/) return
 	if (t ~ /^%/) return
-	if (t ~ /blobs\.lua/) { print si "\tSKIP\tтолько для Windows: " t; return }
-	if (t ~ /wssize_compensate/) { print si "\tSKIP\tне поддержано ядром: " t; return }
+	if (t ~ /blobs\.lua/) { print si "\tSKIP\tтолько для Windows: " base(t); return }
+	if (t ~ /wssize_compensate/) { print si "\tSKIP\tне поддержано: " t; return }
 	SC[++nsc] = rewrite(t)
 }
 
@@ -23757,15 +23805,8 @@ BEGIN {
 	ALIAS["tls_google3"] = "tls_clienthello_www_google_com_3.bin"
 	ALIAS["tls_sferum"] = "tls_clienthello_www_sferum_ru.bin"
 	ALIAS["live_tls"] = "cloned_tls"
-
-	LISTMAP["list-general.txt"] = "list_hosts_user"
-	LISTMAP["list-google.txt"] = "list_hosts_youtube"
-	LISTMAP["list-exclude.txt"] = "list_hosts_user_exclude"
-	LISTMAP["ipset-exclude.txt"] = "list_zapret_ip_exclude"
-	LISTMAP["ipset-all.txt"] = "list_zapret_ip_exclude"
-	LISTMAP["list-general-user.txt"] = "list_hosts_user"
-	LISTMAP["list-exclude-user.txt"] = "list_hosts_user_exclude"
-	LISTMAP["ipset-exclude-user.txt"] = "list_zapret_ip_exclude"
+	GAMETCP = ENVIRON["FS2_GAME_TCP"]
+	GAMEUDP = ENVIRON["FS2_GAME_UDP"]
 }
 
 {
@@ -23779,6 +23820,18 @@ BEGIN {
 	line = pend line
 	pend = ""
 	if (line ~ /^[ \t]*$/) next
+	if (line ~ /--wf-tcp-out=/) {
+		t = line
+		sub(/.*--wf-tcp-out=/, "", t)
+		sub(/[ \t].*/, "", t)
+		WFT = t
+	}
+	if (line ~ /--wf-udp-out=/) {
+		t = line
+		sub(/.*--wf-udp-out=/, "", t)
+		sub(/[ \t].*/, "", t)
+		WFU = t
+	}
 	l = tolower(line)
 	if (l ~ /^@?echo([ \t:=(]|\.|$)/) next
 	if (l ~ /^(chcp|cd|call|set|exit|start|title|color|cls|pause)([ \t]|$)/) next
@@ -23789,11 +23842,16 @@ BEGIN {
 
 END {
 	if (pend != "") all = all " " pend
+	# глобальные порты захвата: именно они попадают в nfqws_ports_*
+	w = WFT; gsub(/%GameFilterTCP%/, GAMETCP, w); gsub(/%GameFilterUDP%/, GAMEUDP, w)
+	if (w != "") print "0\tWF\tTCP\t" w
+	w = WFU; gsub(/%GameFilterTCP%/, GAMETCP, w); gsub(/%GameFilterUDP%/, GAMEUDP, w)
+	if (w != "") print "0\tWF\tUDP\t" w
 	nt = tokenize(all)
-	nb = 0
+	nb = 1
+	cnt[1] = 0
 	for (i = 1; i <= nt; i++) {
 		if (tok[i] == "--new") { nb++; cnt[nb] = 0; continue }
-		if (nb == 0) continue
 		tk[nb, ++cnt[nb]] = tok[i]
 	}
 	for (i = 1; i <= nb; i++) {
@@ -23810,25 +23868,23 @@ END {
 	for (i = 1; i <= nb; i++) {
 		if (!(i in hasname)) continue
 		split("", PROTO); split("", L7M); split("", HLM); split("", HXM)
-		split("", IPXM); split("", SC); split("", BD); split("", BL); split("", seen)
+		split("", IPXM); split("", SC); split("", BL); split("", seen)
 		split("", L7L); split("", HLL); split("", HXL); split("", IPXL)
-		NAME = ""; PORT = ""; IPBAD = 0
-		nsc = 0; nbd = 0; ec = 0; nL7 = 0; nHL = 0; nHX = 0; nIPX = 0
+		NAME = ""; PORT = ""; PAY = ""
+		nsc = 0; ec = 0; nL7 = 0; nHL = 0; nHX = 0; nIPX = 0
 		si++
 		expand(i)
 		for (j = 1; j <= ec; j++) proc(emit[j], si)
 		print si "\tNAME\t" NAME
 		if (PORT ~ /%/) { print si "\tSKIP\tв порте переменная Windows: " PORT; continue }
 		print si "\tPORT\t" (PORT == "" ? "443" : PORT)
-		if (IPBAD) { print si "\tBAD\t1"; continue }
 		if ("tcp" in PROTO) print si "\tPROTO\t" "tcp"
 		if ("udp" in PROTO) print si "\tPROTO\t" "udp"
-		if (nL7 == 0 && ("tcp" in PROTO)) print si "\tL7\t" "tls"
+		if (nL7 == 0 && ("tcp" in PROTO) && PAY !~ /all/) print si "\tL7\t" "tls"
 		for (k = 1; k <= nL7; k++) print si "\tL7\t" L7L[k]
 		for (k = 1; k <= nHL; k++) print si "\tHL\t" HLL[k]
 		for (k = 1; k <= nHX; k++) print si "\tHX\t" HXL[k]
 		for (k = 1; k <= nIPX; k++) print si "\tIPX\t" IPXL[k]
-		for (k = 1; k <= nbd; k++) print si "\tBD\t" BD[k]
 		for (k in BL) print si "\tBLOB\t" k
 		for (k = 1; k <= nsc; k++) print si "\tSC\t" SC[k]
 		print si "\tEND\t" nsc
@@ -23839,14 +23895,13 @@ _fs2_enc() {
 	printf '%s' "$1" | sed 's/ /%20/g; s/(/%28/g; s/)/%29/g'
 }
 
-_fs2_parse() { awk "$FS2_AWK" "$1" 2>/dev/null; }
+_fs2_parse() { FS2_GAME_TCP="$FS2_GAME_TCP" FS2_GAME_UDP="$FS2_GAME_UDP" awk "$FS2_AWK" "$1" 2>/dev/null; }
 
+# Имя для списка: как в репозитории Flowseal, без .bat. general.bat -> general.
 _fs2_short() {
 	local n="$1"
-	n="${n#general}"
 	n="${n%.bat}"
-	n="$(printf '%s' "$n" | sed 's/^ *//; s/ *$//')"
-	printf '%s' "${n:-по умолчанию}"
+	printf '%s' "${n:-general}"
 }
 
 _fs2_last_json() {
@@ -23866,6 +23921,140 @@ _fs2_cur() {
 		END { if (n != "") print n, e }' | awk '$2 == "1" { print $1; exit }'
 }
 
+# ---------------------------------------------------------------- списки
+# Секции списков ищутся в живом конфиге по пути файла, а не по имени: у
+# разных сборок имена разные, а файлы одни и те же.
+_fs2_list_map() {
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -v Q="'" '
+		/^config list / { n = $0; sub(/^config list /, "", n); gsub(/\047/, "", n); gsub(/"/, "", n); nm = n; next }
+		/^[ \t]*option path / { p = $0; sub(/^[ \t]*option path /, "", p); gsub(/\047/, "", p); gsub(/"/, "", p); if (nm != "") { print nm "\t" p; nm = "" } }'
+}
+
+_fs2_role_section() {
+	local role="$1" row r sec file base want
+	while IFS="$FS2_TAB" read -r r sec file; do
+		[ "$r" = "$role" ] && { printf '%s\t%s' "$sec" "$file"; return 0; }
+	done <<E
+$FS2_ROLES
+E
+	return 0
+}
+
+# Находит секцию для роли или заводит её с каноническим путём. Заодно следит,
+# чтобы файл существовал: uci2config молча пропускает список без файла.
+_fs2_ensure_list() {
+	local role="$1" want_sec want_file cur m sec file src
+	want_sec="$(printf '%s\n' "$FS2_ROLES" | awk -F'|' -v R="$role" '$1 == R { print $2 }')"
+	want_file="$(printf '%s\n' "$FS2_ROLES" | awk -F'|' -v R="$role" '$1 == R { print $3 }')"
+	[ -n "$want_sec" ] || return 1
+
+	# уже есть секция с таким файлом?
+	cur="$(printf '%s\n' "$FS2_LMAP" | awk -F'\t' -v F="$want_file" '$2 ~ F"$" { print $1; exit }')"
+	if [ -z "$cur" ]; then
+		# или с ожидаемым именем?
+		cur="$(printf '%s\n' "$FS2_LMAP" | awk -F'\t' -v N="$want_sec" '$1 == N { print $1; exit }')"
+	fi
+	if [ -z "$cur" ]; then
+		_fs2_add_list "$want_sec" "$FS2_IPSET/$want_file" || return 1
+		FS2_LMAP="$FS2_LMAP
+$want_sec	$FS2_IPSET/$want_file"
+		cur="$want_sec"
+	fi
+	printf '%s' "$cur"
+}
+
+# Секцию списка добавляем перед первой стратегией — рядом с остальными.
+_fs2_add_list() {
+	local sec="$1" p="$2" tmp="$ZM_STATE_DIR/fs2.lst.$$"
+	tr -d '\r' < "$Z2_CONF" | awk -v S="$sec" -v P="$p" '
+		BEGIN { q = sprintf("%c", 39); done = 0 }
+		!done && /^config strategy / {
+			printf "config list %s%s%s\n\toption path %s%s%s\n\n", q, S, q, q, P, q
+			done = 1
+		}
+		{ print }
+		END {
+			if (!done)
+				printf "\nconfig list %s%s%s\n\toption path %s%s%s\n", q, S, q, q, P, q
+		}' > "$tmp" || { rm -f "$tmp"; return 1; }
+	_z2c_valid "$tmp" || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$Z2_CONF"
+}
+
+_fs2_list_file() {
+	local role="$1" src
+	case "$role" in
+		user) src="list-general.txt" ;;
+		exclude) src="list-exclude.txt" ;;
+		youtube) src="list-google.txt" ;;
+		*) return 0 ;;
+	esac
+	local f
+	if [ "$role" = user ]; then f="$FS2_IPSET/zapret_hosts_user.txt"
+	elif [ "$role" = exclude ]; then f="$FS2_IPSET/zapret_hosts_user_exclude.txt"
+	else f="$FS2_IPSET/zapret_hosts_youtube.txt"; fi
+	[ -s "$f" ] && return 0
+	mkdir -p "$FS2_IPSET" 2>/dev/null
+	_zm_fetch "$FS2_ALISTS/$src" "$f.zmdl" 25 && mv -f "$f.zmdl" "$f" 2>/dev/null
+	rm -f "$f.zmdl" 2>/dev/null
+	[ -f "$f" ] || : > "$f" 2>/dev/null
+	return 0
+}
+
+# ---------------------------------------------------------------- порты
+# nfqws_ports_* — это фильтр nftables: трафик вне этих портов до nfqws2 не
+# доходит. Поэтому объединяем текущее значение с портами всех блоков.
+_fs2_ports_calc() {
+	local out="$1" proto="$2" cur="$3"
+	printf '%s\n' "$out" | awk -F'\t' -v P="$proto" -v CUR="$cur" '
+		function add(s,   i, n, a, b, p) {
+			n = split(s, a, ",")
+			for (i = 1; i <= n; i++) {
+				if (a[i] == "") continue
+				if (a[i] ~ /^[0-9]+-[0-9]+$/) {
+					split(a[i], b, "-")
+					p = b[1]; while (p <= b[2]) { on[p] = 1; p++ }
+				} else if (a[i] ~ /^[0-9]+$/) on[a[i] + 0] = 1
+			}
+		}
+		$2 == "WF" && toupper($3) == toupper(P) { add($4); next }
+		$1 == 0 { next }
+		$2 == "BAD" || $2 == "SKIP" { bad[$1] = 1; next }
+		$2 == "PORT" { port[$1] = $3; next }
+		$2 == "PROTO" { proto[$1] = proto[$1] $3 ","; next }
+		END {
+			for (i in port) if (!bad[i] && index(proto[i], P ",")) add(port[i])
+			add(CUR)
+			s = ""; start = 0
+			for (p = 0; p <= 65535; p++) {
+				if (p in on) { if (!start) start = p; last = p }
+				else if (start) {
+					s = s (s == "" ? "" : ",") (start == last ? start : start "-" last)
+					start = 0
+				}
+			}
+			if (start) s = s (s == "" ? "" : ",") (start == last ? start : start "-" last)
+			print s
+		}'
+}
+
+_fs2_ports_write() {
+	local tcp="$1" udp="$2" tmp="$ZM_STATE_DIR/fs2.ports.$$"
+	tr -d '\r' < "$Z2_CONF" | awk -v T="$tcp" -v U="$udp" -v Q="'" '
+		/^config zapret2 / { inm = 1 }
+		inm && /^config / && $0 !~ /^config zapret2 / { inm = 0 }
+		inm && /^[ \t]*option nfqws_ports_tcp / { printf "\toption nfqws_ports_tcp %s%s%s\n", Q, T, Q; dt = 1; next }
+		inm && /^[ \t]*option nfqws_ports_udp / { printf "\toption nfqws_ports_udp %s%s%s\n", Q, U, Q; du = 1; next }
+		{ print }
+		END {
+			if (!dt || !du) print "  (не хватает опций портов в main)"
+		}' > "$tmp" || { rm -f "$tmp"; return 1; }
+	_z2c_valid "$tmp" || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$Z2_CONF"
+	return 0
+}
+
+# ------------------------------------------------------------- служебное
 fs2_list() {
 	local tmp="$JOBS_DIR/fs2.tree.$$" now age n sep=""
 	mkdir -p "$FS2_BAT" || return 1
@@ -23875,8 +24064,6 @@ fs2_list() {
 		age=$((now - $(date -r "$FS2_LIST" +%s 2>/dev/null || echo 0)))
 	fi
 	if [ "$age" -gt 86400 ]; then
-		# GitHub отдаёт JSON одной строкой: режем по запятым, иначе sed
-		# заменит только первое вхождение и в списке останется один файл.
 		if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$tmp" 25; then
 			tr '{},' '\n\n\n' < "$tmp" |
 				sed -n 's/.*"path": *"\(general[^"]*\.bat\)".*/\1/p' > "$FS2_LIST.new"
@@ -23925,33 +24112,72 @@ _fs2_get() {
 	return 1
 }
 
+# Что встанет: блоки, порты, списки и блобы — до всякой записи в конфиг.
 fs2_preview() {
-	local f out
+	local f out tcp udp rmf sec r
 	f="$(_fs2_get "$1")" || { printf '{"error":"%s"}\n' "$(esc "файл не скачался: $FS2_ERR")"; return 1; }
 	out="$(_fs2_parse "$f")"
-	printf '{"ok":true,"file":"%s","items":[' "$(esc "$1")"
-	printf '%s\n' "$out" | awk -F'\t' '
+	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
+	FS2_LMAP="$(_fs2_list_map)"
+	tcp="$(_fs2_ports_calc "$out" tcp "$(_fs2_ports_get tcp)")"
+	udp="$(_fs2_ports_calc "$out" udp "$(_fs2_ports_get udp)")"
+	rmf="$ZM_STATE_DIR/fs2.prm.$$"
+	: > "$rmf"
+	for r in user exclude youtube ipex; do
+		sec="$(printf '%s\n' "$FS2_LMAP" | awk -F"\t" -v R="$r" -v F="$(_fs2_role_file "$r")" '$2 ~ F"$" { print $1; exit }')"
+		[ -n "$sec" ] || sec="$(printf '%s\n' "$FS2_ROLES" | awk -F'|' -v R="$r" '$1 == R { print $2 }')"
+		[ -n "$sec" ] && printf '%s\t%s\n' "$r" "$sec" >> "$rmf"
+	done
+	printf '{"ok":true,"file":"%s","ports_tcp":"%s","ports_udp":"%s","items":[' \
+		"$(esc "$1")" "$(esc "$tcp")" "$(esc "$udp")"
+	printf '%s\n' "$out" | awk -F'\t' -v RMF="$rmf" '
 		function j(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+		function sec(v,   n, a, i, out) {
+			if (v == "") return ""
+			n = split(v, a, ",")
+			out = ""
+			for (i = 1; i <= n; i++) {
+				if (a[i] == "") continue
+				out = out (out == "" ? "" : ",") ((a[i] in RM) ? RM[a[i]] : a[i])
+			}
+			return out
+		}
+		BEGIN { while ((getline l < RMF) > 0) { split(l, a, "\t"); RM[a[1]] = a[2] }; close(RMF) }
+		$1 == 0 { next }
 		$2 == "NAME" { i = $1; nm[i] = $3; ord[++k] = i }
 		$2 == "PORT" { port[i] = $3 }
 		$2 == "PROTO" { proto[i] = (proto[i] == "" ? $3 : proto[i] "+" $3) }
 		$2 == "L7" { l7[i] = (l7[i] == "" ? $3 : l7[i] "," $3) }
 		$2 == "HL" { hl[i] = (hl[i] == "" ? $3 : hl[i] "," $3) }
+		$2 == "HX" { hx[i] = (hx[i] == "" ? $3 : hx[i] "," $3) }
+		$2 == "BLOB" { bl[i] = bl[i] " " $3 }
 		$2 == "SC" { sc[i] = sc[i] + 1 }
-		$2 == "BAD" { bad[$1] = 1 }
 		$2 == "SKIP" { sk[$1] = (sk[$1] == "" ? $3 : sk[$1] "; " $3) }
+		$2 == "NOTE" { nt[$1] = (nt[$1] == "" ? $3 : nt[$1] "; " $3) }
 		END {
 			for (o = 1; o <= k; o++) {
 				i = ord[o]
-				if (bad[i]) why = "работает по общему ipset"
-				else if (sk[i] != "") why = sk[i]
+				if (sk[i] != "") why = sk[i]
 				else if (sc[i] == 0) why = "нет аргументов"
 				else why = ""
-				printf "%s{\"name\":\"%s\",\"port\":\"%s\",\"proto\":\"%s\",\"l7\":\"%s\",\"lists\":\"%s\",\"lines\":%d,\"why\":\"%s\"}", \
-					(o > 1 ? "," : ""), j(nm[i]), j(port[i]), j(proto[i]), j(l7[i]), j(hl[i]), sc[i], j(why)
+				gsub(/^ +| +$/, "", bl[i])
+				printf "%s{\"name\":\"%s\",\"port\":\"%s\",\"proto\":\"%s\",\"l7\":\"%s\",\"lists\":\"%s\",\"excl\":\"%s\",\"blobs\":\"%s\",\"lines\":%d,\"why\":\"%s\",\"note\":\"%s\"}", \
+					(o > 1 ? "," : ""), j(nm[i]), j(port[i]), j(proto[i]), j(l7[i]), j(sec(hl[i])), j(sec(hx[i])), j(bl[i]), sc[i], j(why), j(nt[i])
 			}
 		}'
+	rm -f "$rmf"
 	printf ']}\n'
+}
+
+_fs2_role_file() {
+	printf '%s\n' "$FS2_ROLES" | awk -F'|' -v R="$1" '$1 == R { print $3 }'
+}
+
+_fs2_ports_get() {
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -v K="nfqws_ports_$1" '
+		/^config zapret2 / { f = 1; next }
+		f && /^config / { f = 0 }
+		f && $1 == "option" && $2 == K { print $3; exit }' | tr -d "'\""
 }
 
 _fs2_dl_blob() {
@@ -23977,8 +24203,6 @@ _fs2_has_blob() {
 	grep -qxF "config blob '$1'" "$Z2_CONF" 2>/dev/null
 }
 
-# Секцию blob вставляем перед первой стратегией: так её не снесёт ни замена
-# стратегий, ни откат конфига.
 _fs2_add_blob() {
 	local sec="$1" p="$2" tmp="$ZM_STATE_DIR/fs2.blob.$$"
 	tr -d '\r' < "$Z2_CONF" | awk -v S="$sec" -v P="$p" '
@@ -23996,8 +24220,6 @@ _fs2_add_blob() {
 	mv -f "$tmp" "$Z2_CONF"
 }
 
-# Секцию, которую завели мы, надо уметь и убрать: иначе после возврата
-# дефолта в конфиге останутся висячие blob-секции от Flowseal.
 _fs2_del_blob() {
 	local sec="$1" tmp="$ZM_STATE_DIR/fs2.del.$$"
 	tr -d '\r' < "$Z2_CONF" | awk -v H="config blob '$sec'" '
@@ -24015,8 +24237,6 @@ _fs2_track() {
 	printf '%s\n' "$1" >> "$FS2_DIR/blobs"
 }
 
-# $1 — файл с секциями, которые нужны сейчас. Всё остальное, что завели мы,
-# убираем из конфига и из списка.
 _fs2_prune() {
 	local keep="$1" sec
 	[ -s "$FS2_DIR/blobs" ] || return 0
@@ -24036,16 +24256,11 @@ _fs2_prune() {
 _fs2_snapshot() {
 	[ -s "$FS2_SNAP" ] && return 0
 	mkdir -p "$FS2_DIR" || return 0
-	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk '
-		/^config strategy / { f = 1 }
-		f && /^config / && $0 !~ /^config strategy / { f = 0 }
-		f { print }' > "$FS2_SNAP" 2>/dev/null
+	cp "$Z2_CONF" "$FS2_SNAP" 2>/dev/null
 	[ -s "$FS2_SNAP" ] || rm -f "$FS2_SNAP"
 	return 0
 }
 
-# Заменяем ВСЕ секции стратегий. Имена, порядок и галочки старых блоков не
-# переживают замену — в конфиге остаётся ровно то, что даёт файл Flowseal.
 _fs2_put() {
 	local body="$1" tmp="$ZM_STATE_DIR/fs2.new.$$" out rc
 	[ -s "$body" ] || { printf '{"error":"%s"}\n' "$(esc "ставить нечего — в файле нет подходящих блоков")"; return 1; }
@@ -24073,52 +24288,66 @@ _fs2_put() {
 }
 
 fs2_replace() {
-	local path="$1" f out list map need body bl n skipn total rc
+	local path="$1" f out map need body role_map bl n skipn total rc tcp udp
 	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
 	case "$path" in general*.bat) ;; *) printf '{"error":"неверный файл Flowseal"}\n'; return 1 ;; esac
 	f="$(_fs2_get "$path")" || { printf '{"error":"%s"}\n' "$(esc "файл не скачался: $FS2_ERR")"; return 1; }
 	out="$(_fs2_parse "$f")"
 	[ -n "$out" ] || { printf '{"error":"файл не разобрался"}\n'; return 1; }
-
 	mkdir -p "$ZM_STATE_DIR"
-	list="$ZM_STATE_DIR/fs2.sel.$$"
-	map="$ZM_STATE_DIR/fs2.map.$$"
+	FS2_LMAP="$(_fs2_list_map)"
 
-	# Отбираем переносимые блоки и сразу придумываем имена секций uci.
+	map="$ZM_STATE_DIR/fs2.map.$$"
+	need="$ZM_STATE_DIR/fs2.need.$$"
+	role_map="$ZM_STATE_DIR/fs2.role.$$"
+	: > "$need"
+	: > "$role_map"
+
 	printf '%s\n' "$out" | awk -F'\t' '
 		function slug(s,  r) {
 			r = s
 			gsub(/[^A-Za-z0-9_]/, "_", r)
 			gsub(/_+/, "_", r)
-			sub(/^_+/, "", r)
-			sub(/_+$/, "", r)
+			sub(/^_+/, "", r); sub(/_+$/, "", r)
 			if (r == "") r = "blk"
 			if (r ~ /^[0-9]/) r = "s" r
 			return r
 		}
+		$1 == 0 { next }
 		$2 == "NAME" { nm[$1] = $3; ord[++k] = $1; next }
 		$2 == "SC" { sc[$1] = sc[$1] + 1; next }
-		{ if ($2 == "BAD") bad[$1] = 1; else if ($2 == "SKIP") sk[$1] = 1 }
+		$2 == "SKIP" { sk[$1] = 1 }
 		END {
 			for (o = 1; o <= k; o++) {
 				i = ord[o]
-				if (bad[i] || sk[i] || sc[i] == 0) continue
-				base = slug(nm[i])
-				r = base
-				c = 0
+				if (sk[i] || sc[i] == 0) continue
+				base = slug(nm[i]); r = base; c = 0
 				while (r in used) { c++; r = base "_" c }
 				used[r] = 1
 				print i "\t" r
 			}
 		}' > "$map"
 	[ -s "$map" ] || {
-		rm -f "$map"
+		rm -f "$map" "$need" "$role_map"
 		printf '{"error":"%s"}\n' "$(esc "в этом файле нет ни одной переносимой стратегии")"
 		return 1
 	}
 
-	need="$ZM_STATE_DIR/fs2.need.$$"
-	: > "$need"
+	# Роли списков -> секции uci. Списки заводим заранее, до записи стратегий.
+	while IFS= read -r role; do
+		[ -n "$role" ] || continue
+		sec="$(_fs2_ensure_list "$role")" || {
+			rm -f "$map" "$need" "$role_map"
+			printf '{"error":"%s"}\n' "$(esc "не удалось завести секцию списка для $role")"
+			return 1
+		}
+		printf '%s\t%s\n' "$role" "$sec" >> "$role_map"
+		_fs2_list_file "$role"
+	done <<E
+$(printf '%s\n' "$out" | awk -F'\t' '$1 != 0 && ($2 == "HL" || $2 == "HX" || $2 == "IPX") { print $3 }' | sort -u)
+E
+
+	# Блобы: скачать и завести секции, иначе nfqws2 не поднимется.
 	while IFS="$FS2_TAB" read -r idx sec; do
 		[ -n "$idx" ] || continue
 		for bl in $(printf '%s\n' "$out" | awk -F'\t' -v I="$idx" '$1 == I && $2 == "BLOB" { print $3 }'); do
@@ -24126,12 +24355,12 @@ fs2_replace() {
 			printf '%s\n' "blob_${bl%.bin}" >> "$need"
 			_fs2_has_blob "blob_${bl%.bin}" && continue
 			if ! _fs2_dl_blob "$bl"; then
-				rm -f "$map" "$need"
+				rm -f "$map" "$need" "$role_map"
 				printf '{"error":"%s"}\n' "$(esc "не скачался blob-файл $bl — стратегия не заменена")"
 				return 1
 			fi
 			_fs2_add_blob "blob_${bl%.bin}" "$FS2_FAKE/$bl" || {
-				rm -f "$map" "$need"
+				rm -f "$map" "$need" "$role_map"
 				printf '{"error":"%s"}\n' "$(esc "не удалось добавить секцию blob для $bl")"
 				return 1
 			}
@@ -24141,19 +24370,22 @@ fs2_replace() {
 	_fs2_prune "$need"
 
 	body="$ZM_STATE_DIR/fs2.body.$$"
-	printf '%s\n' "$out" | awk -F'\t' -v MAP="$map" -v Q="'" '
+	printf '%s\n' "$out" | awk -F'\t' -v MAP="$map" -v RM="$role_map" -v Q="'" '
 		BEGIN {
 			while ((getline l < MAP) > 0) { split(l, a, "\t"); sec[a[1]] = a[2]; ord[++m] = a[1] }
 			close(MAP)
+			while ((getline l < RM) > 0) { split(l, a, "\t"); role[a[1]] = a[2] }
+			close(RM)
 		}
+		$1 == 0 { next }
 		{
 			i = $1; k = $2; v = $3
 			if (k == "PORT") port[i] = v
 			else if (k == "PROTO") proto[i] = proto[i] (proto[i] == "" ? "" : ",") v
 			else if (k == "L7") l7[i] = l7[i] (l7[i] == "" ? "" : ",") v
-			else if (k == "HL") hl[i] = hl[i] v "\n"
-			else if (k == "HX") hx[i] = hx[i] v "\n"
-			else if (k == "IPX") ipx[i] = ipx[i] v "\n"
+			else if (k == "HL") { if (v in role) hl[i] = hl[i] role[v] "\n" }
+			else if (k == "HX") { if (v in role) hx[i] = hx[i] role[v] "\n" }
+			else if (k == "IPX") { if (v in role) ipx[i] = ipx[i] role[v] "\n" }
 			else if (k == "SC") {
 				line = v
 				gsub(/\047/, "", line)
@@ -24189,74 +24421,55 @@ fs2_replace() {
 			}
 		}' > "$body"
 
+	# Порты захвата: объединяем с текущими, иначе трафик не дойдёт до nfqws2.
+	tcp="$(_fs2_ports_calc "$out" tcp "$(_fs2_ports_get tcp)")"
+	udp="$(_fs2_ports_calc "$out" udp "$(_fs2_ports_get udp)")"
+	[ -n "$tcp" ] && [ -n "$udp" ] && _fs2_ports_write "$tcp" "$udp"
+
 	FS2_RUN=false
 	rc=0
 	_fs2_put "$body" || rc=1
 	if [ "$rc" != 0 ]; then
-		rm -f "$map" "$need" "$body"
+		rm -f "$map" "$need" "$role_map" "$body"
 		return 1
 	fi
 	n="$(grep -c '^config strategy ' "$body" 2>/dev/null)"
-	total="$(printf '%s\n' "$out" | awk -F'\t' '$2 == "NAME" { c++ } END { print c + 0 }')"
+	total="$(printf '%s\n' "$out" | awk -F'\t' '$1 != 0 && $2 == "NAME" { c++ } END { print c + 0 }')"
 	skipn=$((total - ${n:-0}))
-	rm -f "$map" "$need" "$body"
+	rm -f "$map" "$need" "$role_map" "$body"
 	mkdir -p "$FS2_DIR"
 	printf '%s\n\n' "$path" > "$FS2_DIR/last"
-	printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","running":%s}\n' \
-		"${n:-0}" "$skipn" "$(esc "$path")" "$FS2_RUN"
+	printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","ports_tcp":"%s","ports_udp":"%s","running":%s}\n' \
+		"${n:-0}" "$skipn" "$(esc "$path")" "$(esc "$tcp")" "$(esc "$udp")" "$FS2_RUN"
 }
 
-# Вернуть стратегии, которые ставит пакет при установке.
+# Штатный конфиг целиком — файл из репозитория Zapret-Manager.
 fs2_default() {
-	local src="" body="$ZM_STATE_DIR/fs2.def.$$" n bl rc
+	local url="$FS2_DEF_URL" tmp="$ZM_STATE_DIR/fs2.def.$$" n out rc
 	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
-	for src in "$FS2_DEFCONF" /etc/config/zapret2-opkg /etc/config/zapret2.apk-new "$FS2_SNAP"; do
-		[ -s "$src" ] || continue
-		tr -d '\r' < "$src" 2>/dev/null | grep -q '^config strategy ' && break
-		src=""
-	done
-	[ -n "$src" ] || {
-		printf '{"error":"%s"}\n' "$(esc "не нашёл исходный набор стратегий: нет /opt/zapret2/defaults/zapret2.uci")"
+	mkdir -p "$ZM_STATE_DIR"
+	rm -f "$tmp"
+	_zm_fetch "$url" "$tmp" 60 || {
+		rm -f "$tmp"
+		printf '{"error":"%s"}\n' "$(esc "не удалось скачать штатный конфиг с GitHub")"
 		return 1
 	}
-
-	tr -d '\r' < "$src" | awk '
-		/^config strategy / { f = 1 }
-		f && /^config / && $0 !~ /^config strategy / { f = 0 }
-		f { print }' > "$body"
-	if [ ! -s "$body" ]; then
-		rm -f "$body"
-		printf '{"error":"%s"}\n' "$(esc "в $src нет ни одной стратегии")"
+	_z2c_valid "$tmp" || {
+		rm -f "$tmp"
+		printf '{"error":"%s"}\n' "$(esc "скачанный файл не похож на конфиг Zapret2")"
 		return 1
-	fi
-
-	# Страховка: если в живом конфиге нет секции blob, а файл на месте — добавим,
-	# иначе nfqws2 не поднимется.
-	for bl in $(tr -d '\r' < "$body" |
-		grep -o '\(blob\|seqovl_pattern\|pattern\)=[A-Za-z0-9_]*' |
-		sed 's/^[a-z_]*=//' | sort -u); do
-		case "$bl" in 0x*|zero*|fake_default_*|cloned_tls) continue ;; esac
-		_fs2_has_blob "$bl" && continue
-		[ -f "$FS2_FAKE/$bl.bin" ] || continue
-		_fs2_add_blob "$bl" "$FS2_FAKE/$bl.bin" || {
-			rm -f "$body"
-			printf '{"error":"%s"}\n' "$(esc "не удалось вернуть секцию blob $bl")"
-			return 1
-		}
-	done
-
+	}
 	_fs2_prune ""
-
 	FS2_RUN=false
-	rc=0
-	_fs2_put "$body" || rc=1
-	if [ "$rc" != 0 ]; then
-		rm -f "$body"
-		return 1
-	fi
-	n="$(grep -c '^config strategy ' "$body" 2>/dev/null)"
-	rm -f "$body"
-	printf '{"ok":true,"installed":%s,"source":"%s","running":%s}\n' "${n:-0}" "$(esc "$src")" "$FS2_RUN"
+	out="$(_z2c_put "$tmp")"
+	rc=$?
+	[ "$rc" = 0 ] || { rm -f "$tmp"; printf '%s\n' "$out"; return 1; }
+	FS2_RUN="$(printf '%s' "$out" | grep -o '"running":[a-z]*' | head -n1 | sed 's/.*://')"
+	[ -n "$FS2_RUN" ] || FS2_RUN=false
+	n="$(grep -c '^config strategy ' "$tmp" 2>/dev/null)"
+	rm -f "$tmp"
+	printf '{"ok":true,"installed":%s,"ports_tcp":"%s","ports_udp":"%s","running":%s}\n' \
+		"${n:-0}" "$(esc "$(_fs2_ports_get tcp)")" "$(esc "$(_fs2_ports_get udp)")" "$FS2_RUN"
 }
 ZM_INSTALLER_EOF
 
@@ -61428,8 +61641,9 @@ function z2StratCard(view) {
 			var SEL = { 'class': 'cbi-input-select', 'style': 'flex:1 1 auto; min-width:0; width:auto; max-width:100%' };
 			var fileSel = E('select', SEL);
 			var nowLine = E('p', { 'class': 'zm-hint' });
+			var portsLine = E('p', { 'class': 'zm-hint' });
 			var willLine = E('p', { 'class': 'zm-hint' });
-			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Заменить всё');
+			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Заменить');
 			var defB = E('button', { 'class': 'cbi-button', 'click': function() { backToDefault(); } }, 'Вернуть как при установке');
 			var note = E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' });
 
@@ -61469,9 +61683,10 @@ function z2StratCard(view) {
 				var g = good(), bad = items.length - g.length;
 				if (!items.length) { willLine.textContent = ''; return; }
 				var names = g.map(function(b) { return b.name; }).join(', ');
-				willLine.textContent = 'Встанет ' + g.length + (g.length === 1 ? ' блок' : ' блока') +
-					(g.length ? ': ' + names : '') +
-					(bad ? '. Не переносятся: ' + bad + ' (по общему ipset или Windows-переменные)' : '');
+				var out = 'Встанет ' + g.length + (g.length === 1 ? ' блок' : ' блоков') +
+					(g.length ? ': ' + names : '') + '.';
+				if (bad) out += ' Не переносятся: ' + bad + '.';
+				willLine.textContent = out;
 				applyB.disabled = busy || !g.length;
 			}
 
@@ -61484,6 +61699,7 @@ function z2StratCard(view) {
 				return zm.fs2Preview(p).then(function(res) {
 					if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
 					items = res.items || [];
+					portsLine.textContent = 'Порты захвата: TCP ' + (res.ports_tcp || '—') + ', UDP ' + (res.ports_udp || '—');
 					say('');
 					drawWill();
 				}).catch(function(e) { say(why(e), true); });
@@ -61526,8 +61742,8 @@ function z2StratCard(view) {
 				var g = good();
 				if (!g.length) { say('В этом файле нет переносимых блоков', true); return; }
 				zm.ask('Заменить все стратегии Zapret2 на «' + fileSel.options[fileSel.selectedIndex].textContent + '»?\n\n' +
-					'Текущие блоки будут удалены целиком: их имена, порядок и галочки не сохранятся. ' +
-					'Вместо них встанут ' + g.length + ' блока из файла ' + p + '.', { danger: true, okText: 'Заменить' })
+					'Текущие блоки удаляются целиком: имена, порядок и галочки не сохранятся. ' +
+					'Встанут ' + g.length + ' блока из файла ' + p + ', порты захвата подстроятся под них.', { danger: true, okText: 'Заменить' })
 					.then(function(ok) {
 						if (!ok) return;
 						lock(true);
@@ -61561,10 +61777,11 @@ function z2StratCard(view) {
 
 			return E('div', { 'class': 'zm-card zm-z2-fs2' }, [
 				E('h3', {}, 'Стратегии Flowseal'),
-				E('p', { 'class': 'zm-hint' }, 'Выбираете стратегию из Flowseal/zapret-discord-youtube — она встаёт вместо всех текущих блоков Zapret2. Старые блоки не остаются.'),
+				E('p', { 'class': 'zm-hint' }, 'Стратегия из Flowseal/zapret-discord-youtube встаёт вместо всех текущих блоков Zapret2 — имена, порядок и галочки прежних не сохраняются.'),
 				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Стратегия'), fileSel ]),
 				nowLine,
 				willLine,
+				portsLine,
 				E('div', { 'class': 'zm-actions' }, [ applyB, defB ]),
 				note
 			]);
