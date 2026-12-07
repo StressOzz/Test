@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.111
+# Version: 5.112
 ZM_VERSION_EOF
 set -e
 
@@ -1125,6 +1125,8 @@ fs2_list() { _zmE zapret fs2 && fs2_list "$@"; }
 fs2_preview() { _zmE zapret fs2 && fs2_preview "$@"; }
 fs2_replace() { _zmE zapret fs2 && fs2_replace "$@"; }
 fs2_default() { _zmE zapret fs2 && fs2_default "$@"; }
+fs2_bins() { _zmE zapret fs2 && fs2_bins "$@"; }
+fs2_job() { _zmE zapret fs2 && fs2_job "$@"; }
 z2_blob_set() { _zmL zapret && z2_blob_set "$@"; }
 do_str_refresh() { _zmL zapret && do_str_refresh "$@"; }
 str_refresh() { _zmL zapret && str_refresh "$@"; }
@@ -9802,9 +9804,11 @@ case "$cmd" in
 	z2_strat_block_get)                              z2_strat_block_get "$1" ;;
 	z2_strat_block_set)                              z2_strat_block_set "$1" "$2" ;;
 	fs2_list)                                      fs2_list ;;
-	fs2_preview)                                   fs2_preview "$1" "$2" "$3" "$4" ;;
-	fs2_replace)                                   fs2_replace "$1" "$2" "$3" "$4" ;;
+	fs2_preview)                                   fs2_preview "$1" "$2" "$3" "$4" "$5" "$6" ;;
+	fs2_replace)                                   fs2_replace "$1" "$2" "$3" "$4" "$5" "$6" ;;
 	fs2_default)                                   fs2_default ;;
+	fs2_bins)                                      fs2_bins ;;
+	fs2_job)                                       fs2_job ;;
 	z2_blob_set)                                    z2_blob_set "$1" ;;
 	strategy_list_v)            strategy_list_v ;;
 	strategy_set_v)              strategy_set_v "$1" ;;
@@ -21441,7 +21445,7 @@ _z2_blob_verify() {
 		if [ "$pth" = - ]; then
 			st=nopath; nop=$((nop + 1))
 			echo "   !! $name — в конфиге не указан файл"
-		elif [ -s "$Z2_FAKE_DIR/${pth##*/}" ]; then
+		elif [ -s "$pth" ] || [ -s "$Z2_FAKE_DIR/${pth##*/}" ]; then
 			present=$((present + 1)); echo "   ✓ ${pth##*/}"
 		elif _z2_blob_fetch "$pth"; then
 			st=get; got=$((got + 1)); present=$((present + 1))
@@ -23573,6 +23577,12 @@ FS2_BRANCH="main"
 FS2_GF_DEF="disabled"
 FS2_GF_PORTS="1024-65535"
 
+# ACTIVE_GAME_UDP / ACTIVE_DISCORD_UDP — в zapret1 это были переменные, которые
+# правили в строке запуска. Здесь то же самое выбирается в карточке: какой файл
+# из bin/ подставить вместо псевдонима. Пусто — как написано в батнике.
+FS2_OVRG="${FS2_OVRG:-}"
+FS2_OVRD="${FS2_OVRD:-}"
+
 # Роли списков: файл Flowseal -> роль -> секция uci и файл на роутере.
 FS2_ROLES="user|list_hosts_user|zapret_hosts_user.txt
 exclude|list_hosts_user_exclude|zapret_hosts_user_exclude.txt
@@ -23665,7 +23675,9 @@ function builtin(f,   x) {
 function blobsec(alias,   bare, file, s) {
 	bare = alias
 	sub(/^blob_/, "", bare)
-	file = (bare in BLFILE) ? BLFILE[bare] : bare
+	if (bare ~ /^ACTIVE_GAME/) file = (OVRG != "" ? OVRG : ((bare in BLFILE) ? BLFILE[bare] : "ACTIVE_GAME_UDP.bin"))
+	else if (bare ~ /^ACTIVE_DISCORD/) file = (OVRD != "" ? OVRD : ((bare in BLFILE) ? BLFILE[bare] : "ACTIVE_DISCORD_UDP.bin"))
+	else file = (bare in BLFILE) ? BLFILE[bare] : bare
 	if (builtin(file)) { sub(/\.bin$/, "", file); return file }
 	if (file !~ /\.bin$/) file = file ".bin"
 	BL[file] = 1
@@ -23831,6 +23843,8 @@ BEGIN {
 	GFU = ENVIRON["FS2_GF_UDP"]
 	GF = ENVIRON["FS2_GF"]
 	SKIPLUA = ENVIRON["FS2_LUASKIP"]
+	OVRG = ENVIRON["FS2_OVRG"]
+	OVRD = ENVIRON["FS2_OVRD"]
 	m = ENVIRON["FS2_BLMAP"]
 	if (m != "") {
 		while ((getline l < m) > 0) {
@@ -23942,6 +23956,7 @@ _fs2_enc() {
 _fs2_parse() {
 	FS2_GF="$1" FS2_GF_TCP="$2" FS2_GF_UDP="$3" \
 	FS2_LUASKIP="$FS2_LUASKIP" FS2_BLMAP="$FS2_BLMAPF" \
+	FS2_OVRG="$FS2_OVRG" FS2_OVRD="$FS2_OVRD" \
 	awk "$FS2_AWK" "$4" 2>/dev/null
 }
 
@@ -24190,6 +24205,38 @@ _fs2_blob_path() {
 
 _fs2_has_blob() { grep -qxF "config blob '$1'" "$Z2_CONF" 2>/dev/null; }
 
+# "<включён> <путь>" для секции blob
+_fs2_blob_meta() {
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v H="config blob '$1'" '
+		$0 == H { f = 1; en = 0; p = ""; next }
+		f && /^config / { exit }
+		f && /^[ \t]*option enabled / { v = $2; en = (v == "1") }
+		f && /^[ \t]*option path / { v = $2; gsub(/"/, "", v); p = v }
+		END { print en + 0, (p == "" ? "-" : p) }'
+}
+
+# Приводит секцию к рабочему виду: есть путь, файл на месте, enabled=1.
+# Печатает: added | enabled | repointed | skip
+_fs2_blob_ensure() {
+	local sec="$1" p="$2" meta en cur
+	if ! _fs2_has_blob "$sec"; then
+		_fs2_add_blob "$sec" "$p" || return 1
+		printf 'added'
+		return 0
+	fi
+	meta="$(_fs2_blob_meta "$sec")"
+	en="${meta%% *}"
+	cur="${meta#* }"
+	[ "$cur" = "-" ] && cur=""
+	if [ "$en" = 1 ] && [ -n "$cur" ] && [ -s "$cur" ]; then
+		printf 'skip'
+		return 0
+	fi
+	_fs2_del_sec blob "$sec" || return 1
+	_fs2_add_blob "$sec" "$p" || return 1
+	if [ "$en" = 1 ]; then printf 'repointed'; else printf 'enabled'; fi
+}
+
 _fs2_add_blob() {
 	local sec="$1" p="$2" tmp="$ZM_STATE_DIR/fs2.blob.$$"
 	tr -d '\r' < "$Z2_CONF" | awk -v S="$sec" -v P="$p" -v Q="'" '
@@ -24294,6 +24341,98 @@ _fs2_lua_fns() {
 		awk '{ print $2 }' | sort -u
 }
 
+# ------------------------------------------------------------- журнал
+# Живой журнал операции: строки пишутся по ходу, панель их дочитывает.
+_fs2_job_reset() {
+	mkdir -p "$FS2_DIR" 2>/dev/null || return 0
+	: > "$FS2_DIR/job.log"
+	printf '0\n' > "$FS2_DIR/job.pct"
+	rm -f "$FS2_DIR/job.result"
+}
+
+_fs2_log() {
+	local pct="$1"; shift
+	printf '%s\n' "$*" >> "$FS2_DIR/job.log" 2>/dev/null
+	printf '%s\n' "$pct" > "$FS2_DIR/job.pct" 2>/dev/null
+}
+
+_fs2_job_done() {
+	printf '%s\n' "$1" > "$FS2_DIR/job.result" 2>/dev/null
+	printf '100\n' > "$FS2_DIR/job.pct" 2>/dev/null
+}
+
+fs2_job() {
+	local pct done lines result
+	pct="$(cat "$FS2_DIR/job.pct" 2>/dev/null)"
+	done=0
+	[ -s "$FS2_DIR/job.result" ] && done=1
+	lines="$(awk 'BEGIN { sep = "" }
+		{
+			gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, " ")
+			printf "%s\"%s\"", sep, $0; sep = ","
+		}' "$FS2_DIR/job.log" 2>/dev/null)"
+	result="$(cat "$FS2_DIR/job.result" 2>/dev/null)"
+	[ -n "$result" ] || result="null"
+	printf '{"ok":true,"pct":%s,"done":%s,"lines":[%s],"result":%s}\n' \
+		"${pct:-0}" "$([ "$done" = 1 ] && echo true || echo false)" "$lines" "$result"
+}
+
+# ------------------------------------------------------------- список bin
+# Что вообще можно подставить вместо ACTIVE_GAME_UDP / ACTIVE_DISCORD_UDP.
+FS2_BINS="ACTIVE_DISCORD_UDP.bin
+ACTIVE_GAME_UDP.bin
+quic_initial_4pda_to.bin
+quic_initial_5ka_ru.bin
+quic_initial_lemana_pro.bin
+quic_initial_rutube_ru.bin
+quic_initial_steam_chat_com.bin
+quic_initial_steamcommunity_com.bin
+quic_initial_steamstatic_com.bin
+quic_initial_tencent_com.bin
+quic_initial_www_google_com.bin
+quic_initial_www_google_com_2.bin
+quic_initial_www_google_com_3.bin
+stun.bin
+stun2.bin
+tls_clienthello_4pda_to.bin
+tls_clienthello_5ka_ru.bin
+tls_clienthello_awswell.bin
+tls_clienthello_max_ru.bin
+tls_clienthello_sochi_park.bin
+tls_clienthello_steam_chat_com.bin
+tls_clienthello_steamstatic_com.bin
+tls_clienthello_teamspeak_com.bin
+tls_clienthello_www_google_com.bin
+tls_clienthello_www_google_com_2.bin
+tls_clienthello_www_google_com_3.bin
+tls_clienthello_www_sferum_ru.bin"
+
+fs2_bins() {
+	local f="$FS2_DIR/bins" now age n sep=""
+	mkdir -p "$FS2_DIR" 2>/dev/null
+	now="$(date +%s)"
+	age=999999
+	[ -s "$f" ] && age=$((now - $(date -r "$f" +%s 2>/dev/null || echo 0)))
+	if [ "$age" -gt 86400 ]; then
+		if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$f.zmdl" 25; then
+			tr '{},' '\n\n\n' < "$f.zmdl" |
+				sed -n 's/.*"path": *"bin\/\([^"]*\.bin\)".*/\1/p' |
+				awk 'NF && !seen[$0]++' | sort > "$f.new"
+			[ -s "$f.new" ] && mv -f "$f.new" "$f"
+			rm -f "$f.new" "$f.zmdl"
+		fi
+	fi
+	[ -s "$f" ] || printf '%s\n' "$FS2_BINS" > "$f"
+	printf '{"ok":true,"game":"%s","discord":"%s","items":[' \
+		"$(esc "${FS2_OVRG:-ACTIVE_GAME_UDP.bin}")" "$(esc "${FS2_OVRD:-ACTIVE_DISCORD_UDP.bin}")"
+	while IFS= read -r n; do
+		[ -n "$n" ] || continue
+		printf '%s"%s"' "$sep" "$(esc "$n")"
+		sep=","
+	done < "$f"
+	printf ']}\n'
+}
+
 # ------------------------------------------------------------- служебное
 fs2_list() {
 	local tmp="$JOBS_DIR/fs2.tree.$$" now age n sep=""
@@ -24368,6 +24507,8 @@ fs2_preview() {
 	case "$2" in disabled|tcp|udp|all) FS2_GF="$2" ;; *) FS2_GF="$FS2_GF_DEF" ;; esac
 	_fs2_ports_ok "$3" && FS2_GF_TCP="$3" || FS2_GF_TCP="$FS2_GF_PORTS"
 	_fs2_ports_ok "$4" && FS2_GF_UDP="$4" || FS2_GF_UDP="$FS2_GF_PORTS"
+	case "$5" in *[!A-Za-z0-9._-]*) FS2_OVRG="" ;; *) FS2_OVRG="$5" ;; esac
+	case "$6" in *[!A-Za-z0-9._-]*) FS2_OVRD="" ;; *) FS2_OVRD="$6" ;; esac
 	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
 	f="$(_fs2_get "$1")" || { printf '{"error":"%s"}\n' "$(esc "файл не скачался: $FS2_ERR")"; return 1; }
 	_fs2_blobmap
@@ -24472,21 +24613,39 @@ _fs2_put() {
 	return 0
 }
 
+# Ошибка в операции: пишем в журнал и закрываем его, иначе панель ждёт вечно.
+_fs2_err() {
+	local m="$1" j
+	j="$(printf '{"error":"%s"}' "$(esc "$m")")"
+	_fs2_log 100 "Ошибка: $m"
+	printf '%s\n' "$j"
+	_fs2_job_done "$j"
+	return 1
+}
+
 fs2_replace() {
-	local path="$1" gf="$2" gft="$3" gfu="$4"
+	local path="$1" gf="$2" gft="$3" gfu="$4" ovg="$5" ovd="$6"
 	local f out map need role_map body bl sec role lname lp n skipn total rc tcp udp
-	local drop missing_bl missing_lua p h
-	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
-	case "$path" in general*.bat) ;; *) printf '{"error":"неверный файл Flowseal"}\n'; return 1 ;; esac
+	local drop missing_bl missing_lua p h meta en cur vsec blst res_json
+	local badded=0 benabled=0 bdl=0 bskip=0 fixed=0 ladded=0 bad=0
+	_fs2_job_reset
+	_fs2_log 3 "Проверяем конфигурацию Zapret2"
+	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
+	case "$path" in general*.bat) ;; *) _fs2_err "неверный файл Flowseal"; return 1 ;; esac
 	case "$gf" in disabled|tcp|udp|all) ;; *) gf="$FS2_GF_DEF" ;; esac
 	_fs2_ports_ok "$gft" || gft="$FS2_GF_PORTS"
 	_fs2_ports_ok "$gfu" || gfu="$FS2_GF_PORTS"
 	FS2_GF="$gf"; FS2_GF_TCP="$gft"; FS2_GF_UDP="$gfu"
+	case "$ovg" in ''|*[!A-Za-z0-9._-]*) ovg="" ;; esac
+	case "$ovd" in ''|*[!A-Za-z0-9._-]*) ovd="" ;; esac
+	FS2_OVRG="$ovg"; FS2_OVRD="$ovd"
 
-	f="$(_fs2_get "$path")" || { printf '{"error":"%s"}\n' "$(esc "файл не скачался: $FS2_ERR")"; return 1; }
+	_fs2_log 8 "Скачиваем $path из Flowseal"
+	f="$(_fs2_get "$path")" || { _fs2_err "файл не скачался: $FS2_ERR"; return 1; }
+	_fs2_log 16 "Файл на месте — разбираем стратегии"
 	_fs2_blobmap
 	out="$(_fs2_parse "$gf" "$gft" "$gfu" "$f")"
-	[ -n "$out" ] || { printf '{"error":"файл не разобрался"}\n' "$(esc "")"; return 1; }
+	[ -n "$out" ] || { _fs2_err "файл не разобрался"; return 1; }
 	mkdir -p "$ZM_STATE_DIR"
 	FS2_LMAP="$(_fs2_list_map)"
 
@@ -24548,20 +24707,31 @@ fs2_replace() {
 	done <<E
 $(printf '%s\n' "$out" | awk -F'\t' '$1 != 0 && ($2 == "HL" || $2 == "HX" || $2 == "IPX") { print $3 }' | sort -u)
 E
+	_fs2_log 30 "Списки домена и ip подготовлены"
 
-	# 4) блобы: чего нет — качаем; чего нет совсем — выкидываем строки с ним
+	# 4) блобы: файл ищем, секцию доводим до рабочего вида (путь + enabled 1)
+	_fs2_log 40 "Блобы: ищем файлы в пакете и в bin Flowseal"
 	for bl in $(printf '%s\n' "$out" | awk -F'\t' '$1 != 0 && $2 == "BLOB" { print $3 }' | sort -u); do
 		case "$bl" in ''|*/*) continue ;; esac
 		sec="blob_$(printf '%s' "${bl%.bin}" | sed 's/[^A-Za-z0-9]/_/g')"
 		printf '%s\n' "$sec" >> "$need"
-		_fs2_has_blob "$sec" && continue
 		if ! p="$(_fs2_blob_path "$bl")"; then
 			missing_bl="$missing_bl $bl"
 			printf '%s\n' "blob=$sec" >> "$drop"
 			continue
 		fi
-		_fs2_add_blob "$sec" "$p" || printf '%s\n' "blob=$sec" >> "$drop"
+		case "$p" in "$FS2_BLOB"/*) bdl=$((bdl + 1)) ;; esac
+		blst="$(_fs2_blob_ensure "$sec" "$p")" || {
+			printf '%s\n' "blob=$sec" >> "$drop"
+			continue
+		}
+		case "$blst" in
+			added) badded=$((badded + 1)) ;;
+			enabled|repointed) benabled=$((benabled + 1)) ;;
+			*) bskip=$((bskip + 1)) ;;
+		esac
 	done
+	_fs2_log 52 "Блобы: новых $badded, включено $benabled, скачано $bdl, уже было $bskip"
 
 	# 5) lua: качаем и объявляем секциями luascript (глобально, как --lua-init)
 	lp="$ZM_STATE_DIR/fs2.luakeep.$$"
@@ -24580,8 +24750,9 @@ E
 		fi
 		p="${FS2_LUA_HIT:-$FS2_LUA/$lname}"
 		[ -f "$p" ] || p="$FS2_LUA/$lname"
-		_fs2_add_luascript "$sec" "$p" || true
+		_fs2_add_luascript "$sec" "$p" && ladded=$((ladded + 1))
 	done
+	_fs2_log 58 "Lua: подключено файлов $ladded"
 
 	# 6) тело конфига
 	body="$ZM_STATE_DIR/fs2.body.$$"
@@ -24645,25 +24816,60 @@ E
 			}
 		}' > "$body"
 
-	# 7) порты и уборка своих секций
+	# 7) порты, запись, проверка, уборка
 	tcp="$(_fs2_ports_calc "$out" tcp)"
 	udp="$(_fs2_ports_calc "$out" udp)"
 	[ -n "$tcp" ] && [ -n "$udp" ] && _fs2_ports_write "$tcp" "$udp"
-	_fs2_prune blob "$FS2_BLOB" "$need"
-	_fs2_prune luascript "$FS2_LUA" "$lp"
+	_fs2_log 62 "Порты захвата: TCP $tcp / UDP $udp"
 
 	if [ ! -s "$body" ]; then
 		rm -f "$map" "$need" "$role_map" "$drop" "$lp" "$body"
-		printf '{"error":"%s"}\n' "$(esc "ни один блок не собрался — конфиг не тронут")"
+		_fs2_err "ни один блок не собрался — конфиг не тронут"
 		return 1
 	fi
 
+	_fs2_log 70 "Записываем стратегии в /etc/config/zapret2"
 	FS2_RUN=false
 	rc=0
 	_fs2_put "$body" || rc=1
 	if [ "$rc" != 0 ]; then
 		rm -f "$map" "$need" "$role_map" "$drop" "$lp" "$body"
+		_fs2_log 100 "Конфиг не записан — файл не тронут"
+		_fs2_job_done '{"error":"конфиг не прошёл проверку — файл не тронут"}'
 		return 1
+	fi
+
+	_fs2_log 84 "Проверяем блобы: включены и файлы на месте"
+	while IFS= read -r vsec; do
+		[ -n "$vsec" ] || continue
+		meta="$(_fs2_blob_meta "$vsec")"
+		en="${meta%% *}"
+		cur="${meta#* }"
+		[ "$cur" = "-" ] && cur=""
+		[ "$en" = 1 ] && [ -n "$cur" ] && [ -s "$cur" ] && continue
+		p="$(_fs2_blob_path "${vsec#blob_}.bin")" || continue
+		_fs2_blob_ensure "$vsec" "$p" >/dev/null 2>&1 && fixed=$((fixed + 1))
+	done < "$need"
+	[ "$fixed" -gt 0 ] && _fs2_log 88 "Довели до рабочего вида блобов: $fixed"
+
+	_fs2_log 92 "Убираем неиспользуемые секции"
+	_fs2_prune blob "$FS2_BLOB" "$need"
+	_fs2_prune luascript "$FS2_LUA" "$lp"
+
+	# контрольная проверка: каждый нужный блоб включён и файл читается
+	bad=0
+	while IFS= read -r vsec; do
+		[ -n "$vsec" ] || continue
+		meta="$(_fs2_blob_meta "$vsec")"
+		en="${meta%% *}"
+		cur="${meta#* }"
+		[ "$cur" = "-" ] && cur=""
+		[ "$en" = 1 ] && [ -n "$cur" ] && [ -s "$cur" ] || bad=$((bad + 1))
+	done < "$need"
+	if [ "$bad" = 0 ]; then
+		_fs2_log 95 "Проверка пройдена: все блобы включены, файлы на месте"
+	else
+		_fs2_log 95 "Внимание: проблемных блобов $bad"
 	fi
 	n="$(grep -c '^config strategy ' "$body" 2>/dev/null)"
 	total="$(printf '%s\n' "$out" | awk -F'\t' '
@@ -24676,18 +24882,23 @@ E
 	rm -f "$map" "$need" "$role_map" "$drop" "$lp" "$body"
 	mkdir -p "$FS2_DIR"
 	printf '%s\n%s\n%s\n' "$path" "$(_fs2_short "$path")" "$gf" > "$FS2_DIR/last"
-	printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","running":%s}\n' \
+	res_json="$(printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","blobs_added":%s,"blobs_enabled":%s,"blobs_downloaded":%s,"blobs_fixed":%s,"lua_added":%s,"running":%s}' \
 		"${n:-0}" "$skipn" "$(esc "$path")" "$(esc "$gf")" "$(esc "$gft")" "$(esc "$gfu")" \
 		"$(esc "$tcp")" "$(esc "$udp")" \
 		"$(esc "$(printf '%s' "$missing_bl" | sed 's/^ //; s/ /, /g')")" \
 		"$(esc "$(printf '%s' "$missing_lua" | sed 's/^ //; s/ /, /g')")" \
-		"$FS2_RUN"
+		"$badded" "$benabled" "$bdl" "$fixed" "$ladded" "$FS2_RUN")"
+	_fs2_log 98 "Готово: блоков $n, пропущено $skipn"
+	printf '%s\n' "$res_json"
+	_fs2_job_done "$res_json"
 }
 
 # Штатный конфиг целиком — файл из репозитория Zapret-Manager.
 fs2_default() {
-	local url="$FS2_DEF_URL" tmp="$ZM_STATE_DIR/fs2.def.$$" n out rc
-	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
+	local url="$FS2_DEF_URL" tmp="$ZM_STATE_DIR/fs2.def.$$" n out rc res_json
+	_fs2_job_reset
+	_fs2_log 5 "Возвращаем штатный конфиг Zapret2"
+	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
 	mkdir -p "$ZM_STATE_DIR"
 	rm -f "$tmp"
 	_zm_fetch "$url" "$tmp" 60 || {
@@ -24703,16 +24914,25 @@ fs2_default() {
 	_fs2_prune blob "$FS2_BLOB" ""
 	_fs2_prune luascript "$FS2_LUA" ""
 	FS2_RUN=false
+	_fs2_log 60 "Скачали, записываем"
 	out="$(_z2c_put "$tmp")"
 	rc=$?
-	if [ "$rc" != 0 ]; then rm -f "$tmp"; printf '%s\n' "$out"; return 1; fi
+	if [ "$rc" != 0 ]; then
+		rm -f "$tmp"
+		printf '%s\n' "$out"
+		_fs2_job_done "$out"
+		return 1
+	fi
 	FS2_RUN="$(printf '%s' "$out" | grep -o '"running":[a-z]*' | head -n1 | sed 's/.*://')"
 	[ -n "$FS2_RUN" ] || FS2_RUN=false
 	n="$(grep -c '^config strategy ' "$tmp" 2>/dev/null)"
 	rm -f "$tmp"
 	rm -f "$FS2_DIR/last"
-	printf '{"ok":true,"installed":%s,"ports_tcp":"%s","ports_udp":"%s","running":%s}\n' \
-		"${n:-0}" "$(esc "$(_fs2_ports_get tcp)")" "$(esc "$(_fs2_ports_get udp)")" "$FS2_RUN"
+	_fs2_log 95 "Готово: стратегий $n"
+	res_json="$(printf '{"ok":true,"installed":%s,"ports_tcp":"%s","ports_udp":"%s","running":%s}' \
+		"${n:-0}" "$(esc "$(_fs2_ports_get tcp)")" "$(esc "$(_fs2_ports_get udp)")" "$FS2_RUN")"
+	printf '%s\n' "$res_json"
+	_fs2_job_done "$res_json"
 }
 ZM_INSTALLER_EOF
 
@@ -45763,9 +45983,11 @@ list_methods() {
 	json_add_object "z2_strat_block_set";           json_add_string "name" "string"; json_add_string "content" "string"; json_close_object
 	json_add_object "z2_blob_set";                   json_add_string "content" "string"; json_close_object
 	json_add_object "fs2_list";                     json_close_object
-	json_add_object "fs2_preview";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_close_object
-	json_add_object "fs2_replace";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_close_object
+	json_add_object "fs2_preview";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_close_object
+	json_add_object "fs2_replace";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_close_object
 	json_add_object "fs2_default";                  json_close_object
+	json_add_object "fs2_bins";                     json_close_object
+	json_add_object "fs2_job";                      json_close_object
 	json_add_object "tg_status";                   json_close_object
 	json_add_object "tg_action";                   json_add_string "variant" "string"; json_add_string "action" "string"; json_close_object
 	json_add_object "tg_restart_all";              json_close_object
@@ -45972,8 +46194,10 @@ call_method() {
 		z2_strat_block_set)             json_get_var name name; json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_strat_block_set "$name" @stdin ;;
 		z2_blob_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_blob_set @stdin ;;
 		fs2_list)                     "$BACKEND" fs2_list ;;
-		fs2_preview)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; "$BACKEND" fs2_preview "$path" "$gf" "$gft" "$gfu" ;;
-		fs2_replace)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; "$BACKEND" fs2_replace "$path" "$gf" "$gft" "$gfu" ;;
+		fs2_preview)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; "$BACKEND" fs2_preview "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" ;;
+		fs2_replace)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; "$BACKEND" fs2_replace "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" ;;
+		fs2_bins)                     "$BACKEND" fs2_bins ;;
+		fs2_job)                      "$BACKEND" fs2_job ;;
 		fs2_default)                  "$BACKEND" fs2_default ;;
 		tg_status)                     "$BACKEND" tg_status ;;
 		tg_action)                     json_get_var variant variant; json_get_var action action; "$BACKEND" tg_action "$variant" "$action" ;;
@@ -46137,6 +46361,8 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"z2_blob_get",
 					"fs2_list",
 					"fs2_preview",
+					"fs2_bins",
+					"fs2_job",
 					"zapret_ports_get",
 					"zapret_lists_status",
 					"zapret_list_get",
@@ -46583,8 +46809,10 @@ var callZ2ConfSet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_set',
 var callZ2ConfRestore = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_restore', expect: {} });
 var callZ2StratGet = zmDeclare({ object: 'zapret-manager', method: 'z2_strat_get', expect: {} });
 var callFs2List = zmDeclare({ object: 'zapret-manager', method: 'fs2_list', expect: {} });
-var callFs2Preview = zmDeclare({ object: 'zapret-manager', method: 'fs2_preview', params: ['path', 'gf', 'gf_tcp', 'gf_udp'], expect: {} });
-var callFs2Replace = zmDeclare({ object: 'zapret-manager', method: 'fs2_replace', params: ['path', 'gf', 'gf_tcp', 'gf_udp'], expect: {} });
+var callFs2Job = zmDeclare({ object: 'zapret-manager', method: 'fs2_job', expect: {} });
+var callFs2Bins = zmDeclare({ object: 'zapret-manager', method: 'fs2_bins', expect: {} });
+var callFs2Preview = zmDeclare({ object: 'zapret-manager', method: 'fs2_preview', params: ['path', 'gf', 'gf_tcp', 'gf_udp', 'fake_game', 'fake_discord'], expect: {} });
+var callFs2Replace = zmDeclare({ object: 'zapret-manager', method: 'fs2_replace', params: ['path', 'gf', 'gf_tcp', 'gf_udp', 'fake_game', 'fake_discord'], expect: {} });
 var callFs2Default = zmDeclare({ object: 'zapret-manager', method: 'fs2_default', expect: {} });
 var callZ2BlobGet = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_get', expect: {} });
 var callZ2BlobCheck = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_check', expect: {} });
@@ -49509,6 +49737,8 @@ return baseclass.extend({
 	fs2Preview: callFs2Preview,
 	fs2Replace: callFs2Replace,
 	fs2Default: callFs2Default,
+	fs2Bins: callFs2Bins,
+	fs2Job: callFs2Job,
 	z2BlobGet: callZ2BlobGet,
 	z2BlobCheck: callZ2BlobCheck,
 	z2BlobCheckResult: callZ2BlobCheckResult,
@@ -61880,13 +62110,16 @@ function z2StratCard(view) {
 		}
 
 		function z2FlowsealCard(view) {
-			var items = [], busy = false;
+			var items = [], busy = false, poll = null, shown = 0;
 			var SEL = { 'class': 'cbi-input-select', 'style': 'flex:1 1 auto; min-width:0; width:auto; max-width:100%' };
+			var SEL2 = { 'class': 'cbi-input-select', 'style': 'flex:0 1 15em; min-width:9em; width:auto' };
 			var INP = { 'class': 'cbi-input-text', 'style': 'width:9.5em; font-family:monospace', 'inputmode': 'numeric' };
 			var fileSel = E('select', SEL);
 			var gfSel = E('select', SEL);
 			var gfTcp = E('input', INP);
 			var gfUdp = E('input', INP);
+			var gameSel = E('select', SEL2);
+			var discSel = E('select', SEL2);
 			var tcpWrap = E('span', { 'class': 'zm-hint' }, 'TCP');
 			var udpWrap = E('span', { 'class': 'zm-hint' }, 'UDP');
 			var nowLine = E('p', { 'class': 'zm-hint' });
@@ -61897,15 +62130,102 @@ function z2StratCard(view) {
 			var defB = E('button', { 'class': 'cbi-button', 'click': function() { backToDefault(); } }, 'Вернуть как при установке');
 			var note = E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' });
 
-			gfTcp.value = '1024-65535';
-			gfUdp.value = '1024-65535';
-			[['disabled', 'выключен'], ['tcp', 'TCP'], ['udp', 'UDP'], ['all', 'TCP и UDP']].forEach(function(p) {
-				var o = document.createElement('option');
-				o.value = p[0];
-				o.textContent = p[1];
-				gfSel.appendChild(o);
-			});
-			gfSel.value = 'all';
+			// ---- окно прогресса
+			var ovLog = E('div', { 'class': 'zm-fs2-log' });
+			var ovBar = E('div', { 'class': 'zm-fs2-bar' });
+			var ovPct = E('span', { 'class': 'zm-fs2-pct' }, '0%');
+			var ovSpin = E('span', { 'class': 'zm-toast-spin' });
+			var ovSub = E('p', { 'class': 'zm-fs2-sub' }, '');
+			var ovTitle = E('h4', {}, 'Установка стратегии');
+			var ovClose = E('button', { 'class': 'cbi-button', 'click': function() { hideOv(); } }, 'Закрыть');
+			var ov = E('div', { 'class': 'zm-fs2-ov' }, [ E('div', { 'class': 'zm-fs2-dlg' }, [
+				E('div', { 'class': 'zm-fs2-head' }, [ ovSpin, ovTitle ]),
+				ovSub,
+				E('div', { 'class': 'zm-fs2-track' }, [ ovBar ]),
+				E('div', { 'class': 'zm-fs2-pctrow' }, [ ovPct ]),
+				ovLog,
+				E('div', { 'class': 'zm-actions' }, [ ovClose ])
+			])]);
+
+			function showOv(title, sub) {
+				ovTitle.textContent = title || 'Установка стратегии';
+				ovSub.textContent = sub || '';
+				ovLog.innerHTML = '';
+				ovBar.style.width = '0%';
+				ovPct.textContent = '0%';
+				shown = 0;
+				ovClose.disabled = true;
+				ovSpin.style.display = '';
+				ovSpin.classList.add('zm-toast-spin');
+				if (!ov.parentNode) document.body.appendChild(ov);
+				ov.classList.add('zm-fs2-ov-show');
+			}
+
+			function hideOv() { ov.classList.remove('zm-fs2-ov-show'); }
+
+			function logLine(t, kind) {
+				var d = E('div', { 'class': 'zm-fs2-line' + (kind ? ' zm-fs2-' + kind : '') }, String(t));
+				ovLog.appendChild(d);
+				ovLog.scrollTop = ovLog.scrollHeight;
+			}
+
+			function drawJob(j) {
+				if (!j || !j.ok) return;
+				var lines = j.lines || [];
+				if (lines.length < shown) { ovLog.innerHTML = ''; shown = 0; }
+				for (var i = shown; i < lines.length; i++) {
+					var t = lines[i];
+					var kind = /^\u041e\u0448\u0438\u0431\u043a\u0430/.test(t) ? 'err'
+						: (/^\u0413\u043e\u0442\u043e\u0432\u043e/.test(t) ? 'ok'
+						: (/^Lua: |^\u0411\u043b\u043e\u0431\u044b: /.test(t) ? 'note' : ''));
+					logLine(t, kind);
+				}
+				shown = lines.length;
+				var p = Math.max(0, Math.min(100, Number(j.pct) || 0));
+				ovBar.style.width = p + '%';
+				ovPct.textContent = p + '%';
+			}
+
+			function startPoll() {
+				stopPoll();
+				poll = setInterval(function() {
+					zm.fs2Job().then(function(j) { drawJob(j); }).catch(function() {});
+				}, 350);
+			}
+
+			function stopPoll() { if (poll) { clearInterval(poll); poll = null; } }
+
+			function finishOv(res, what) {
+				stopPoll();
+				zm.fs2Job().then(function(j) { drawJob(j); }).catch(function() {});
+				ovBar.style.width = '100%';
+				ovPct.textContent = '100%';
+				ovSpin.style.display = 'none';
+				ovClose.disabled = false;
+				ovTitle.textContent = what || 'Готово';
+				ovSub.textContent = '';
+				if (!res) return;
+				if (res.blobs_added) logLine('Блобов добавлено: ' + res.blobs_added, 'note');
+				if (res.blobs_enabled) logLine('Блобов включено: ' + res.blobs_enabled, 'note');
+				if (res.blobs_downloaded) logLine('Блобов скачано из Flowseal: ' + res.blobs_downloaded, 'note');
+				if (res.blobs_fixed) logLine('Блобов доведено до рабочего вида: ' + res.blobs_fixed, 'note');
+				if (res.lua_added) logLine('Lua подключено файлов: ' + res.lua_added, 'note');
+				if (res.ports_tcp) logLine('Порты: TCP ' + res.ports_tcp + ' / UDP ' + res.ports_udp, 'note');
+				if (res.missing_blobs) logLine('Не нашлись блобы: ' + res.missing_blobs, 'warn');
+				if (res.missing_lua) logLine('Не нашлись lua: ' + res.missing_lua, 'warn');
+				if (res.running === false) logLine('Zapret2 не запущен — включите его в разделе выше', 'warn');
+			}
+
+			function failOv(msg) {
+				stopPoll();
+				ovSpin.style.display = 'none';
+				ovClose.disabled = false;
+				ovTitle.textContent = 'Не получилось';
+				ovSub.textContent = '';
+				logLine(msg || 'Роутер не ответил', 'err');
+				ovBar.style.width = '100%';
+				ovPct.textContent = '';
+			}
 
 			function say(t, bad) {
 				note.textContent = t || '';
@@ -61921,10 +62241,7 @@ function z2StratCard(view) {
 				return m || 'Роутер не ответил';
 			}
 
-			function good() {
-				return items.filter(function(b) { return !b.why; });
-			}
-
+			function good() { return items.filter(function(b) { return !b.why; }); }
 			function gameOff() { return gfSel.value === 'disabled'; }
 
 			function lock(on) {
@@ -61933,6 +62250,8 @@ function z2StratCard(view) {
 				defB.disabled = busy;
 				fileSel.disabled = busy;
 				gfSel.disabled = busy;
+				gameSel.disabled = busy;
+				discSel.disabled = busy;
 				gfTcp.disabled = busy || gameOff();
 				gfUdp.disabled = busy || gameOff();
 				var dim = gameOff() ? '0.45' : '1';
@@ -61942,23 +62261,39 @@ function z2StratCard(view) {
 				udpWrap.style.opacity = dim;
 			}
 
+			function fillSel(sel, list, cur) {
+				sel.innerHTML = '';
+				list.forEach(function(n) {
+					var o = document.createElement('option');
+					o.value = n;
+					o.textContent = n.replace(/\.bin$/, '');
+					sel.appendChild(o);
+				});
+				if (cur) sel.value = cur;
+			}
+
+			function loadBins() {
+				return zm.fs2Bins().then(function(r) {
+					if (!r || !r.items || !r.items.length) return;
+					fillSel(gameSel, r.items, r.game);
+					fillSel(discSel, r.items, r.discord);
+				}).catch(function() {});
+			}
+
 			function drawList() {
 				listBox.innerHTML = '';
 				if (!items.length) return;
 				var tb = E('table', { 'class': 'zm-fs2-table' });
 				var head = E('tr', {});
-				['Стратегия', 'Порты', 'Что встанет'].forEach(function(h) {
-					head.appendChild(E('th', {}, h));
-				});
+				['Стратегия', 'Порты', 'Что встанет'].forEach(function(h) { head.appendChild(E('th', {}, h)); });
 				tb.appendChild(head);
 				items.forEach(function(b) {
 					var mark = b.why ? b.why : (b.game ? 'игровой блок' : 'ok');
-					var tr = E('tr', { 'class': b.why ? 'zm-fs2-off' : '' }, [
+					tb.appendChild(E('tr', { 'class': b.why ? 'zm-fs2-off' : '' }, [
 						E('td', {}, b.name),
 						E('td', { 'class': 'zm-fs2-mono' }, b.port + (b.proto ? ' ' + b.proto : '')),
 						E('td', { 'class': 'zm-hint' }, mark)
-					]);
-					tb.appendChild(tr);
+					]));
 				});
 				listBox.appendChild(tb);
 			}
@@ -61966,6 +62301,7 @@ function z2StratCard(view) {
 			function drawWill(res) {
 				var g = good(), bad = items.length - g.length;
 				if (!items.length) { willLine.textContent = ''; return; }
+				if (!g.length) { willLine.textContent = 'Ни один блок не переносится.'; return; }
 				var out = 'Встанет ' + g.length + (g.length === 1 ? ' блок' : ' блоков');
 				if (bad) out += ', не переносится ' + bad;
 				out += '.';
@@ -61973,13 +62309,9 @@ function z2StratCard(view) {
 				willLine.textContent = out;
 				portsLine.textContent = 'Порты захвата: TCP ' + (res.ports_tcp || '—') + ', UDP ' + (res.ports_udp || '—');
 				var warn = [];
-				if (res.missing_blobs) warn.push('нет блобов: ' + res.missing_blobs);
-				if (res.missing_lua) warn.push('нет lua: ' + res.missing_lua);
-				if (warn.length) say('Скачается при установке — ' + warn.join('; ') + '. Без них соответствующие строки выкидываются.');
-			}
-
-			function params() {
-				return { path: fileSel.value, gf: gfSel.value, gfTcp: gfTcp.value, gfUdp: gfUdp.value };
+				if (res.missing_blobs) warn.push('блобы: ' + res.missing_blobs);
+				if (res.missing_lua) warn.push('lua: ' + res.missing_lua);
+				if (warn.length) say('Скачается при установке — ' + warn.join('; ') + '. Без них строки выкидываются.');
 			}
 
 			function loadPreview() {
@@ -61990,14 +62322,15 @@ function z2StratCard(view) {
 				listBox.innerHTML = '';
 				if (!p) return Promise.resolve();
 				say('Читаем ' + p + '…');
-				return zm.fs2Preview(p, gfSel.value, gfTcp.value, gfUdp.value).then(function(res) {
-					if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
-					items = res.items || [];
-					say('');
-					drawWill(res);
-					drawList();
-					lock(false);
-				}).catch(function(e) { say(why(e), true); });
+				return zm.fs2Preview(p, gfSel.value, gfTcp.value, gfUdp.value, gameSel.value, discSel.value)
+					.then(function(res) {
+						if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
+						items = res.items || [];
+						say('');
+						drawWill(res);
+						drawList();
+						lock(false);
+					}).catch(function(e) { say(why(e), true); });
 			}
 
 			function loadFiles() {
@@ -62014,29 +62347,28 @@ function z2StratCard(view) {
 					});
 					if (res.last && res.last.path && files.some(function(f) { return f.path === res.last.path; }))
 						fileSel.value = res.last.path;
-					if (res.last && res.last.gf)
-						gfSel.value = res.last.gf;
+					if (res.last && res.last.gf) gfSel.value = res.last.gf;
 					nowLine.textContent = res.now ? 'Сейчас в конфиге: ' + res.now : 'В конфиге нет включённых стратегий';
 					return loadPreview();
 				}).catch(function(e) { say(why(e), true); });
 			}
 
-			function done(res, what) {
+			function afterOk(res, what) {
 				lock(false);
-				var msg = what + '. Блоков в конфиге: ' + res.installed;
-				if (res.skipped) msg += ', пропущено: ' + res.skipped;
-				if (res.running === false) msg += '. Zapret2 не запущен — включите его в разделе выше';
-				zm.toast(what, 'info');
+				finishOv(res, what);
+				zm.toast(what + ': блоков ' + res.installed, 'info');
 				zm.changed({ svc: 'zapret2' });
 				if (view.z2StratLoad) view.z2StratLoad();
-				return loadFiles().then(function() { say(msg); });
+				if (view.z2BlobLoad) view.z2BlobLoad();
+				return loadFiles();
 			}
-
-			function fail(e) { lock(false); say(why(e), true); }
 
 			function apply() {
 				if (busy) return;
-				var p = params();
+				var p = {
+					path: fileSel.value, gf: gfSel.value, gfTcp: gfTcp.value, gfUdp: gfUdp.value,
+					game: gameSel.value, disc: discSel.value
+				};
 				if (!p.path) { say('Выберите стратегию Flowseal', true); return; }
 				var g = good();
 				if (!g.length) { say('В этом файле нет переносимых блоков', true); return; }
@@ -62049,20 +62381,25 @@ function z2StratCard(view) {
 				}
 				var name = fileSel.options[fileSel.selectedIndex].textContent;
 				var gm = gfSel.options[gfSel.selectedIndex].textContent;
+				var sub = [];
+				if (!gameOff()) sub.push('игровой фильтр ' + gm + ', порты ' + p.gfTcp + ' / ' + p.gfUdp);
+				else sub.push('игровой фильтр выключен');
+				sub.push('фейки: game \u2192 ' + p.game.replace(/\.bin$/, '') + ', discord \u2192 ' + p.disc.replace(/\.bin$/, ''));
 				zm.ask('Заменить все стратегии Zapret2 на «' + name + '»?\n\n' +
 					'Текущие блоки удаляются целиком: имена, порядок и галочки не сохранятся. ' +
 					'Встанут ' + g.length + ' блоков из файла ' + p.path + '. ' +
-					'Порты захвата будут взяты из этого файла и подставлены в nfqws_ports.' +
-					(gameOff() ? ' Игровой фильтр выключен — его блоки не встанут.' :
-						' Игровой фильтр: ' + gm + ', порты ' + p.gfTcp + ' / ' + p.gfUdp + '.'),
+					'Порты захвата берутся из файла и подставляются в nfqws_ports. ' +
+					sub.join('; ') + '.',
 					{ danger: true, okText: 'Заменить' }).then(function(ok) {
 					if (!ok) return;
 					lock(true);
-					say('Скачиваем файл и пересобираем стратегии…');
-					return zm.fs2Replace(p.path, p.gf, p.gfTcp, p.gfUdp).then(function(res) {
-						if (!res || res.error) { fail(res && res.error ? { message: res.error } : null); return; }
-						done(res, 'Стратегии заменены');
-					}).catch(fail);
+					showOv('Установка стратегии', name + ' \u2014 шаг за шагом');
+					startPoll();
+					zm.fs2Replace(p.path, p.gf, p.gfTcp, p.gfUdp, p.game, p.disc)
+						.then(function(res) {
+							if (!res || res.error) { lock(false); failOv((res && res.error) || 'Роутер не ответил'); return; }
+							afterOk(res, 'Стратегия установлена');
+						}).catch(function(e) { lock(false); failOv(why(e)); });
 				});
 			}
 
@@ -62074,38 +62411,61 @@ function z2StratCard(view) {
 					{ danger: true, okText: 'Вернуть' }).then(function(ok) {
 					if (!ok) return;
 					lock(true);
-					say('Возвращаем штатный конфиг…');
-					return zm.fs2Default().then(function(res) {
-						if (!res || res.error) { fail(res && res.error ? { message: res.error } : null); return; }
-						done(res, 'Стратегии восстановлены');
-					}).catch(fail);
+					showOv('Возврат к штатному конфигу', 'скачиваем и записываем');
+					startPoll();
+					zm.fs2Default().then(function(res) {
+						if (!res || res.error) { lock(false); failOv((res && res.error) || 'Роутер не ответил'); return; }
+						afterOk(res, 'Стратегии восстановлены');
+					}).catch(function(e) { lock(false); failOv(why(e)); });
 				});
 			}
+
+			gfTcp.value = '1024-65535';
+			gfUdp.value = '1024-65535';
+			[['disabled', 'выключен'], ['tcp', 'TCP'], ['udp', 'UDP'], ['all', 'TCP и UDP']].forEach(function(p) {
+				var o = document.createElement('option');
+				o.value = p[0];
+				o.textContent = p[1];
+				gfSel.appendChild(o);
+			});
+			gfSel.value = 'all';
 
 			fileSel.addEventListener('change', function() { if (!busy) loadPreview(); });
 			gfSel.addEventListener('change', function() { lock(false); if (!busy) loadPreview(); });
 			gfTcp.addEventListener('change', function() { if (!busy) loadPreview(); });
 			gfUdp.addEventListener('change', function() { if (!busy) loadPreview(); });
+			ov.addEventListener('click', function(e) {
+				if (e.target === ov && !ovClose.disabled) hideOv();
+			});
+			gameSel.addEventListener('change', function() { if (!busy) loadPreview(); });
+			discSel.addEventListener('change', function() { if (!busy) loadPreview(); });
 			lock(false);
-			loadFiles();
+			loadBins().then(function() { return loadFiles(); });
 
 			return E('div', { 'class': 'zm-card zm-z2-fs2' }, [
 				E('h3', {}, 'Стратегии Flowseal'),
 				E('p', { 'class': 'zm-hint' },
 					'Стратегия из Flowseal/zapret-discord-youtube встаёт вместо всех текущих блоков Zapret2. ' +
-					'Порты захвата, списки, блобы и lua подставляются из файла.'),
+					'Порты захвата, списки, блобы и lua подставляются из файла и докачиваются сами.'),
 				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Стратегия'), fileSel ]),
 				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Игровой фильтр'), gfSel ]),
 				E('div', { 'class': 'zm-row' }, [
 					E('span', { 'class': 'zm-label' }, 'Порты игры'),
 					tcpWrap, gfTcp, udpWrap, gfUdp
 				]),
+				E('div', { 'class': 'zm-row' }, [
+					E('span', { 'class': 'zm-label' }, 'Фейк game'),
+					gameSel,
+					E('span', { 'class': 'zm-label', 'style': 'margin-left:10px' }, 'Фейк discord'),
+					discSel
+				]),
 				nowLine,
 				willLine,
 				portsLine,
 				listBox,
 				E('div', { 'class': 'zm-actions' }, [ applyB, defB ]),
-				note
+				note,
+				ov
 			]);
 		}
 
@@ -62712,6 +63072,22 @@ html.zm-theme-dark .zm-refresh-banner { color: #e3b341; }
 .zm-fs2-table tr:last-child td { border-bottom: 0; }
 .zm-fs2-mono { font-family: monospace; white-space: nowrap; }
 .zm-fs2-off td { opacity: .45; }
+.zm-fs2-ov { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none; align-items: center; justify-content: center; z-index: 9000; padding: 16px; }
+.zm-fs2-ov-show { display: flex; }
+.zm-fs2-dlg { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 12px; width: min(720px, 100%); max-height: 88vh; display: flex; flex-direction: column; padding: 16px 18px; box-shadow: 0 18px 60px rgba(0,0,0,.55); }
+.zm-fs2-head { display: flex; align-items: center; gap: 10px; }
+.zm-fs2-head h4 { margin: 0; font-size: 15px; }
+.zm-fs2-sub { margin: 6px 0 10px; font-size: 12px; opacity: .7; }
+.zm-fs2-track { height: 6px; border-radius: 3px; background: rgba(255,255,255,.12); overflow: hidden; }
+.zm-fs2-bar { height: 100%; width: 0; border-radius: 3px; background: linear-gradient(90deg, #2f81f7, #56d4dd); transition: width .35s ease; }
+.zm-fs2-pctrow { text-align: right; font-size: 11px; opacity: .6; margin: 4px 0 8px; }
+.zm-fs2-log { font-family: monospace; font-size: 12px; line-height: 1.6; overflow: auto; max-height: 44vh; background: rgba(255,255,255,.04); border-radius: 8px; padding: 10px 12px; }
+.zm-fs2-line { opacity: 0; transform: translateY(4px); animation: zmFs2In .28s ease forwards; }
+@keyframes zmFs2In { to { opacity: 1; transform: none; } }
+.zm-fs2-ok { color: #3fb950; }
+.zm-fs2-err { color: #ff7b72; }
+.zm-fs2-warn { color: #d29922; }
+.zm-fs2-note { color: #56d4dd; }
 
 .zm-secret { filter: blur(5px); cursor: pointer; user-select: none; -webkit-user-select: none; border-radius: 4px; transition: filter .2s; }
 .zm-secret:hover { filter: blur(4px); }
