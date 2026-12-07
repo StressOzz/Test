@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.114
+# Version: 5.115
 ZM_VERSION_EOF
 set -e
 
@@ -9805,8 +9805,8 @@ case "$cmd" in
 	z2_strat_block_get)                              z2_strat_block_get "$1" ;;
 	z2_strat_block_set)                              z2_strat_block_set "$1" "$2" ;;
 	fs2_list)                                      fs2_list ;;
-	fs2_preview)                                   fs2_preview "$1" "$2" "$3" "$4" "$5" "$6" ;;
-	fs2_replace)                                   fs2_replace "$1" "$2" "$3" "$4" "$5" "$6" ;;
+	fs2_preview)                                   fs2_preview "$1" "$2" "$3" "$4" "$5" "$6" "$7" ;;
+	fs2_replace)                                   fs2_replace "$1" "$2" "$3" "$4" "$5" "$6" "$7" ;;
 	fs2_default)                                   fs2_default ;;
 	fs2_bins)                                      fs2_bins ;;
 	fs2_job)                                       fs2_job ;;
@@ -23593,6 +23593,13 @@ wssize_compensate|wssize-compensate.lua
 wssize_first_retry|wssize-retry.lua
 wssize_retry|wssize-retry.lua"
 
+# YouTube WS — профиль GooglevideoWS из service.bat Flowseal 2.0.
+# Режимы те же, что у f2n (-ytws): disabled|ws-fake|ws-disorder|ws-disorder2.
+# В батнике на этом месте стоят заглушки %YoutubeWSOptions% и %YoutubeWSProfile%.
+FS2_YTWS_DEF="ws-disorder"
+FS2_YTWS_OPTS='--lua-init=@"..\lua\wssize-compensate.lua" --lua-init=@"..\lua\wssize-retry.lua"'
+FS2_YTWS_BASE='--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello'
+
 # Файлы, которые уже лежат в пакете nfqws2 и подключаются им самим
 # (zapret2/init.d/openwrt/zapret2: LUAOPT=--lua-init=@.../{zapret-lib,zapret-antidpi,zapret-auto}.lua).
 # blobs.lua не переносим: его работу делают секции blob.
@@ -23914,10 +23921,6 @@ function proc(t, si,   v, a, k, i, r, nm, val) {
 	}
 	if (t ~ /^(--wf-tcp|--wf-udp)/) return
 	if (t ~ /^%/) return
-	if (t ~ /wssize_compensate/) {
-		print si "\tSKIP\tнужен профиль YouTube WS (wssize): " t
-		return
-	}
 	SC[++nsc] = rewrite(t)
 }
 
@@ -24098,11 +24101,64 @@ _fs2_enc() {
 	printf '%s' "$1" | sed 's/ /%20/g; s/(/%28/g; s/)/%29/g'
 }
 
+# Действие режима YouTube WS — ровно как в youtubeWSModes конвертера.
+_fs2_ytws_act() {
+	case "$1" in
+		ws-fake)
+			printf '%s' '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero' ;;
+		ws-disorder2)
+			printf '%s' '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero' ;;
+		*)
+			printf '%s' '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero' ;;
+	esac
+}
+
+# Подставляет заглушки в батнике и печатает путь к копии.
+# Пустая подстановка %YoutubeWSProfile% безопасна: предыдущий профиль уже закрыт
+# строкой --new, поэтому следующий --name начинает новый блок.
+_fs2_ytws_prep() {
+	local src="$1" dst="$ZM_STATE_DIR/fs2.pre.$$" opts="" prof=""
+	mkdir -p "$ZM_STATE_DIR" 2>/dev/null
+	if [ "${FS2_YTWS:-}" != "disabled" ]; then
+		opts="$FS2_YTWS_OPTS"
+		prof="$FS2_YTWS_BASE $(_fs2_ytws_act "${FS2_YTWS:-$FS2_YTWS_DEF}") --blob=gz:0x00000000 --new"
+	fi
+	YSOPTS="$opts" YSPROF="$prof" awk '
+		function rep(s, p, v,   i) {
+			while ((i = index(s, p)) > 0) s = substr(s, 1, i - 1) v substr(s, i + length(p))
+			return s
+		}
+		{ print rep(rep($0, "%YoutubeWSOptions%", ENVIRON["YSOPTS"]), "%YoutubeWSProfile%", ENVIRON["YSPROF"]) }
+	' "$src" > "$dst" 2>/dev/null || { rm -f "$dst"; return 1; }
+	printf '%s' "$dst"
+}
+
+# Пустое значение = режим по умолчанию, как у Flowseal 2.0.
+_fs2_ytws_set() {
+	case "$1" in
+		disabled|ws-fake|ws-disorder|ws-disorder2) FS2_YTWS="$1" ;;
+		*) FS2_YTWS="$FS2_YTWS_DEF" ;;
+	esac
+}
+
 _fs2_parse() {
 	FS2_GF="$1" FS2_GF_TCP="$2" FS2_GF_UDP="$3" \
 	FS2_LUASKIP="$FS2_LUASKIP" FS2_BLMAP="$FS2_BLMAPF" \
 	FS2_OVRG="$FS2_OVRG" FS2_OVRD="$FS2_OVRD" \
 	awk "$FS2_AWK" "$4" 2>/dev/null
+}
+
+# Разбор с подстановкой заглушек YouTube WS. Копию убираем сразу после awk.
+_fs2_parse_ytws() {
+	local src="$4" prep=""
+	if grep -q '%YoutubeWS' "$src" 2>/dev/null; then
+		prep="$(_fs2_ytws_prep "$src")"
+		[ -n "$prep" ] && [ -s "$prep" ] && src="$prep"
+	fi
+	_fs2_parse "$1" "$2" "$3" "$src"
+	local rc=$?
+	[ -n "$prep" ] && rm -f "$prep"
+	return $rc
 }
 
 _fs2_short() {
@@ -24117,11 +24173,12 @@ _fs2_ports_ok() {
 }
 
 _fs2_last_json() {
-	local p n g
+	local p n g y
 	p="$(sed -n 1p "$FS2_DIR/last" 2>/dev/null)"
 	n="$(sed -n 2p "$FS2_DIR/last" 2>/dev/null)"
 	g="$(sed -n 3p "$FS2_DIR/last" 2>/dev/null)"
-	printf '"path":"%s","name":"%s","gf":"%s"' "$(esc "$p")" "$(esc "$n")" "$(esc "$g")"
+	y="$(sed -n 4p "$FS2_DIR/last" 2>/dev/null)"
+	printf '"path":"%s","name":"%s","gf":"%s","ytws":"%s"' "$(esc "$p")" "$(esc "$n")" "$(esc "$g")" "$(esc "$y")"
 }
 
 _fs2_cur() {
@@ -24689,13 +24746,13 @@ fs2_check() {
 		[ "$b" != "-" ] && [ -s "$b" ] && have=$((have + 1))
 		if [ "$c" = 1 ] && [ "$b" != "-" ] && [ -s "$b" ]; then
 			on=$((on + 1))
-			_fs2_log 40 "   ✓ $bin — включён"
+			_fs2_log 40 "   ✓ $bin"
 		elif [ "$c" != 1 ]; then
 			probs=$((probs + 1))
 			_fs2_log 40 "   ! $a выключен, но нужен стратегиям — включите в карточке «Блобы»"
 		else
 			probs=$((probs + 1))
-			_fs2_log 40 "   ! $bin — файл не найден по пути $b"
+			_fs2_log 40 "   !! $bin — не найден по пути $b"
 		fi
 	done < "$scan"
 	# lua: что нужно по функциям desync
@@ -24707,23 +24764,23 @@ fs2_check() {
 		f="$(_fs2_blob_meta_lua "$(_fs2_lua_sec "$nm")")"
 		if ! _fs2_has_luascript "$(_fs2_lua_sec "$nm")"; then
 			probs=$((probs + 1))
-			_fs2_log 70 "   ! lua: $nm нет — нужен функции $a"
+			_fs2_log 70 "   ! lua $nm отсутствует — нужен функции $a"
 		elif [ "$f" = "-" ] || [ ! -s "$f" ]; then
 			probs=$((probs + 1))
-			_fs2_log 70 "   ! lua: $nm включён, но файла нет: $f"
+			_fs2_log 70 "   !! lua $nm — включён, но файла нет: $f"
 		else
 			lon=$((lon + 1))
-			_fs2_log 70 "   ✓ lua: $nm — включён"
+			_fs2_log 70 "   ✓ $nm"
 		fi
 	done < "$scan"
 	nm="$(awk -F'\t' '$1 == "count" { print $2 }' "$scan")"
 	rm -f "$scan"
-	_fs2_log 88 "==> Стратегий в конфиге: ${nm:-0}"
+	_fs2_log 88 "   стратегий в конфиге: ${nm:-0}"
 	if [ "$probs" = 0 ]; then
-		_fs2_log 96 "==> Всё совпадает: блобов $on из $need, lua $lon из $lneed — включены, файлы на месте"
+		_fs2_log 96 "==> Всё совпадает: блобов нужно $need, все на месте и включены; lua $lon из $lneed"
 		_fs2_job_done "{\"ok\":true,\"problems\":0,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0}}"
 	else
-		_fs2_log 96 "==> Есть проблемы: не включено или не хватает файлов — $probs"
+		_fs2_log 96 "==> Есть проблемы: не хватает файлов или выключено — $probs. Нажмите «Заменить», чтобы починить"
 		_fs2_job_done "{\"ok\":true,\"problems\":$probs,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0}}"
 	fi
 	fs2_job
@@ -24818,10 +24875,11 @@ fs2_preview() {
 	_fs2_ports_ok "$4" && FS2_GF_UDP="$4" || FS2_GF_UDP="$FS2_GF_PORTS"
 	case "$5" in *[!A-Za-z0-9._-]*) FS2_OVRG="" ;; *) FS2_OVRG="$5" ;; esac
 	case "$6" in *[!A-Za-z0-9._-]*) FS2_OVRD="" ;; *) FS2_OVRD="$6" ;; esac
+	_fs2_ytws_set "$7"
 	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
 	f="$(_fs2_get "$1")" || { printf '{"error":"%s"}\n' "$(esc "файл не скачался: $FS2_ERR")"; return 1; }
 	_fs2_blobmap
-	out="$(_fs2_parse "$FS2_GF" "$FS2_GF_TCP" "$FS2_GF_UDP" "$f")"
+	out="$(_fs2_parse_ytws "$FS2_GF" "$FS2_GF_TCP" "$FS2_GF_UDP" "$f")"
 	[ -n "$out" ] || { printf '{"error":"файл не разобрался"}\n'; return 1; }
 	FS2_LMAP="$(_fs2_list_map)"
 	tcp="$(_fs2_ports_calc "$out" tcp)"
@@ -24841,8 +24899,8 @@ fs2_preview() {
 	rmf="$ZM_STATE_DIR/fs2.prm.$$"
 	_fs2_roles_json "$rmf"
 
-	printf '{"ok":true,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","items":[' \
-		"$(esc "$1")" "$(esc "$FS2_GF")" "$(esc "$FS2_GF_TCP")" "$(esc "$FS2_GF_UDP")" \
+	printf '{"ok":true,"file":"%s","gf":"%s","ytws":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","items":[' \
+		"$(esc "$1")" "$(esc "$FS2_GF")" "$(esc "$FS2_YTWS")" "$(esc "$FS2_GF_TCP")" "$(esc "$FS2_GF_UDP")" \
 		"$(esc "$tcp")" "$(esc "$udp")" \
 		"$(esc "$(printf '%s' "$missing_bl" | sed 's/^ //; s/ /, /g')")" \
 		"$(esc "$(printf '%s' "$missing_lua" | sed 's/^ //; s/ /, /g')")"
@@ -24933,7 +24991,7 @@ _fs2_err() {
 }
 
 fs2_replace() {
-	local path="$1" gf="$2" gft="$3" gfu="$4" ovg="$5" ovd="$6"
+	local path="$1" gf="$2" gft="$3" gfu="$4" ovg="$5" ovd="$6" yt="$7"
 	local f out map need role_map body bl sec role lname lp n skipn total rc tcp udp
 	local drop missing_bl missing_lua p h meta en cur vsec blst res_json
 	local badded=0 benabled=0 bdl=0 bskip=0 fixed=0 ladded=0
@@ -24943,6 +25001,7 @@ fs2_replace() {
 	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
 	case "$path" in general*.bat) ;; *) _fs2_err "неверный файл Flowseal"; return 1 ;; esac
 	case "$gf" in disabled|tcp|udp|all) ;; *) gf="$FS2_GF_DEF" ;; esac
+	_fs2_ytws_set "$yt"
 	_fs2_ports_ok "$gft" || gft="$FS2_GF_PORTS"
 	_fs2_ports_ok "$gfu" || gfu="$FS2_GF_PORTS"
 	FS2_GF="$gf"; FS2_GF_TCP="$gft"; FS2_GF_UDP="$gfu"
@@ -24955,7 +25014,7 @@ fs2_replace() {
 	f="$(_fs2_get "$path")" || { _fs2_err "файл не скачался: $FS2_ERR"; return 1; }
 	_fs2_log 15 "Файл на месте — разбираем стратегии"
 	_fs2_blobmap
-	out="$(_fs2_parse "$gf" "$gft" "$gfu" "$f")"
+	out="$(_fs2_parse_ytws "$gf" "$gft" "$gfu" "$f")"
 	[ -n "$out" ] || { _fs2_err "файл не разобрался"; return 1; }
 	mkdir -p "$ZM_STATE_DIR" "$FS2_IPSET" "$FS2_BLOB"
 	FS2_LMAP="$(_fs2_list_map)"
@@ -25286,7 +25345,7 @@ E
 	[ "$skipn" -ge 0 ] 2>/dev/null || skipn=0
 	[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$lp" "$body"
 	mkdir -p "$FS2_DIR"
-	printf '%s\n%s\n%s\n' "$path" "$(_fs2_short "$path")" "$gf" > "$FS2_DIR/last"
+	printf '%s\n%s\n%s\n%s\n' "$path" "$(_fs2_short "$path")" "$gf" "$FS2_YTWS" > "$FS2_DIR/last"
 	res_json="$(printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","blobs_added":%s,"blobs_enabled":%s,"blobs_downloaded":%s,"blobs_fixed":%s,"lua_added":%s,"problems":%s,"running":%s}' \
 		"${n:-0}" "$skipn" "$(esc "$path")" "$(esc "$gf")" "$(esc "$gft")" "$(esc "$gfu")" \
 		"$(esc "$tcp")" "$(esc "$udp")" \
@@ -46388,8 +46447,8 @@ list_methods() {
 	json_add_object "z2_strat_block_set";           json_add_string "name" "string"; json_add_string "content" "string"; json_close_object
 	json_add_object "z2_blob_set";                   json_add_string "content" "string"; json_close_object
 	json_add_object "fs2_list";                     json_close_object
-	json_add_object "fs2_preview";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_close_object
-	json_add_object "fs2_replace";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_close_object
+	json_add_object "fs2_preview";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_add_string "ytws" "string"; json_close_object
+	json_add_object "fs2_replace";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_add_string "ytws" "string"; json_close_object
 	json_add_object "fs2_default";                  json_close_object
 	json_add_object "fs2_bins";                     json_close_object
 	json_add_object "fs2_job";                      json_close_object
@@ -46600,8 +46659,8 @@ call_method() {
 		z2_strat_block_set)             json_get_var name name; json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_strat_block_set "$name" @stdin ;;
 		z2_blob_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_blob_set @stdin ;;
 		fs2_list)                     "$BACKEND" fs2_list ;;
-		fs2_preview)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; "$BACKEND" fs2_preview "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" ;;
-		fs2_replace)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; "$BACKEND" fs2_replace "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" ;;
+		fs2_preview)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; "$BACKEND" fs2_preview "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" ;;
+		fs2_replace)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; "$BACKEND" fs2_replace "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" ;;
 		fs2_bins)                     "$BACKEND" fs2_bins ;;
 		fs2_job)                      "$BACKEND" fs2_job ;;
 		fs2_check)                    "$BACKEND" fs2_check ;;
@@ -47220,8 +47279,8 @@ var callFs2List = zmDeclare({ object: 'zapret-manager', method: 'fs2_list', expe
 var callFs2Job = zmDeclare({ object: 'zapret-manager', method: 'fs2_job', expect: {} });
 var callFs2Bins = zmDeclare({ object: 'zapret-manager', method: 'fs2_bins', expect: {} });
 var callFs2Check = zmDeclare({ object: 'zapret-manager', method: 'fs2_check', expect: {} });
-var callFs2Preview = zmDeclare({ object: 'zapret-manager', method: 'fs2_preview', params: ['path', 'gf', 'gf_tcp', 'gf_udp', 'fake_game', 'fake_discord'], expect: {} });
-var callFs2Replace = zmDeclare({ object: 'zapret-manager', method: 'fs2_replace', params: ['path', 'gf', 'gf_tcp', 'gf_udp', 'fake_game', 'fake_discord'], expect: {} });
+var callFs2Preview = zmDeclare({ object: 'zapret-manager', method: 'fs2_preview', params: ['path', 'gf', 'gf_tcp', 'gf_udp', 'fake_game', 'fake_discord', 'ytws'], expect: {} });
+var callFs2Replace = zmDeclare({ object: 'zapret-manager', method: 'fs2_replace', params: ['path', 'gf', 'gf_tcp', 'gf_udp', 'fake_game', 'fake_discord', 'ytws'], expect: {} });
 var callFs2Default = zmDeclare({ object: 'zapret-manager', method: 'fs2_default', expect: {} });
 var callZ2BlobGet = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_get', expect: {} });
 var callZ2BlobCheck = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_check', expect: {} });
@@ -62530,6 +62589,19 @@ function z2StratCard(view) {
 			var gfUdp = E('input', INP);
 			var gameSel = E('select', SEL2);
 			var discSel = E('select', SEL2);
+			// YouTube WS — те же режимы, что у конвертера f2n (-ytws).
+			var ytSel = E('select', SEL);
+			[
+				['ws-disorder', 'включён: disorder (как в Flowseal)'],
+				['ws-disorder2', 'включён: disorder 2'],
+				['ws-fake', 'включён: fake'],
+				['disabled', 'выключен']
+			].forEach(function(p) {
+				var o = document.createElement('option');
+				o.value = p[0];
+				o.textContent = p[1];
+				ytSel.appendChild(o);
+			});
 			var tcpWrap = E('span', { 'class': 'zm-hint' }, 'TCP');
 			var udpWrap = E('span', { 'class': 'zm-hint' }, 'UDP');
 			var nowLine = E('p', { 'class': 'zm-hint' });
@@ -62544,14 +62616,14 @@ function z2StratCard(view) {
 			// ---- журнал снизу карточки, как «Журнал проверки»
 			var outBox = E('pre', { 'class': 'zm-z2-out zm-fs2-out' });
 			var pctEl = E('span', { 'class': 'zm-fs2-pct' }, '');
-			var barEl = E('div', { 'class': 'zm-fs2-bar' });
+			var nowEl = E('div', { 'class': 'zm-fs2-now', 'style': 'display:none' });
 			var outHead = E('span', {}, 'Журнал установки');
 			var outWrap = E('div', { 'class': 'zm-z2-outwrap zm-fs2-ow', 'style': 'display:none' }, [
 				E('div', { 'class': 'zm-z2-outhead' }, [
 					outHead, pctEl,
 					E('button', { 'class': 'zm-z2-x', 'title': 'Закрыть', 'click': function() { outWrap.style.display = 'none'; } }, '\u00d7')
 				]),
-				E('div', { 'class': 'zm-fs2-track' }, [ barEl ]),
+				nowEl,
 				outBox
 			]);
 
@@ -62561,12 +62633,20 @@ function z2StratCard(view) {
 				outBox.textContent = '';
 				shown = 0;
 				setPct(0);
+				setNow('');
 			}
 
 			function setPct(p) {
 				p = Math.max(0, Math.min(100, Number(p) || 0));
-				barEl.style.width = p + '%';
 				pctEl.textContent = p ? p + '%' : '';
+			}
+
+			// Что делается прямо сейчас — вместо непонятной полосы.
+			function setNow(t) {
+				t = String(t || '').replace(/^==>\s*/, '');
+				if (!t) { nowEl.style.display = 'none'; nowEl.textContent = ''; return; }
+				nowEl.style.display = '';
+				nowEl.textContent = t;
 			}
 
 			// та же раскраска, что в журнале проверки блобов
@@ -62591,6 +62671,12 @@ function z2StratCard(view) {
 				if (lines.length < shown) { outBox.textContent = ''; shown = 0; }
 				drawLines(lines);
 				setPct(j.pct);
+				var last = '';
+				for (var i = lines.length - 1; i >= 0; i--) {
+					var t = String(lines[i]).replace(/^==>\s*/, '').trim();
+					if (t) { last = t; break; }
+				}
+				setNow(j.done ? last : (last ? 'Сейчас: ' + last : ''));
 				if (j.done) { stopPoll(); if (checkB) checkB.disabled = false; }
 			}
 
@@ -62629,6 +62715,7 @@ function z2StratCard(view) {
 				gfSel.disabled = busy;
 				gameSel.disabled = busy;
 				discSel.disabled = busy;
+				ytSel.disabled = busy;
 				gfTcp.disabled = busy || gameOff();
 				gfUdp.disabled = busy || gameOff();
 				var dim = gameOff() ? '0.45' : '1';
@@ -62699,7 +62786,7 @@ function z2StratCard(view) {
 				listBox.innerHTML = '';
 				if (!p) return Promise.resolve();
 				say('Читаем ' + p + '…');
-				return zm.fs2Preview(p, gfSel.value, gfTcp.value, gfUdp.value, gameSel.value, discSel.value)
+				return zm.fs2Preview(p, gfSel.value, gfTcp.value, gfUdp.value, gameSel.value, discSel.value, ytSel.value)
 					.then(function(res) {
 						if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
 						items = res.items || [];
@@ -62725,6 +62812,7 @@ function z2StratCard(view) {
 					if (res.last && res.last.path && files.some(function(f) { return f.path === res.last.path; }))
 						fileSel.value = res.last.path;
 					if (res.last && res.last.gf) gfSel.value = res.last.gf;
+				if (res.last && res.last.ytws) ytSel.value = res.last.ytws;
 					nowLine.textContent = res.now ? 'Сейчас в конфиге: ' + res.now : 'В конфиге нет включённых стратегий';
 					return loadPreview();
 				}).catch(function(e) { say(why(e), true); });
@@ -62745,7 +62833,7 @@ function z2StratCard(view) {
 				if (busy) return;
 				var p = {
 					path: fileSel.value, gf: gfSel.value, gfTcp: gfTcp.value, gfUdp: gfUdp.value,
-					game: gameSel.value, disc: discSel.value
+					game: gameSel.value, disc: discSel.value, yt: ytSel.value
 				};
 				if (!p.path) { say('Выберите стратегию Flowseal', true); return; }
 				var g = good();
@@ -62762,6 +62850,7 @@ function z2StratCard(view) {
 				var sub = [];
 				sub.push(gameOff() ? 'игровой фильтр выключен' : 'игровой фильтр ' + gm + ', порты ' + p.gfTcp + ' / ' + p.gfUdp);
 				sub.push('фейки: game \u2192 ' + p.game.replace(/\.bin$/, '') + ', discord \u2192 ' + p.disc.replace(/\.bin$/, ''));
+				sub.push('YouTube WS: ' + ytSel.options[ytSel.selectedIndex].textContent);
 				zm.ask('Заменить все стратегии Zapret2 на «' + name + '»?\n\n' +
 					'Текущие блоки удаляются целиком: имена, порядок и галочки не сохранятся. ' +
 					'Встанут ' + g.length + ' блоков из файла ' + p.path + '. ' +
@@ -62772,7 +62861,7 @@ function z2StratCard(view) {
 					lock(true);
 					openOut('Установка стратегии');
 					startPoll();
-					zm.fs2Replace(p.path, p.gf, p.gfTcp, p.gfUdp, p.game, p.disc)
+					zm.fs2Replace(p.path, p.gf, p.gfTcp, p.gfUdp, p.game, p.disc, p.yt)
 						.then(function(res) {
 							if (!res || res.error) { lock(false); stopPoll(); say((res && res.error) || 'Роутер не ответил', true); return; }
 							afterOk(res, 'Стратегия установлена');
@@ -62826,6 +62915,7 @@ function z2StratCard(view) {
 			gfUdp.addEventListener('change', function() { if (!busy) loadPreview(); });
 			gameSel.addEventListener('change', function() { if (!busy) loadPreview(); });
 			discSel.addEventListener('change', function() { if (!busy) loadPreview(); });
+			ytSel.addEventListener('change', function() { if (!busy) loadPreview(); });
 			lock(false);
 			loadBins().then(function() { return loadFiles(); });
 
@@ -62833,6 +62923,7 @@ function z2StratCard(view) {
 				E('h3', {}, 'Стратегии Flowseal'),
 				E('p', { 'class': 'zm-hint' },
 					'Стратегия из Flowseal/zapret-discord-youtube встаёт вместо всех текущих блоков Zapret2. ' +
+					'YouTube WS подставляется выбранным режимом — как ключ -ytws у конвертера f2n. ' +
 					'Порты захвата, списки, домены, ipset, блобы и lua подставляются из файла и докачиваются сами.'),
 				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Стратегия'), fileSel ]),
 				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Игровой фильтр'), gfSel ]),
@@ -62845,6 +62936,10 @@ function z2StratCard(view) {
 					gameSel,
 					E('span', { 'class': 'zm-label', 'style': 'margin-left:10px' }, 'Фейк discord'),
 					discSel
+				]),
+				E('div', { 'class': 'zm-row' }, [
+					E('span', { 'class': 'zm-label' }, 'YouTube WS'),
+					ytSel
 				]),
 				nowLine,
 				willLine,
@@ -63460,6 +63555,7 @@ html.zm-theme-dark .zm-refresh-banner { color: #e3b341; }
 .zm-fs2-mono { font-family: monospace; white-space: nowrap; }
 .zm-fs2-off td { opacity: .45; }
 .zm-fs2-ow { margin-top: 12px; }
+.zm-fs2-now { padding: 7px 12px; font-size: 12px; line-height: 1.5; color: #8b949e; border-bottom: 1px solid rgba(255,255,255,.07); overflow-wrap: anywhere; }
 .zm-fs2-track { height: 4px; border-radius: 2px; background: rgba(128,128,128,.22); overflow: hidden; margin: 0 0 6px; }
 .zm-fs2-bar { height: 100%; width: 0; border-radius: 2px; background: linear-gradient(90deg, #2f81f7, #56d4dd); transition: width .35s ease; }
 .zm-fs2-pct { margin-left: auto; font-size: 11px; opacity: .6; padding: 0 8px; }
