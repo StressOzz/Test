@@ -62946,6 +62946,8 @@ function z2StratCard(view) {
 
 		function z2FlowsealCard(view) {
 			var busy = false, poll = null, ulOn = false, cur = {}, guardUntil = 0;
+			// logText — единственный источник правды для журнала; settled — итог уже дописан
+			var logText = '', settled = false;
 			// снимок формы: пока он совпадает с текущими полями, применять нечего
 			var base = '';
 			var SEL = { 'class': 'cbi-input-select', 'style': 'flex:1 1 auto; min-width:0; width:auto; max-width:100%' };
@@ -63044,15 +63046,19 @@ function z2StratCard(view) {
 
 			function drawAll(lines) {
 				var t = lines.join("\n");
+				logText = t;
 				zm.renderLog(logEl, t);
 				if (!t.trim() && !busy) logEl.classList.remove("zm-show");
 				logEl.scrollTop = logEl.scrollHeight;
 			}
 
 			// дописать строки к тому, что уже показано: итог замены не должен затирать её журнал
+			// Берём logText, а не logEl.textContent: renderLog() рисует по <div> на строку,
+			// поэтому в textContent нет ни одного \n и весь журнал склеивается в один абзац.
+			// Плюс первым потомком logEl лежит кнопка сворачивания — её «_» попадала в начало.
 			function appendLog(lines) {
-				var t = String(logEl.textContent || '').replace(/\s+$/, '');
-				drawAll((t ? t + '\n' : '').split('\n').concat(lines));
+				var t = String(logText || '').replace(/\s+$/, '');
+				drawAll((t ? t.split('\n') : []).concat(lines));
 			}
 
 			function openOut(what) {
@@ -63202,6 +63208,7 @@ function z2StratCard(view) {
 			// его не показываем и не даём ему остановить опрос.
 			function drawJob(j) {
 				if (!j || !j.ok) return;
+				if (settled) { stopPoll(); return; }
 				if (j.done && Date.now() < guardUntil) return;
 				drawAll(j.lines || []);
 				if (j.done) stopPoll();
@@ -63209,6 +63216,7 @@ function z2StratCard(view) {
 
 			function startPoll() {
 				stopPoll();
+				settled = false;
 				poll = setInterval(function() {
 					zm.fs2Job().then(drawJob).catch(function() {});
 				}, 350);
@@ -63216,10 +63224,15 @@ function z2StratCard(view) {
 
 			function stopPoll() { if (poll) { clearInterval(poll); poll = null; } }
 
+			// Итог операции уже в журнале: гасим опрос и запрещаем запоздавшему ответу
+			// перерисовать журнал из j.lines — иначе итог мигает и исчезает.
+			function settle() { settled = true; stopPoll(); }
+
 			// Итог замены: остаётся в журнале, ничего не перечитывается и не перерисовывается.
 			function afterOk(res) {
 				base = snap();
 				lock(false);
+				settle();
 				var nm = String(res.file || fileSel.value || '').replace(/\.bat$/, '');
 				var lines = ['',
 					'✓ Стратегия применена: ' + nm,
@@ -63270,7 +63283,7 @@ function z2StratCard(view) {
 				zm.fs2Replace(p.path, p.gf, p.gfTcp, p.gfUdp, p.game, p.disc, p.yt, ulOn ? 1 : 0)
 					.then(function(res) {
 						if (!res || res.error) {
-							stopPoll();
+							settle();
 							lock(false);
 							appendLog(['', '! Замена не выполнена: ' + ((res && res.error) || 'роутер не ответил')]);
 							say((res && res.error) || 'Роутер не ответил', true);
@@ -63278,7 +63291,7 @@ function z2StratCard(view) {
 						}
 						afterOk(res);
 					}).catch(function(e) {
-						stopPoll();
+						settle();
 						lock(false);
 						appendLog(['', '! Замена не выполнена: ' + why(e)]);
 						say(why(e), true);
