@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.124
+# Version: 5.125
 ZM_VERSION_EOF
 set -e
 
@@ -1129,7 +1129,6 @@ fs2_bins() { _zmE zapret fs2 && fs2_bins "$@"; }
 fs2_job() { _zmE zapret fs2 && fs2_job "$@"; }
 fs2_check() { _zmE zapret fs2 && fs2_check "$@"; }
 fs2_ulist() { _zmE zapret fs2 && fs2_ulist "$@"; }
-ws_toggle() { _zmE zapret fs2 && ws_toggle "$@"; }
 z2_blob_set() { _zmL zapret && z2_blob_set "$@"; }
 do_str_refresh() { _zmL zapret && do_str_refresh "$@"; }
 str_refresh() { _zmL zapret && str_refresh "$@"; }
@@ -21189,10 +21188,22 @@ _z2c_valid() {
 
 _z2c_up() { _z2_run; }
 
+# Перезапуск Zapret2 с проверкой: мало поймать процесс сразу после старта — он может
+# умереть на разборе конфига. Ждём и требуем два подряд успешных опроса с интервалом.
 _z2c_apply() {
-	local i=0
+	local i=0 ok=0
 	/etc/init.d/zapret2 restart >/dev/null 2>&1
-	while [ "$i" -lt 8 ]; do _z2c_up && return 0; sleep 1; i=$((i + 1)); done
+	sleep 1
+	while [ "$i" -lt 9 ]; do
+		if _z2c_up; then
+			ok=$((ok + 1))
+			[ "$ok" -ge 2 ] && return 0
+		else
+			ok=0
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
 	return 1
 }
 
@@ -24149,133 +24160,6 @@ _fs2_ytws_set() {
 	esac
 }
 
-# ---------------------------------------------------------------- YouTube WS: мастер-выключатель
-# Флаг лежит вне /etc/config/zapret2 и вне $FS2_DIR/last: переживает замену
-# стратегии, восстановление штатного конфига и обновление панели.
-# Профиль при выключении не выбрасывается из конфига, а гаснет через
-# enabled='0' -- включить обратно можно, не переписывая стратегию заново.
-WS_OFF_FLAG="${WS_OFF_FLAG:-/opt/zapret-manager-luci/ws_off}"
-WS_SEC="GooglevideoWS"
-
-_ws_off() { [ -e "$WS_OFF_FLAG" ]; }
-
-# Есть ли секция профиля. Кавычки в конфиге бывают и одинарные, и двойные.
-_ws_present() {
-	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
-	[ -f "$f" ] || return 1
-	awk -v S="$WS_SEC" '
-		/^config strategy / {
-			n = $0
-			sub(/^config strategy /, "", n)
-			gsub(/[\047"]/, "", n)
-			if (n == S) { found = 1; exit }
-		}
-		END { exit(found ? 0 : 1) }' "$f" 2>/dev/null
-}
-
-# Ставит option enabled в секции профиля. Строку всегда пишем сразу после
-# заголовка, старые option enabled из секции выбрасываем: результат одинаков
-# при любом исходном форматировании, а правка выходит ровно в одну строку.
-_ws_set_enabled() {
-	local f="$1" v="$2" tmp mode
-	[ -f "$f" ] || return 1
-	tmp="$f.wsen.$$"
-	mode="$(stat -c '%a' "$f" 2>/dev/null)"
-	awk -v S="$WS_SEC" -v V="$v" '
-		/^config strategy / {
-			n = $0
-			sub(/^config strategy /, "", n)
-			gsub(/[\047"]/, "", n)
-			inws = (n == S)
-			print
-			if (inws) print "\toption enabled \047" V "\047"
-			next
-		}
-		/^config / { inws = 0 }
-		inws && /^[ \t]*option enabled[ \t]/ { next }
-		{ print }
-	' "$f" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
-	[ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
-	mv -f "$tmp" "$f" 2>/dev/null || { rm -f "$tmp"; return 1; }
-	[ -n "$mode" ] && chmod "$mode" "$f" 2>/dev/null
-	return 0
-}
-
-# Виден ли профиль в запущенном nfqws2. Это подсказка: если служба стоит,
-# false ничего не значит и не должно считаться ошибкой.
-_ws_live() {
-	local p
-	p="$(pidof nfqws2 2>/dev/null)" || return 1
-	[ -n "$p" ] || return 1
-	for p in $p; do
-		[ -r "/proc/$p/cmdline" ] || continue
-		tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q -- "$WS_SEC" && return 0
-	done
-	return 1
-}
-
-ws_toggle() {
-	local on="$1" conf bak have=0 was=0 live=false off=false i=0
-	conf="${Z2_CONF:-/etc/config/zapret2}"
-	bak="$ZM_STATE_DIR/ws.prev"
-	case "$on" in 1|on|true|yes|enabled) on=1 ;; *) on=0 ;; esac
-
-	if [ ! -f "$conf" ]; then
-		printf '{"error":"%s"}\n' "$(esc "Zapret2 не установлен — нет $conf")"
-		return 1
-	fi
-	mkdir -p "$ZM_STATE_DIR" "${WS_OFF_FLAG%/*}" 2>/dev/null
-	_ws_present "$conf" && have=1
-
-	# включать нечего: профиля нет, вернуть его можно только заменой
-	if [ "$on" = 1 ] && [ "$have" = 0 ]; then
-		printf '{"error":"%s","present":0}\n' "$(esc "в конфиге нет профиля $WS_SEC — замените стратегию Flowseal, чтобы он появился")"
-		return 1
-	fi
-
-	if [ "$on" = 1 ]; then
-		rm -f "$WS_OFF_FLAG"
-	else
-		: > "$WS_OFF_FLAG"
-	fi
-
-	# конфиг правим только если секция есть
-	if [ "$have" = 1 ]; then
-		if ! cp "$conf" "$bak" 2>/dev/null; then
-			printf '{"error":"%s"}\n' "$(esc "не удалось сохранить копию $conf перед правкой")"
-			return 1
-		fi
-		if ! _ws_set_enabled "$conf" "$on"; then
-			cp "$bak" "$conf" 2>/dev/null
-			printf '{"error":"%s"}\n' "$(esc "не удалось изменить $conf — вернул как было")"
-			return 1
-		fi
-		# та же проверка, что делает панель перед записью конфига
-		if command -v _z2c_valid >/dev/null 2>&1 && ! _z2c_valid "$conf"; then
-			cp "$bak" "$conf" 2>/dev/null
-			printf '{"error":"%s"}\n' "$(esc "собранный конфиг не прошёл проверку — вернул предыдущую версию")"
-			return 1
-		fi
-	fi
-
-	# перезапуск и ожидание: только если служба реально работала
-	pidof nfqws2 >/dev/null 2>&1 && was=1
-	[ -x /etc/init.d/zapret2 ] && /etc/init.d/zapret2 restart >/dev/null 2>&1
-	if [ "$was" = 1 ]; then
-		while [ "$i" -lt 8 ]; do
-			pidof nfqws2 >/dev/null 2>&1 && break
-			sleep 1
-			i=$((i + 1))
-		done
-		sleep 1
-		_ws_live && live=true
-	fi
-	[ "$have" = 1 ] || live=null
-	_ws_off && off=true
-	printf '{"ok":true,"on":%s,"present":%s,"live":%s,"off":%s}\n' "$on" "$have" "$live" "$off"
-	return 0
-}
-
 # ------------------------------------------- пользовательский список в Domain_TLS
 FS2_ULIST_SEC="Domain_TLS"
 FS2_ULIST_LIST="list_hosts_user"
@@ -25004,7 +24888,7 @@ _fs2_scan() {
 
 # Проверка «как Журнал проверки»: каждая строка — в job.log, панель их показывает.
 fs2_check() {
-	local scan="$ZM_STATE_DIR/fs2.chk.$$" need=0 on=0 have=0 probs=0 lneed=0 lon=0
+	local scan="$ZM_STATE_DIR/fs2.chk.$$" need=0 on=0 have=0 probs=0 lneed=0 lon=0 srv=0
 	local kind a b c d f bin lst nm
 	_fs2_job_reset
 	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
@@ -25050,12 +24934,19 @@ fs2_check() {
 	nm="$(awk -F'\t' '$1 == "count" { print $2 }' "$scan")"
 	rm -f "$scan"
 	_fs2_log 88 "   стратегий в конфиге: ${nm:-0}"
+	if _z2_run; then
+		srv=1
+		_fs2_log 92 "   ✓ Zapret2 запущен, служба работает"
+	else
+		_fs2_log 92 "   ! Zapret2 не запущен — файлы на месте, но служба выключена"
+	fi
 	if [ "$probs" = 0 ]; then
 		_fs2_log 96 "==> Всё совпадает: блобов нужно $need, все на месте и включены; lua $lon из $lneed"
-		_fs2_job_done "{\"ok\":true,\"problems\":0,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0}}"
+		[ "$srv" = 1 ] || _fs2_log 97 "   ! при этом Zapret2 не запущен — включите службу"
+		_fs2_job_done "{\"ok\":true,\"problems\":0,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0},\"running\":$srv}"
 	else
 		_fs2_log 96 "==> Есть проблемы: не хватает файлов или выключено — $probs. Нажмите «Заменить», чтобы починить"
-		_fs2_job_done "{\"ok\":true,\"problems\":$probs,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0}}"
+		_fs2_job_done "{\"ok\":true,\"problems\":$probs,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0},\"running\":$srv}"
 	fi
 	fs2_job
 }
@@ -25090,10 +24981,8 @@ fs2_list() {
 		rm -f "$FS2_LIST.new" "$tmp"
 	fi
 	[ -s "$FS2_LIST" ] || printf '%s\n' "$FS2_ALIST" > "$FS2_LIST"
-	ws_on=true
-	_ws_off && ws_on=false
-	printf '{"ok":true,"ws_on":%s,"ulist":%s,%s"last":{%s},"now":"%s","items":[' \
-		"$ws_on" "$(_fs2_ulist_cur)" "$(_fs2_cur_json)" "$(_fs2_last_json)" "$(esc "$(_fs2_cur)")"
+	printf '{"ok":true,"ulist":%s,%s"last":{%s},"now":"%s","items":[' \
+		"$(_fs2_ulist_cur)" "$(_fs2_cur_json)" "$(_fs2_last_json)" "$(esc "$(_fs2_cur)")"
 	while IFS= read -r n; do
 		[ -n "$n" ] || continue
 		printf '%s{"path":"%s","name":"%s"}' "$sep" "$(esc "$n")" "$(esc "$(_fs2_short "$n")")"
@@ -25246,8 +25135,6 @@ _fs2_put() {
 		{ if (started && !done) { printf "%s", ins; done = 1 } print }
 		END { if (!done) printf "\n%s", ins }' > "$tmp" ||
 		{ rm -f "$tmp"; printf '{"error":"%s"}\n' "$(esc "не удалось собрать конфиг")"; return 1; }
-	# YouTube WS выключен мастер-флагом: профиль остаётся, но гаснет
-	_ws_off && _ws_set_enabled "$tmp" 0
 	_z2c_valid "$tmp" || {
 		rm -f "$tmp"
 		printf '{"error":"%s"}\n' "$(esc "собранный конфиг не прошёл проверку — файл не тронут")"
@@ -25604,6 +25491,11 @@ E
 		_fs2_log 100 "   ✗ конфиг не записан — файл не тронут"
 		_fs2_job_done '{"error":"конфиг не прошёл проверку — файл не тронут"}'
 		return 1
+	fi
+	if [ "$FS2_RUN" = true ]; then
+		_fs2_log 74 "   ✓ Zapret2 перезапущен и проверен: служба работает"
+	else
+		_fs2_log 74 "   · Zapret2 был выключен — конфиг применится при включении службы"
 	fi
 
 	if [ -s "$gmf" ]; then
@@ -46781,7 +46673,6 @@ list_methods() {
 	json_add_object "fs2_replace";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_add_string "ytws" "string"; json_add_string "ulist" "string"; json_close_object
 	json_add_object "fs2_ulist";                    json_add_string "on" "string"; json_close_object
 	json_add_object "fs2_default";                  json_close_object
-	json_add_object "ws_toggle";                    json_add_string "on" "string"; json_close_object
 	json_add_object "fs2_bins";                     json_close_object
 	json_add_object "fs2_job";                      json_close_object
 	json_add_object "fs2_check";                    json_close_object
@@ -46998,7 +46889,6 @@ call_method() {
 		fs2_check)                    "$BACKEND" fs2_check ;;
 		fs2_ulist)                    json_get_var on on; "$BACKEND" fs2_ulist "$on" ;;
 		fs2_default)                  "$BACKEND" fs2_default ;;
-		ws_toggle)                    json_get_var on on; "$BACKEND" ws_toggle "$on" ;;
 		tg_status)                     "$BACKEND" tg_status ;;
 		tg_action)                     json_get_var variant variant; json_get_var action action; "$BACKEND" tg_action "$variant" "$action" ;;
 		tg_restart_all)                "$BACKEND" tg_restart_all ;;
@@ -47229,7 +47119,6 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"fs2_replace",
 					"fs2_ulist",
 					"fs2_default",
-					"ws_toggle",
 					"strategy_set_v",
 					"strategy_set_flowseal",
 					"strategy_set_youtube",
@@ -47618,7 +47507,6 @@ var callFs2Check = zmDeclare({ object: 'zapret-manager', method: 'fs2_check', ex
 var callFs2Preview = zmDeclare({ object: 'zapret-manager', method: 'fs2_preview', params: ['path', 'gf', 'gf_tcp', 'gf_udp', 'fake_game', 'fake_discord', 'ytws'], expect: {} });
 var callFs2Replace = zmDeclare({ object: 'zapret-manager', method: 'fs2_replace', params: ['path', 'gf', 'gf_tcp', 'gf_udp', 'fake_game', 'fake_discord', 'ytws', 'ulist'], expect: {} });
 var callFs2Default = zmDeclare({ object: 'zapret-manager', method: 'fs2_default', expect: {} });
-var callWsToggle = zmDeclare({ object: 'zapret-manager', method: 'ws_toggle', params: ['on'], expect: {} });
 var callFs2Ulist = zmDeclare({ object: 'zapret-manager', method: 'fs2_ulist', params: ['on'], expect: {} });
 var callZ2BlobGet = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_get', expect: {} });
 var callZ2BlobCheck = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_check', expect: {} });
@@ -50542,7 +50430,6 @@ return baseclass.extend({
 	z2ConfRestore: callZ2ConfRestore,
 	z2StratGet: callZ2StratGet,
 	fs2List: callFs2List,
-	wsToggle: callWsToggle,
 	fs2Preview: callFs2Preview,
 	fs2Replace: callFs2Replace,
 	fs2Ulist: callFs2Ulist,
@@ -62922,6 +62809,8 @@ function z2StratCard(view) {
 
 		function z2FlowsealCard(view) {
 			var busy = false, poll = null, ulOn = false, cur = {}, guardUntil = 0;
+			// снимок формы: пока он совпадает с текущими полями, применять нечего
+			var base = '';
 			var SEL = { 'class': 'cbi-input-select', 'style': 'flex:1 1 auto; min-width:0; width:auto; max-width:100%' };
 			var SEL2 = { 'class': 'cbi-input-select', 'style': 'flex:0 1 15em; min-width:9em; width:auto' };
 			var INP = { 'class': 'cbi-input-text', 'style': 'width:9.5em; font-family:monospace', 'inputmode': 'numeric' };
@@ -62938,7 +62827,6 @@ function z2StratCard(view) {
 			// Стратегии при смене полей не читаем — разбор только по кнопке «Заменить».
 			var curBox = E('div', { 'class': 'zm-fs2-cur', 'style': 'display:none' });
 			var ulBox = E('div', {});
-			var wsBox = E('div', { 'style': 'margin:0 0 8px' });
 			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Заменить');
 			var checkB = E('button', { 'class': 'cbi-button', 'click': function() { runCheck(); } }, 'Проверить');
 			var note = E('p', { 'class': 'zm-hint zm-fs2-note', 'style': 'margin:8px 0 0' });
@@ -62971,36 +62859,8 @@ function z2StratCard(view) {
 				ulBox.innerHTML = '';
 				ulBox.appendChild(zm.swRow(ulOn, 'Пользовательский список в Domain_TLS',
 					'применится вместе с заменой: list hostlist «list_hosts_user» только в Domain_TLS, в других блоках его не будет',
-					function() { if (!busy) { ulOn = !ulOn; drawUl(); } }, busy));
+					function() { if (!busy) { ulOn = !ulOn; drawUl(); refreshB(); } }, busy));
 			}
-
-			// Мастер-выключатель профиля YouTube WS. Меняет только GooglevideoWS:
-			// остальные стратегии не трогаются, выбранный режим остаётся в конфиге.
-			function drawWs() {
-				wsBox.innerHTML = '';
-				var on = cur.ws_on !== false;
-				wsBox.appendChild(zm.swRow(on, 'Профиль YouTube WS',
-					'GooglevideoWS для googlevideo.com: wssize + disorder. Выключение не трогает остальные стратегии и переживает «Заменить».',
-					function() { wsFlip(!on); }, busy));
-			}
-
-			function wsFlip(on) {
-				if (busy) return;
-				lock(true);
-				say(on ? 'Включаем YouTube WS…' : 'Выключаем YouTube WS…');
-				zm.wsToggle(on ? '1' : '0').then(function(res) {
-					if (!res || res.error) { lock(false); say((res && res.error) || 'Роутер не ответил', true); drawWs(); return; }
-					cur.ws_on = !!res.on;
-					lock(false);
-					drawCur();
-					say('');
-					zm.toast(on
-						? (res.live === false ? 'YouTube WS включён, но в nfqws2 профиль не виден — смотрите журнал' : 'YouTube WS включён')
-						: 'YouTube WS выключен',
-						(on && res.live === false) ? 'warning' : 'info');
-				}).catch(function(e) { lock(false); say(why(e), true); drawWs(); });
-			}
-
 
 			function say(t, bad) {
 				note.textContent = t || "";
@@ -63036,9 +62896,22 @@ function z2StratCard(view) {
 
 			function gameOff() { return gfSel.value === 'disabled'; }
 
+			// Пустой base — замены ещё не было: применять есть что. Иначе сравниваем со снимком,
+			// снятым после загрузки списка или после успешной замены.
+			function snap() {
+				return [fileSel.value, gfSel.value, gfTcp.value, gfUdp.value,
+					gameSel.value, discSel.value, ytSel.value, ulOn ? 1 : 0].join('\u0001');
+			}
+
+			function refreshB() {
+				var hot = !busy && !!fileSel.value && (!base || snap() !== base);
+				applyB.disabled = !hot;
+				applyB.classList.toggle('zm-fs2-hot', hot);
+				applyB.title = hot ? 'Применить выбранное' : 'Ничего не изменено';
+			}
+
 			function lock(on) {
 				busy = !!on;
-				applyB.disabled = busy || !fileSel.value;
 				checkB.disabled = busy;
 				fileSel.disabled = busy;
 				gfSel.disabled = busy;
@@ -63053,7 +62926,7 @@ function z2StratCard(view) {
 				tcpWrap.style.opacity = dim;
 				udpWrap.style.opacity = dim;
 				drawUl();
-				drawWs();
+				refreshB();
 			}
 
 			function setVal(sel, v) {
@@ -63093,8 +62966,7 @@ function z2StratCard(view) {
 				}
 				if (cur.game) rows.push(["Фейк game", curFace(cur.game)]);
 				if (cur.discord) rows.push(["Фейк discord", curFace(cur.discord)]);
-				if (cur.ws_on === false) rows.push(["YouTube WS", "выключен мастер-выключателем"]);
-				else if (cur.ytws) rows.push(["YouTube WS", String(YT[cur.ytws] || cur.ytws).replace(/^включён:\s*/, "")]);
+				if (cur.ytws) rows.push(["YouTube WS", String(YT[cur.ytws] || cur.ytws).replace(/^включён:\s*/, "")]);
 				if (cur.blocks) rows.push(["Блоков в конфиге", String(cur.blocks)]);
 				return rows;
 			}
@@ -63147,11 +63019,12 @@ function z2StratCard(view) {
 					cur = {
 						name: c.name || '', live: !!c.live, first: res.now || '',
 						gf: c.gf || '', gf_tcp: c.gf_tcp || '', gf_udp: c.gf_udp || '',
-						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', ports_tcp: c.ports_tcp || '', ports_udp: c.ports_udp || '', blocks: c.blocks || '',
-						ws_on: res.ws_on !== false
+						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', ports_tcp: c.ports_tcp || '', ports_udp: c.ports_udp || '', blocks: c.blocks || ''
 					};
 					drawCur();
 					say('');
+					// не было ни одной замены — пустой снимок, кнопка сразу живая
+					base = last.path ? snap() : '';
 					lock(false);
 				}).catch(function(e) { say(why(e), true); });
 			}
@@ -63176,6 +63049,7 @@ function z2StratCard(view) {
 
 			// Итог замены: остаётся в журнале, ничего не перечитывается и не перерисовывается.
 			function afterOk(res) {
+				base = snap();
 				lock(false);
 				var nm = String(res.file || fileSel.value || '').replace(/\.bat$/, '');
 				var lines = ['',
@@ -63193,7 +63067,7 @@ function z2StratCard(view) {
 					gf: res.gf || gfSel.value, gf_tcp: res.gf_tcp || gfTcp.value, gf_udp: res.gf_udp || gfUdp.value,
 					game: gameSel.value, discord: discSel.value, ytws: res.ytws || ytSel.value,
 					ports_tcp: res.ports_tcp || '', ports_udp: res.ports_udp || '',
-					blocks: res.installed != null ? res.installed : '', ws_on: cur.ws_on !== false
+					blocks: res.installed != null ? res.installed : ''
 				};
 				drawCur();
 				zm.toast(res.running === false
@@ -63255,10 +63129,13 @@ function z2StratCard(view) {
 				}).catch(function(e) { lock(false); stopPoll(); say(why(e), true); });
 			}
 
-			// переключение фильтра и файла меняет только то, что доступно в форме:
-			// стратегию не читаем, запросов на роутер не делаем
-			gfSel.addEventListener('change', function() { lock(busy); });
-			fileSel.addEventListener('change', function() { lock(busy); });
+			// Поля меняют только состояние кнопки: стратегию не читаем, на роутер не летим.
+			[gfSel, fileSel, gameSel, discSel, ytSel].forEach(function(el) {
+				el.addEventListener('change', function() { lock(busy); });
+			});
+			[gfTcp, gfUdp].forEach(function(el) {
+				el.addEventListener('input', function() { refreshB(); });
+			});
 
 			drawUl();
 			lock(false);
@@ -63289,7 +63166,6 @@ function z2StratCard(view) {
 					E('span', { 'class': 'zm-label' }, 'YouTube WS'),
 					ytSel
 				]),
-				wsBox,
 				ulBox,
 				E('div', { 'class': 'zm-actions' }, [ applyB, checkB ]),
 				note,
@@ -63914,6 +63790,22 @@ html.zm-theme-dark .zm-fs2-cur-tag { color: #56d364; border-color: rgba(86,211,1
 .zm-fs2-note { opacity: .8; }
 .zm-fs2-note.zm-fs2-note-bad { opacity: 1; color: #cf222e; }
 html.zm-theme-dark .zm-fs2-note.zm-fs2-note-bad { color: #ff7b72; }
+/* «Заменить»: ничего не трогали — кнопка спит; что-то поменяли — слегка краснеет и оживает.
+   !important нужен: темы (micro, ink, oled…) перекрывают .cbi-button-action своими правилами. */
+.zm-z2-fs2 .zm-actions .cbi-button { transition: background-color .18s ease, border-color .18s ease, color .18s ease; }
+.zm-z2-fs2 .zm-actions .cbi-button.zm-fs2-hot,
+.zm-z2-fs2 .zm-actions .cbi-button.zm-fs2-hot:hover {
+	background: rgba(228,77,82,.15) !important;
+	border-color: rgba(228,77,82,.55) !important;
+	color: #c22d35 !important;
+}
+.zm-z2-fs2 .zm-actions .cbi-button.zm-fs2-hot:hover { background: rgba(228,77,82,.25) !important; }
+html.zm-theme-dark .zm-z2-fs2 .zm-actions .cbi-button.zm-fs2-hot,
+html.zm-theme-dark .zm-z2-fs2 .zm-actions .cbi-button.zm-fs2-hot:hover {
+	background: rgba(248,81,73,.18) !important;
+	border-color: rgba(248,81,73,.52) !important;
+	color: #ff9b98 !important;
+}
 .zm-z2-fs2 .zm-log { margin-top: 12px; }
 
 .zm-secret { filter: blur(5px); cursor: pointer; user-select: none; -webkit-user-select: none; border-radius: 4px; transition: filter .2s; }
