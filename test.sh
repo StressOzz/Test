@@ -25296,7 +25296,7 @@ fs2_replace() {
 	local f out map need role_map body bl sec role lname lp n skipn total rc tcp udp gmf
 	local drop missing_bl missing_lua p h meta en cur vsec blst res_json
 	local badded=0 benabled=0 bdl=0 bskip=0 fixed=0 ladded=0
-	local dmap dxmap imap dline df hsh ips ipf domn ipn lsec dkeep ulw ulm
+	local dmap dxmap imap dline df hsh ips ipf domn ipn lsec dkeep ulw ulm ipskip
 	_fs2_job_reset
 	_fs2_log 3 "==> Ставим стратегию Flowseal: $path"
 	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
@@ -25587,7 +25587,7 @@ E
 	tcp="$(_fs2_ports_calc "$out" tcp)"
 	udp="$(_fs2_ports_calc "$out" udp)"
 	[ -n "$tcp" ] && [ -n "$udp" ] && _fs2_ports_write "$tcp" "$udp"
-	_fs2_log 62 "   ✓ порты захвата: TCP $tcp / UDP $udp"
+	# Порты — результат разбора, а не шаг: показываем их только в блоке итога.
 
 	if [ ! -s "$body" ]; then
 		[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$gmf" "$lp" "$body"
@@ -25624,18 +25624,14 @@ E
 		_fs2_job_done '{"error":"конфиг не прошёл проверку — файл не тронут"}'
 		return 1
 	fi
-	if [ "$FS2_RUN" = true ]; then
-		_fs2_log 74 "   ✓ Zapret2 перезапущен и проверен: служба работает"
-	else
-		_fs2_log 74 "   · Zapret2 был выключен — конфиг применится при включении службы"
-	fi
 
 	if [ -s "$gmf" ]; then
 		_fs2_log 76 "   ✓ игровой фильтр по портам: $(tr '\n' ' ' < "$gmf" | sed 's/ $//')"
 	fi
-	if [ -s "$ipsf" ]; then
-		_fs2_log 76 "   ! не переносятся блоки на ipset: $(tr '\n' ' ' < "$ipsf" | sed 's/ $//')"
-	fi
+	# Блоки без места на ipset — свойство готового конфига, а не выполненное действие:
+	# в шагах не печатаем, отдаём в блок итога отдельной строкой.
+	ipskip=""
+	[ -s "$ipsf" ] && ipskip="$(tr '\n' ' ' < "$ipsf" | sed 's/ $//')"
 
 	while IFS= read -r vsec; do
 		[ -n "$vsec" ] || continue
@@ -25649,7 +25645,6 @@ E
 	done < "$need"
 	[ "$fixed" -gt 0 ] && _fs2_log 84 "   ✓ довели до рабочего вида блобов: $fixed"
 
-	_fs2_log 88 "   ✓ неиспользуемые секции убраны"
 	_fs2_prune blob "$FS2_BLOB" "$need"
 	_fs2_prune luascript "$FS2_LUA" "$lp"
 	# Списки доменов из --hostlist-domains тоже не должны копиться:
@@ -25661,6 +25656,7 @@ E
 		_fs2_prune list "$FS2_IPSET/zapret_hosts_domx_" "$dkeep" prefix
 	}
 	rm -f "$dkeep"
+	_fs2_log 88 "   ✓ неиспользуемые секции убраны"
 
 	# контроль: каждый нужный блоб включён, файл читается
 	bad=0
@@ -25683,6 +25679,14 @@ E
 		_fs2_log 92 "   ! проблемных блобов или lua: $bad"
 	fi
 
+	# Перезапуск — последнее действие. Сообщаем о нём, когда всё остальное уже доделано:
+	# иначе шаги после него читаются как «работа, которая ещё идёт».
+	if [ "$FS2_RUN" = true ]; then
+		_fs2_log 92 "   ✓ Zapret2 перезапущен и проверен: служба работает"
+	else
+		_fs2_log 92 "   · Zapret2 был выключен — конфиг применится при включении службы"
+	fi
+
 	n="$(grep -c '^config strategy ' "$body" 2>/dev/null)"
 	total="$(printf '%s\n' "$out" | awk -F'\t' '
 		$1 == 0 { next }
@@ -25700,12 +25704,12 @@ E
 	printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
 		"$path" "$(_fs2_short "$path")" "$gf" "$FS2_YTWS" \
 		"$ovg" "$ovd" "$gft" "$gfu" "${n:-0}" "$(date +%s)" "$secs" "$tcp" "$udp" > "$FS2_DIR/last"
-	res_json="$(printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","blobs_added":%s,"blobs_enabled":%s,"blobs_downloaded":%s,"blobs_fixed":%s,"lua_added":%s,"problems":%s,"running":%s}' \
+	res_json="$(printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","blobs_added":%s,"blobs_enabled":%s,"blobs_downloaded":%s,"blobs_fixed":%s,"lua_added":%s,"problems":%s,"ipset_skip":"%s","running":%s}' \
 		"${n:-0}" "$skipn" "$(esc "$path")" "$(esc "$gf")" "$(esc "$gft")" "$(esc "$gfu")" \
 		"$(esc "$tcp")" "$(esc "$udp")" \
 		"$(esc "$(printf '%s' "$missing_bl" | sed 's/^ //; s/ /, /g')")" \
 		"$(esc "$(printf '%s' "$missing_lua" | sed 's/^ //; s/ /, /g')")" \
-		"$badded" "$benabled" "$bdl" "$fixed" "$ladded" "$bad" "$FS2_RUN")"
+		"$badded" "$benabled" "$bdl" "$fixed" "$ladded" "$bad" "$(esc "$ipskip")" "$FS2_RUN")"
 	_fs2_log 98 "==> Готово: встало блоков $n, пропущено $skipn"
 	printf '%s\n' "$res_json"
 	_fs2_job_done "$res_json"
@@ -48245,7 +48249,16 @@ function renderLog(logEl, text) {
 			div.textContent = line;
 		} else if (/^\s*⇒/.test(line)) {
 			div.className = 'zm-log-fin' + (finSeen++ ? '' : ' zm-log-fin-first');
-			div.textContent = line;
+			// Маркер и текст — разными span: ⇒ красится как ==> (циан), текст остаётся жёлтым
+			var mkA = line.match(/^(\s*⇒\s?)([\s\S]*)$/);
+			var mkAr = document.createElement('span');
+			mkAr.className = 'zm-log-fin-arrow';
+			mkAr.textContent = mkA[1];
+			var mkTx = document.createElement('span');
+			mkTx.className = 'zm-log-fin-text';
+			mkTx.textContent = mkA[2];
+			div.appendChild(mkAr);
+			div.appendChild(mkTx);
 		} else if (finSeen && /^\s*·/.test(line)) {
 			div.className = 'zm-log-fin-sub';
 			div.textContent = line;
@@ -63249,6 +63262,9 @@ function z2StratCard(view) {
 						(res.skipped ? ', пропущено ' + res.skipped : ''),
 					'      · Порты захвата: TCP ' + (res.ports_tcp || '—') + ' / UDP ' + (res.ports_udp || '—')];
 				if (res.missing_blobs) lines.push('      ! при следующей проверке докачаются блобы: ' + res.missing_blobs);
+				// Блоки без места на ipset — свойство готового конфига, а не шаг: держим их в итоге,
+				// иначе строка стоит после перезапуска и читается как «работа ещё идёт».
+				if (res.ipset_skip) lines.push('      ! не переносятся блоки на ipset: ' + res.ipset_skip);
 				lines.push(res.running === false
 					? '   ! Zapret не был запущен — конфиг записан, служба поднимется при включении'
 					: '   ⇒ Zapret перезапущен');
@@ -64558,8 +64574,11 @@ html.zm-theme-dark .zm-list-dirty { color: #d29922; }
 .zm-log-msg-warn { color: #ffa657; }
 .zm-log-code { color: #8b949e; }
 /* Итог операции: отдельный блок, а не продолжение шагов */
-.zm-log-fin { color: #e3c04a; font-weight: 600; white-space: pre-wrap; }
+.zm-log-fin { white-space: pre-wrap; }
 .zm-log-fin-first { margin-top: 10px; }
+/* Маркер итога — тем же цветом, что и ==> у заголовка блока: это один язык разметки журнала */
+.zm-log-fin-arrow { color: #56d4dd; font-weight: 700; }
+.zm-log-fin-text { color: #e3c04a; font-weight: 600; }
 .zm-log-fin-sub { color: #8b949e; white-space: pre-wrap; }
 
 .zm-hint { font-size: 12px; opacity: .65; margin-top: 6px; line-height: 1.5; overflow-wrap: break-word; }
@@ -75122,8 +75141,11 @@ html.zm-theme-dark .zm-list-dirty { color: #d29922; }
 .zm-log-msg-warn { color: #ffa657; }
 .zm-log-code { color: #8b949e; }
 /* Итог операции: отдельный блок, а не продолжение шагов */
-.zm-log-fin { color: #e3c04a; font-weight: 600; white-space: pre-wrap; }
+.zm-log-fin { white-space: pre-wrap; }
 .zm-log-fin-first { margin-top: 10px; }
+/* Маркер итога — тем же цветом, что и ==> у заголовка блока: это один язык разметки журнала */
+.zm-log-fin-arrow { color: #56d4dd; font-weight: 700; }
+.zm-log-fin-text { color: #e3c04a; font-weight: 600; }
 .zm-log-fin-sub { color: #8b949e; white-space: pre-wrap; }
 
 .zm-hint { font-size: 12px; opacity: .65; margin-top: 6px; line-height: 1.5; overflow-wrap: break-word; }
@@ -81690,7 +81712,9 @@ html[data-theme="dark"] #zmw-view .zm-tile.zm-active::before { color: #a594ff; }
 #zmw-view .zm-log-msg-error { color: #fb7185; }
 #zmw-view .zm-log-msg-warn { color: #fdba74; }
 #zmw-view .zm-log-code { color: #94a3b8; }
-#zmw-view .zm-log-fin { color: #fcd34d; font-weight: 600; white-space: pre-wrap; }
+#zmw-view .zm-log-fin { white-space: pre-wrap; }
+#zmw-view .zm-log-fin-arrow { color: #67e8f9; }
+#zmw-view .zm-log-fin-text { color: #fcd34d; }
 #zmw-view .zm-log-fin-sub { color: #94a3b8; white-space: pre-wrap; }
 
 #zmw-view .zm-config-editor {
