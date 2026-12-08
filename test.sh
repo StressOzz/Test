@@ -48210,6 +48210,7 @@ function renderLog(logEl, text) {
 	if (logEl && String(text || '').trim() !== '') logEl.classList.add('zm-show');
 	logEl.innerHTML = '';
 	var lines = (text || '').split('\n');
+	var finSeen = 0; // блок итога ещё не открыт: его открывает первый маркер ⇒
 	if (lines.some(function(l) { return l !== ''; })) logEl.appendChild(logBar(logEl));
 	lines.forEach(function(line) {
 		if (line === '') return;
@@ -48241,6 +48242,12 @@ function renderLog(logEl, text) {
 			div.textContent = line;
 		} else if (/^\s*✗/.test(line)) {
 			div.className = 'zm-log-step zm-log-step-bad';
+			div.textContent = line;
+		} else if (/^\s*⇒/.test(line)) {
+			div.className = 'zm-log-fin' + (finSeen++ ? '' : ' zm-log-fin-first');
+			div.textContent = line;
+		} else if (finSeen && /^\s*·/.test(line)) {
+			div.className = 'zm-log-fin-sub';
 			div.textContent = line;
 		} else if (/^\s*[→↻]/.test(line)) {
 			div.className = 'zm-log-step';
@@ -63234,15 +63241,17 @@ function z2StratCard(view) {
 				lock(false);
 				settle();
 				var nm = String(res.file || fileSel.value || '').replace(/\.bat$/, '');
+				// Итог отдельным блоком (маркер ⇒, жёлтый), а не продолжением шагов:
+				// детали серым, состояние службы — последней строкой, чтобы лог не казался незаконченным.
 				var lines = ['',
-					'✓ Стратегия применена: ' + nm,
-					res.running === false
-						? '! Zapret не был запущен — конфиг записан, служба поднимется при включении'
-						: '✓ Zapret перезапущен',
-					'✓ Блоков в конфиге: ' + (res.installed != null ? res.installed : '?') +
+					'   ⇒ Стратегия применена: ' + nm,
+					'      · Блоков в конфиге: ' + (res.installed != null ? res.installed : '?') +
 						(res.skipped ? ', пропущено ' + res.skipped : ''),
-					'✓ Порты захвата: TCP ' + (res.ports_tcp || '—') + ' / UDP ' + (res.ports_udp || '—')];
-				if (res.missing_blobs) lines.push('! при следующей проверке доскачаются блобы: ' + res.missing_blobs);
+					'      · Порты захвата: TCP ' + (res.ports_tcp || '—') + ' / UDP ' + (res.ports_udp || '—')];
+				if (res.missing_blobs) lines.push('      ! при следующей проверке докачаются блобы: ' + res.missing_blobs);
+				lines.push(res.running === false
+					? '   ! Zapret не был запущен — конфиг записан, служба поднимется при включении'
+					: '   ⇒ Zapret перезапущен');
 				appendLog(lines);
 				cur = {
 					name: nm, live: true, first: '',
@@ -63285,7 +63294,7 @@ function z2StratCard(view) {
 						if (!res || res.error) {
 							settle();
 							lock(false);
-							appendLog(['', '! Замена не выполнена: ' + ((res && res.error) || 'роутер не ответил')]);
+							appendLog(['', '   ! Замена не выполнена: ' + ((res && res.error) || 'роутер не ответил')]);
 							say((res && res.error) || 'Роутер не ответил', true);
 							return;
 						}
@@ -63293,7 +63302,7 @@ function z2StratCard(view) {
 					}).catch(function(e) {
 						settle();
 						lock(false);
-						appendLog(['', '! Замена не выполнена: ' + why(e)]);
+						appendLog(['', '   ! Замена не выполнена: ' + why(e)]);
 						say(why(e), true);
 					});
 			}
@@ -64548,6 +64557,10 @@ html.zm-theme-dark .zm-list-dirty { color: #d29922; }
 .zm-log-msg-error { color: #ff7b72; font-weight: 600; }
 .zm-log-msg-warn { color: #ffa657; }
 .zm-log-code { color: #8b949e; }
+/* Итог операции: отдельный блок, а не продолжение шагов — иначе кажется, что лог не закончен */
+.zm-log-fin { color: #e3c04a; font-weight: 600; white-space: pre-wrap; }
+.zm-log-fin-first { margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,.14); }
+.zm-log-fin-sub { color: #8b949e; white-space: pre-wrap; }
 
 .zm-hint { font-size: 12px; opacity: .65; margin-top: 6px; line-height: 1.5; overflow-wrap: break-word; }
 
@@ -75108,6 +75121,10 @@ html.zm-theme-dark .zm-list-dirty { color: #d29922; }
 .zm-log-msg-error { color: #ff7b72; font-weight: 600; }
 .zm-log-msg-warn { color: #ffa657; }
 .zm-log-code { color: #8b949e; }
+/* Итог операции: отдельный блок, а не продолжение шагов — иначе кажется, что лог не закончен */
+.zm-log-fin { color: #e3c04a; font-weight: 600; white-space: pre-wrap; }
+.zm-log-fin-first { margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,.14); }
+.zm-log-fin-sub { color: #8b949e; white-space: pre-wrap; }
 
 .zm-hint { font-size: 12px; opacity: .65; margin-top: 6px; line-height: 1.5; overflow-wrap: break-word; }
 
@@ -81673,6 +81690,8 @@ html[data-theme="dark"] #zmw-view .zm-tile.zm-active::before { color: #a594ff; }
 #zmw-view .zm-log-msg-error { color: #fb7185; }
 #zmw-view .zm-log-msg-warn { color: #fdba74; }
 #zmw-view .zm-log-code { color: #94a3b8; }
+#zmw-view .zm-log-fin { color: #fcd34d; font-weight: 600; white-space: pre-wrap; }
+#zmw-view .zm-log-fin-sub { color: #94a3b8; white-space: pre-wrap; }
 
 #zmw-view .zm-config-editor {
 	background: var(--console); color: #e2e8f0;
