@@ -48210,7 +48210,7 @@ function renderLog(logEl, text) {
 	if (logEl && String(text || '').trim() !== '') logEl.classList.add('zm-show');
 	logEl.innerHTML = '';
 	var lines = (text || '').split('\n');
-	var finSeen = 0; // блок итога ещё не открыт: его открывает первый маркер ⇒
+	var finSeen = 0; // итог ещё не открыт: его открывает первый маркер ⇒
 	if (lines.some(function(l) { return l !== ''; })) logEl.appendChild(logBar(logEl));
 	lines.forEach(function(line) {
 		if (line === '') return;
@@ -64557,9 +64557,9 @@ html.zm-theme-dark .zm-list-dirty { color: #d29922; }
 .zm-log-msg-error { color: #ff7b72; font-weight: 600; }
 .zm-log-msg-warn { color: #ffa657; }
 .zm-log-code { color: #8b949e; }
-/* Итог операции: отдельный блок, а не продолжение шагов — иначе кажется, что лог не закончен */
+/* Итог операции: отдельный блок, а не продолжение шагов */
 .zm-log-fin { color: #e3c04a; font-weight: 600; white-space: pre-wrap; }
-.zm-log-fin-first { margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,.14); }
+.zm-log-fin-first { margin-top: 10px; }
 .zm-log-fin-sub { color: #8b949e; white-space: pre-wrap; }
 
 .zm-hint { font-size: 12px; opacity: .65; margin-top: 6px; line-height: 1.5; overflow-wrap: break-word; }
@@ -75121,9 +75121,9 @@ html.zm-theme-dark .zm-list-dirty { color: #d29922; }
 .zm-log-msg-error { color: #ff7b72; font-weight: 600; }
 .zm-log-msg-warn { color: #ffa657; }
 .zm-log-code { color: #8b949e; }
-/* Итог операции: отдельный блок, а не продолжение шагов — иначе кажется, что лог не закончен */
+/* Итог операции: отдельный блок, а не продолжение шагов */
 .zm-log-fin { color: #e3c04a; font-weight: 600; white-space: pre-wrap; }
-.zm-log-fin-first { margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,.14); }
+.zm-log-fin-first { margin-top: 10px; }
 .zm-log-fin-sub { color: #8b949e; white-space: pre-wrap; }
 
 .zm-hint { font-size: 12px; opacity: .65; margin-top: 6px; line-height: 1.5; overflow-wrap: break-word; }
