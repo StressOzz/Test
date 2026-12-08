@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.122
+# Version: 5.124
 ZM_VERSION_EOF
 set -e
 
@@ -24294,9 +24294,17 @@ _fs2_cur_live() {
 		}'
 }
 
-# Фрагмент JSON для fs2_list: какая стратегия Flowseal стоит сейчас. Пусто — замен через карточку не было.
+# Порты захвата из живого конфига — для файла состояния, записанного прошлой версией.
+_fs2_conf_ports() {
+	local k="nfqws_ports_$1"
+	[ -f "$Z2_CONF" ] || return 0
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -v K="$k" '
+		$1 == "option" && $2 == K { v = $3; gsub(/[\047"]/, "", v); printf "%s", v; exit }'
+}
+
+# Фрагмент JSON для fs2_list: какая стратегия Flowseal стоит сейчас. Пусто — замены через карточку не было.
 _fs2_cur_json() {
-	local p n g y gm d t u c live=false
+	local p n g y gm d t u c pt pu live=false
 	[ -s "$FS2_DIR/last" ] || return 0
 	p="$(sed -n 1p "$FS2_DIR/last" 2>/dev/null)"
 	n="$(sed -n 2p "$FS2_DIR/last" 2>/dev/null)"
@@ -24310,10 +24318,13 @@ _fs2_cur_json() {
 	c="$(sed -n 9p "$FS2_DIR/last" 2>/dev/null)"
 	# файл от версии без списка секций — состояние неизвестно, ничего не утверждаем
 	[ -n "$(sed -n 11p "$FS2_DIR/last" 2>/dev/null)" ] || return 0
+	pt="$(sed -n 12p "$FS2_DIR/last" 2>/dev/null)"
+	pu="$(sed -n 13p "$FS2_DIR/last" 2>/dev/null)"
+	[ -n "$pt" ] && [ -n "$pu" ] || { pt="$(_fs2_conf_ports tcp)"; pu="$(_fs2_conf_ports udp)"; }
 	[ "$(_fs2_cur_live)" = 1 ] && live=true
-	printf '"cur":{"path":"%s","name":"%s","gf":"%s","ytws":"%s","game":"%s","discord":"%s","gf_tcp":"%s","gf_udp":"%s","blocks":%s,"live":%s},' \
+	printf '"cur":{"path":"%s","name":"%s","gf":"%s","ytws":"%s","game":"%s","discord":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","blocks":%s,"live":%s},' \
 		"$(esc "$p")" "$(esc "$n")" "$(esc "$g")" "$(esc "$y")" "$(esc "$gm")" "$(esc "$d")" \
-		"$(esc "$t")" "$(esc "$u")" "${c:-0}" "$live"
+		"$(esc "$t")" "$(esc "$u")" "$(esc "$pt")" "$(esc "$pu")" "${c:-0}" "$live"
 }
 
 _fs2_cur() {
@@ -25329,7 +25340,7 @@ E
 	: > "$gmf"
 	printf '%s\n' "$out" | awk -F'\t' -v MAP="$map" -v RM="$role_map" -v Q="'" -v DROPF="$drop" \
 		-v DOMF="$dmap" -v DOMXF="$dxmap" -v IPF="$ipsf" -v GAMEF="$gmf" \
-		-v XS="$FS2_ULIST_SEC" -v XR="$FS2_ULEX_SEC" '
+		-v XS="$FS2_ULIST_SEC" -v XR="$FS2_ULEX_SEC" -v UL="$FS2_ULIST_LIST" '
 		BEGIN {
 			while ((getline l < MAP) > 0) { split(l, a, "\t"); sec[a[1]] = a[2]; ord[++m] = a[1] }
 			close(MAP)
@@ -25354,7 +25365,9 @@ E
 			if (k == "PORT") port[i] = v
 			else if (k == "PROTO") proto[i] = proto[i] (proto[i] == "" ? "" : ",") v
 			else if (k == "L7") l7[i] = l7[i] (l7[i] == "" ? "" : ",") v
-			else if (k == "HL") { if (v in role) hl[i] = hl[i] role[v] "\n" }
+			# list_hostlist 'list_hosts_user' — только в блоке Domain_TLS: в батнике Flowseal он стоит
+			# сразу в нескольких блоках (Domain_Quic и т.д.), и оттуда его надо вырезать.
+			else if (k == "HL") { if (v in role && !(role[v] == UL && tolower(sec[i]) != tolower(XS))) hl[i] = hl[i] role[v] "\n" }
 			else if (k == "HX") { if (v in role) { hx[i] = hx[i] role[v] "\n"; if (role[v] == XR) seenx = 1 } }
 			else if (k == "IPX") { if (v in role) ipx[i] = ipx[i] role[v] "\n" }
 			else if (k == "DOM") { if (v in dom) hl[i] = hl[i] dom[v] "\n" }
@@ -25528,9 +25541,9 @@ E
 	mkdir -p "$FS2_DIR"
 	# состояние для карточки: «сейчас используется» берётся отсюда, повторно стратегию не разбираем.
 	# 9-я строка — сколько блоков встало, 11-я — их секции: по ним и сверяемся с конфигом.
-	printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+	printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
 		"$path" "$(_fs2_short "$path")" "$gf" "$FS2_YTWS" \
-		"$ovg" "$ovd" "$gft" "$gfu" "${n:-0}" "$(date +%s)" "$secs" > "$FS2_DIR/last"
+		"$ovg" "$ovd" "$gft" "$gfu" "${n:-0}" "$(date +%s)" "$secs" "$tcp" "$udp" > "$FS2_DIR/last"
 	res_json="$(printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","blobs_added":%s,"blobs_enabled":%s,"blobs_downloaded":%s,"blobs_fixed":%s,"lua_added":%s,"problems":%s,"running":%s}' \
 		"${n:-0}" "$skipn" "$(esc "$path")" "$(esc "$gf")" "$(esc "$gft")" "$(esc "$gfu")" \
 		"$(esc "$tcp")" "$(esc "$udp")" \
@@ -62784,14 +62797,14 @@ function z2StratCard(view) {
 			var ytSel = E('select', SEL);
 			var tcpWrap = E('span', { 'class': 'zm-hint' }, 'TCP');
 			var udpWrap = E('span', { 'class': 'zm-hint' }, 'UDP');
-			// «Сейчас используется» — из состояния, которое записала последняя замена, сверенного с конфигом.
-			// Сами стратегии при смене полей не читаем: разбор идёт только по кнопке «Заменить».
-			var curBox = E('div', { 'class': 'zm-fs2-cur' });
+			// Панель «что стоит сейчас»: имя набора и его характеристики из последней замены.
+			// Стратегии при смене полей не читаем — разбор только по кнопке «Заменить».
+			var curBox = E('div', { 'class': 'zm-fs2-cur', 'style': 'display:none' });
 			var ulBox = E('div', {});
 			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Заменить');
 			var checkB = E('button', { 'class': 'cbi-button', 'click': function() { runCheck(); } }, 'Проверить');
-			var note = E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' });
-			var logEl = E('pre', { 'class': 'zm-log zm-show' });
+			var note = E('p', { 'class': 'zm-hint zm-fs2-note', 'style': 'margin:8px 0 0' });
+			var logEl = E('pre', { 'class': 'zm-log' });
 			var YT = {
 				'ws-disorder': 'включён: disorder (как в Flowseal)',
 				'ws-disorder2': 'включён: disorder 2',
@@ -62814,18 +62827,18 @@ function z2StratCard(view) {
 			});
 			gfTcp.value = '1024-65535';
 			gfUdp.value = '1024-65535';
-			gfSel.value = 'all';
+			gfSel.value = 'disabled';
 
 			function drawUl() {
 				ulBox.innerHTML = '';
 				ulBox.appendChild(zm.swRow(ulOn, 'Пользовательский список в Domain_TLS',
-					'list hostlist «list_hosts_user» — добавить в Domain_TLS; применится вместе с заменой',
+					'применится вместе с заменой: list hostlist «list_hosts_user» только в Domain_TLS, в других блоках его не будет',
 					function() { if (!busy) { ulOn = !ulOn; drawUl(); } }, busy));
 			}
 
 			function say(t, bad) {
-				note.textContent = t || '';
-				note.style.color = bad ? '#b00020' : '';
+				note.textContent = t || "";
+				note.classList.toggle("zm-fs2-note-bad", !!bad);
 			}
 
 			function why(e) {
@@ -62838,7 +62851,9 @@ function z2StratCard(view) {
 			}
 
 			function drawAll(lines) {
-				zm.renderLog(logEl, lines.join('\n'));
+				var t = lines.join("\n");
+				zm.renderLog(logEl, t);
+				if (!t.trim() && !busy) logEl.classList.remove("zm-show");
 				logEl.scrollTop = logEl.scrollHeight;
 			}
 
@@ -62896,37 +62911,40 @@ function z2StratCard(view) {
 				});
 				if (pick) setVal(sel, pick);
 			}
+			// Что стоит сейчас: имя набора и его характеристики. Если применять было нечего — панели нет.
+			function curFace(n) { return String(n || "").replace(/\.bin$/, ""); }
 
-			function curDetail(c) {
-				var p = [];
-				if (c.gf) p.push(c.gf === 'disabled' ? 'игровой фильтр выключен'
-					: 'игровой фильтр ' + (GF[c.gf] || c.gf) + ': ' + (c.gf_tcp || '—') + ' / ' + (c.gf_udp || '—'));
-				if (c.game) p.push('фейк game ' + String(c.game).replace(/\.bin$/, ''));
-				if (c.discord) p.push('фейк discord ' + String(c.discord).replace(/\.bin$/, ''));
-				if (c.ytws) p.push('YouTube WS ' + (c.ytws === 'disabled' ? 'выключен' : c.ytws));
-				if (c.blocks) p.push('блоков ' + c.blocks);
-				return p.join(' · ');
+			function curRows() {
+				var rows = [], p = [];
+				if (cur.ports_tcp) p.push("TCP " + cur.ports_tcp);
+				if (cur.ports_udp) p.push("UDP " + cur.ports_udp);
+				if (p.length) rows.push(["Порты захвата", p.join(" · ")]);
+				if (cur.gf === "disabled") rows.push(["Игровой фильтр", "выключен"]);
+				else if (cur.gf) {
+					var gt = cur.gf_tcp || "—", gu = cur.gf_udp || "—";
+					rows.push(["Игровой фильтр", (GF[cur.gf] || cur.gf) + ": " + (gt === gu ? gt : "TCP " + gt + " · UDP " + gu)]);
+				}
+				if (cur.game) rows.push(["Фейк game", curFace(cur.game)]);
+				if (cur.discord) rows.push(["Фейк discord", curFace(cur.discord)]);
+				if (cur.ytws) rows.push(["YouTube WS", String(YT[cur.ytws] || cur.ytws).replace(/^включён:\s*/, "")]);
+				if (cur.blocks) rows.push(["Блоков в конфиге", String(cur.blocks)]);
+				return rows;
 			}
 
-			// «Сейчас используется»: имя набора, который поставила карточка, либо честная строка о том,
-			// что в конфиге сейчас другое — сверка идёт по именам секций, без разбора bat-файла.
 			function drawCur() {
-				curBox.innerHTML = '';
-				var t, sub = '';
-				if (cur.live && cur.name) {
-					t = 'Сейчас используется: ' + cur.name;
-					sub = curDetail(cur);
-				} else if (cur.name) {
-					t = 'Сейчас в конфиге не то, что ставила карточка: последняя замена — ' + cur.name;
-					sub = cur.first ? 'Первый включённый блок сейчас: ' + cur.first : '';
-				} else if (cur.first) {
-					t = 'Сейчас в конфиге стратегии, поставленные не через эту карточку';
-					sub = 'Первый включённый блок: ' + cur.first + '. Нажмите «Заменить», чтобы поставить набор Flowseal.';
-				} else {
-					t = 'Стратегии не применяются — в конфиге нет включённых блоков';
-				}
-				curBox.appendChild(E('b', {}, t));
-				if (sub) curBox.appendChild(E('span', { 'class': 'zm-hint' }, sub));
+				curBox.innerHTML = "";
+				var rows = curRows();
+				if (!cur.name || !rows.length) { curBox.style.display = "none"; return; }
+				curBox.style.display = "";
+				var head = [E("span", { "class": "zm-fs2-cur-t" }, "Установленная стратегия"), E("b", {}, cur.name)];
+				if (cur.live) head.push(E("span", { "class": "zm-fs2-cur-tag" }, "применена"));
+				curBox.appendChild(E("div", { "class": "zm-fs2-cur-h" }, head));
+				var g = E("div", { "class": "zm-fs2-cur-grid" });
+				rows.forEach(function(r) {
+					g.appendChild(E("span", {}, r[0]));
+					g.appendChild(E("span", {}, r[1]));
+				});
+				curBox.appendChild(g);
 			}
 
 			function loadBins() {
@@ -62939,7 +62957,7 @@ function z2StratCard(view) {
 
 			// Один запрос при открытии вкладки: список файлов + что стоит сейчас. Дальше — только по «Заменить».
 			function loadFiles() {
-				say('Спрашиваем список стратегий у GitHub…');
+				if (!fileSel.options.length) say('Спрашиваем список стратегий у GitHub…');
 				return zm.fs2List().then(function(res) {
 					if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
 					var files = res.items || [], last = res.last || {}, c = res.cur || {};
@@ -62961,7 +62979,7 @@ function z2StratCard(view) {
 					cur = {
 						name: c.name || '', live: !!c.live, first: res.now || '',
 						gf: c.gf || '', gf_tcp: c.gf_tcp || '', gf_udp: c.gf_udp || '',
-						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', blocks: c.blocks || ''
+						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', ports_tcp: c.ports_tcp || '', ports_udp: c.ports_udp || '', blocks: c.blocks || ''
 					};
 					drawCur();
 					say('');
@@ -63005,10 +63023,13 @@ function z2StratCard(view) {
 					name: nm, live: true, first: '',
 					gf: res.gf || gfSel.value, gf_tcp: res.gf_tcp || gfTcp.value, gf_udp: res.gf_udp || gfUdp.value,
 					game: gameSel.value, discord: discSel.value, ytws: res.ytws || ytSel.value,
+					ports_tcp: res.ports_tcp || '', ports_udp: res.ports_udp || '',
 					blocks: res.installed != null ? res.installed : ''
 				};
 				drawCur();
-				zm.toast('Стратегия применена, Zapret перезапущен', 'info');
+				zm.toast(res.running === false
+					? 'Стратегия применена. Zapret2 остановлен — включите его кнопкой выше'
+					: 'Стратегия применена, Zapret2 перезапущен', res.running === false ? 'warning' : 'info');
 				zm.changed({ svc: 'zapret2' });
 				if (view.z2StratLoad) view.z2StratLoad();
 				if (view.z2BlobLoad) view.z2BlobLoad();
@@ -63709,9 +63730,20 @@ html.zm-theme-dark .zm-refresh-banner { color: #e3b341; }
 .zm-fs2-table tr:last-child td { border-bottom: 0; }
 .zm-fs2-mono { font-family: monospace; white-space: nowrap; }
 .zm-fs2-off td { opacity: .45; }
-.zm-fs2-cur { display: flex; flex-direction: column; gap: 2px; margin: 0 0 12px; padding: 8px 10px; font-size: 13px;
-	border: 1px solid rgba(128,128,128,.28); border-left: 3px solid rgba(64,158,255,.75); border-radius: 6px; }
-.zm-fs2-cur .zm-hint { font-size: 12px; opacity: .8; }
+.zm-fs2-cur { margin: 0 0 14px; padding: 10px 12px 11px; font-size: 13px; border-radius: 8px;
+	border: 1px solid rgba(128,128,128,.28); border-left: 3px solid rgba(64,158,255,.75); background: rgba(128,128,128,.045); }
+.zm-fs2-cur-h { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.zm-fs2-cur-h b { font-size: 14px; font-weight: 600; }
+.zm-fs2-cur-t { font-size: 12px; opacity: .6; }
+.zm-fs2-cur-tag { font-size: 11px; line-height: 1.65; padding: 0 8px; border-radius: 999px; white-space: nowrap;
+	border: 1px solid rgba(63,185,80,.45); color: #2da44e; background: rgba(63,185,80,.10); }
+html.zm-theme-dark .zm-fs2-cur-tag { color: #56d364; border-color: rgba(86,211,100,.40); background: rgba(86,211,100,.10); }
+.zm-fs2-cur-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 16px; font-size: 12.5px; line-height: 1.5; }
+.zm-fs2-cur-grid > span:nth-child(odd) { opacity: .6; white-space: nowrap; }
+.zm-fs2-cur-grid > span:nth-child(even) { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.zm-fs2-note { opacity: .8; }
+.zm-fs2-note.zm-fs2-note-bad { opacity: 1; color: #cf222e; }
+html.zm-theme-dark .zm-fs2-note.zm-fs2-note-bad { color: #ff7b72; }
 .zm-z2-fs2 .zm-log { margin-top: 12px; }
 
 .zm-secret { filter: blur(5px); cursor: pointer; user-select: none; -webkit-user-select: none; border-radius: 4px; transition: filter .2s; }
