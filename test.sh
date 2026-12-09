@@ -24434,6 +24434,49 @@ _fs2_cur_live() {
 		}'
 }
 
+# Отпечаток блока стратегий — ровно того, что заменяет _fs2_put. Порты, блобы и списки
+# лежат в других секциях, поэтому их правка отпечаток не сдвигает, а подмена конфига — да.
+_fs2_region_fp() {
+	local sec h
+	[ -f "$Z2_CONF" ] || return 1
+	sec="$(tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk '
+		/^config strategy / { ins = 1 }
+		!ins { next }
+		/^config / && !/^config strategy / { ins = 0; next }
+		{ print }')"
+	# Пустой блок не хэшируем: у пустой строки тоже есть хэш, и он «совпал» бы сам с собой.
+	[ -n "$sec" ] || return 1
+	h="$(printf '%s' "$sec" | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else md5sum; fi } | awk '{ print $1 }')"
+	[ -n "$h" ] || return 1
+	printf '%s' "$h"
+}
+
+# Чем залит конфиг: пишем один раз после успешной записи, читаем при каждом открытии.
+_fs2_stamp_put() {
+	local origin="$1" name="$2" fp
+	fp="$(_fs2_region_fp)" || return 1
+	[ -n "$fp" ] || return 1
+	mkdir -p "$FS2_DIR" 2>/dev/null
+	printf '%s\n%s\n%s\n%s\n' "$origin" "$name" "$fp" "$(date +%s)" > "$FS2_DIR/applied" 2>/dev/null
+}
+
+# Что стоит на самом деле:
+#   flowseal — стоит именно установленный файл Flowseal (отпечаток совпал);
+#   default  — штатный конфиг Zapret2;
+#   changed  — после установки конфиг заменили или переписали мимо панели;
+#   none     — не знаем, ничего не утверждаем.
+# Имена секций у Flowseal и штатного конфига совпадают, поэтому решает содержимое, а не имена.
+_fs2_stamp_state() {
+	local origin fp now
+	[ -s "$FS2_DIR/applied" ] || { printf 'none'; return 0; }
+	origin="$(sed -n 1p "$FS2_DIR/applied" 2>/dev/null)"
+	fp="$(sed -n 3p "$FS2_DIR/applied" 2>/dev/null)"
+	[ -n "$origin" ] && [ -n "$fp" ] || { printf 'none'; return 0; }
+	now="$(_fs2_region_fp)"
+	[ -n "$now" ] || { printf 'none'; return 0; }
+	if [ "$fp" = "$now" ]; then printf '%s' "$origin"; else printf 'changed'; fi
+}
+
 # Порты захвата из живого конфига — для файла состояния, записанного прошлой версией.
 _fs2_conf_ports() {
 	local k="nfqws_ports_$1"
@@ -24443,8 +24486,31 @@ _fs2_conf_ports() {
 }
 
 # Фрагмент JSON для fs2_list: какая стратегия Flowseal стоит сейчас. Пусто — замены через карточку не было.
+# Фрагмент JSON для fs2_list: что стоит сейчас. Пусто — данных нет.
+# Решает отпечаток, а не last: last переживает переустановку конфига и врёт после неё.
 _fs2_cur_json() {
-	local p n g y gm d t u c pt pu live=false
+	local p n g m y gm d t u c pt pu st fp at
+	st="$(_fs2_stamp_state)"
+	if [ "$st" = none ]; then
+		# Штампа нет — панель обновили поверх старой установки. Доказать нечего,
+		# но последний установленный файл знаем: показываем его как «ставилось ранее».
+		[ -s "$FS2_DIR/last" ] || return 0
+		m="$(sed -n 2p "$FS2_DIR/last" 2>/dev/null)"
+		[ -n "$m" ] || return 0
+		printf '"cur":{"origin":"unknown","name":"","was":"%s","path":"","gf":"","ytws":"","game":"","discord":"","gf_tcp":"","gf_udp":"","ports_tcp":"%s","ports_udp":"%s","blocks":0,"live":false,"fp":"","at":0},' \
+			"$(esc "$m")" "$(esc "$(_fs2_conf_ports tcp)")" "$(esc "$(_fs2_conf_ports udp)")"
+		return 0
+	fi
+	fp="$(sed -n 3p "$FS2_DIR/applied" 2>/dev/null)"
+	at="$(sed -n 4p "$FS2_DIR/applied" 2>/dev/null)"
+	if [ "$st" != flowseal ]; then
+		# Штатный конфиг или правка мимо панели: параметров Flowseal тут нет,
+		# но порты захвата видно из живого конфига — показываем их.
+		printf '"cur":{"origin":"%s","name":"","was":"%s","path":"","gf":"","ytws":"","game":"","discord":"","gf_tcp":"","gf_udp":"","ports_tcp":"%s","ports_udp":"%s","blocks":0,"live":false,"fp":"%s","at":%s},' \
+			"$st" "$(esc "$(sed -n 2p "$FS2_DIR/applied" 2>/dev/null)")" \
+			"$(esc "$(_fs2_conf_ports tcp)")" "$(esc "$(_fs2_conf_ports udp)")" "$fp" "${at:-0}"
+		return 0
+	fi
 	[ -s "$FS2_DIR/last" ] || return 0
 	p="$(sed -n 1p "$FS2_DIR/last" 2>/dev/null)"
 	n="$(sed -n 2p "$FS2_DIR/last" 2>/dev/null)"
@@ -24461,10 +24527,11 @@ _fs2_cur_json() {
 	pt="$(sed -n 12p "$FS2_DIR/last" 2>/dev/null)"
 	pu="$(sed -n 13p "$FS2_DIR/last" 2>/dev/null)"
 	[ -n "$pt" ] && [ -n "$pu" ] || { pt="$(_fs2_conf_ports tcp)"; pu="$(_fs2_conf_ports udp)"; }
-	[ "$(_fs2_cur_live)" = 1 ] && live=true
-	printf '"cur":{"path":"%s","name":"%s","gf":"%s","ytws":"%s","game":"%s","discord":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","blocks":%s,"live":%s},' \
-		"$(esc "$p")" "$(esc "$n")" "$(esc "$g")" "$(esc "$y")" "$(esc "$gm")" "$(esc "$d")" \
-		"$(esc "$t")" "$(esc "$u")" "$(esc "$pt")" "$(esc "$pu")" "${c:-0}" "$live"
+	# Отпечаток совпал — значит в конфиге лежит именно этот файл. Сверка имён секций
+	# тут ничего не доказывает: у штатного конфига Zapret2 они те же самые.
+	printf '"cur":{"origin":"flowseal","path":"%s","name":"%s","was":"%s","gf":"%s","ytws":"%s","game":"%s","discord":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","blocks":%s,"live":true,"fp":"%s","at":%s},' \
+		"$(esc "$p")" "$(esc "$n")" "$(esc "$n")" "$(esc "$g")" "$(esc "$y")" "$(esc "$gm")" "$(esc "$d")" \
+		"$(esc "$t")" "$(esc "$u")" "$(esc "$pt")" "$(esc "$pu")" "${c:-0}" "$fp" "${at:-0}"
 }
 
 _fs2_cur() {
@@ -25296,7 +25363,7 @@ fs2_replace() {
 	local f out map need role_map body bl sec role lname lp n skipn total rc tcp udp gmf
 	local drop missing_bl missing_lua p h meta en cur vsec blst res_json
 	local badded=0 benabled=0 bdl=0 bskip=0 fixed=0 ladded=0
-	local dmap dxmap imap dline df hsh ips ipf domn ipn lsec dkeep ulw ulm ipskip
+	local dmap dxmap imap dline df hsh ips ipf domn ipn lsec dkeep ulw ulm ipskip fpnow
 	_fs2_job_reset
 	_fs2_log 3 "==> Ставим стратегию Flowseal: $path"
 	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
@@ -25624,6 +25691,10 @@ E
 		_fs2_job_done '{"error":"конфиг не прошёл проверку — файл не тронут"}'
 		return 1
 	fi
+	# Доказательство установки: отпечаток блока стратегий, записанного этим вызовом.
+	# Без него карточка не отличит Flowseal от штатного конфига — имена секций общие.
+	_fs2_stamp_put flowseal "$(_fs2_short "$path")"
+	fpnow="$(sed -n 3p "$FS2_DIR/applied" 2>/dev/null)"
 
 	if [ -s "$gmf" ]; then
 		_fs2_log 76 "   ✓ игровой фильтр по портам: $(tr '\n' ' ' < "$gmf" | sed 's/ $//')"
@@ -25704,12 +25775,12 @@ E
 	printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
 		"$path" "$(_fs2_short "$path")" "$gf" "$FS2_YTWS" \
 		"$ovg" "$ovd" "$gft" "$gfu" "${n:-0}" "$(date +%s)" "$secs" "$tcp" "$udp" > "$FS2_DIR/last"
-	res_json="$(printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","blobs_added":%s,"blobs_enabled":%s,"blobs_downloaded":%s,"blobs_fixed":%s,"lua_added":%s,"problems":%s,"ipset_skip":"%s","running":%s}' \
+	res_json="$(printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","blobs_added":%s,"blobs_enabled":%s,"blobs_downloaded":%s,"blobs_fixed":%s,"lua_added":%s,"problems":%s,"ipset_skip":"%s","running":%s,"fp":"%s"}' \
 		"${n:-0}" "$skipn" "$(esc "$path")" "$(esc "$gf")" "$(esc "$gft")" "$(esc "$gfu")" \
 		"$(esc "$tcp")" "$(esc "$udp")" \
 		"$(esc "$(printf '%s' "$missing_bl" | sed 's/^ //; s/ /, /g')")" \
 		"$(esc "$(printf '%s' "$missing_lua" | sed 's/^ //; s/ /, /g')")" \
-		"$badded" "$benabled" "$bdl" "$fixed" "$ladded" "$bad" "$(esc "$ipskip")" "$FS2_RUN")"
+		"$badded" "$benabled" "$bdl" "$fixed" "$ladded" "$bad" "$(esc "$ipskip")" "$FS2_RUN" "$fpnow")"
 	_fs2_log 98 "==> Готово: встало блоков $n, пропущено $skipn"
 	printf '%s\n' "$res_json"
 	_fs2_job_done "$res_json"
@@ -25750,6 +25821,8 @@ fs2_default() {
 	n="$(grep -c '^config strategy ' "$tmp" 2>/dev/null)"
 	rm -f "$tmp"
 	rm -f "$FS2_DIR/last"
+	# Штатный конфиг тоже помечаем: иначе карточка не отличит его от Flowseal.
+	_fs2_stamp_put default ""
 	_fs2_log 95 "Готово: стратегий $n"
 	res_json="$(printf '{"ok":true,"installed":%s,"ports_tcp":"%s","ports_udp":"%s","running":%s}' \
 		"${n:-0}" "$(esc "$(_fs2_ports_get tcp)")" "$(esc "$(_fs2_ports_get udp)")" "$FS2_RUN")"
@@ -63162,23 +63235,55 @@ function z2StratCard(view) {
 				if (cur.ws_on === false) rows.push(["YouTube WS", "выключен мастер-выключателем"]);
 				else if (cur.ytws) rows.push(["YouTube WS", String(YT[cur.ytws] || cur.ytws).replace(/^включён:\s*/, "")]);
 				if (cur.blocks) rows.push(["Блоков в конфиге", String(cur.blocks)]);
+				// Конфиг подменили после установки — показываем, что ставилось, но не выдаём за текущее
+				if ((cur.origin === "changed" || cur.origin === "unknown") && cur.was) rows.push(["Ставилось ранее", cur.was]);
 				return rows;
 			}
 
+			// Метка состояния: зелёная — Flowseal подтверждён отпечатком, жёлтая — нет.
+			function curTag(txt, warn) {
+				return E("span", { "class": "zm-fs2-cur-tag" + (warn ? " zm-fs2-cur-tag-warn" : "") }, txt);
+			}
+			
+			function curWhen(ts) {
+				var t = Number(ts) || 0, d, p2 = function(x) { return (x < 10 ? "0" : "") + x; };
+				if (!t) return "";
+				d = new Date(t * 1000);
+				return p2(d.getDate()) + "." + p2(d.getMonth() + 1) + " " + p2(d.getHours()) + ":" + p2(d.getMinutes());
+			}
+			
+			// Карточка состояния. «Установленная стратегия» пишется только когда отпечаток блока
+			// стратегий совпал с записанным при установке: у штатного конфига Zapret2 имена секций
+			// те же, что у Flowseal, поэтому по именам их не различить и легко соврать.
 			function drawCur() {
 				curBox.innerHTML = "";
-				var rows = curRows();
-				if (!cur.name || !rows.length) { curBox.style.display = "none"; return; }
-				curBox.style.display = "";
-				var head = [E("span", { "class": "zm-fs2-cur-t" }, "Установленная стратегия"), E("b", {}, cur.name)];
-				if (cur.live) head.push(E("span", { "class": "zm-fs2-cur-tag" }, "применена"));
+				var org = cur.origin || "", rows = curRows(), head, fp = "";
+				if (!org) { curBox.style.display = "none"; return; }
+				if (org === "flowseal") {
+					head = [E("span", { "class": "zm-fs2-cur-t" }, "Установленная стратегия"), E("b", {}, cur.name)];
+					head.push(curTag("подтверждено", false));
+					if (cur.fp) fp = "Отпечаток конфига: " + cur.fp.slice(0, 8) + (curWhen(cur.at) ? "  ·  " + curWhen(cur.at) : "");
+				} else if (org === "unknown") {
+					head = [E("span", { "class": "zm-fs2-cur-t" }, "Сейчас в конфиге"), E("b", {}, "не подтверждено")];
+					head.push(curTag("нет отпечатка", true));
+				} else if (org === "default") {
+					head = [E("span", { "class": "zm-fs2-cur-t" }, "Сейчас в конфиге"), E("b", {}, "штатный Zapret2")];
+					head.push(curTag("Flowseal не применён", true));
+				} else {
+					head = [E("span", { "class": "zm-fs2-cur-t" }, "Сейчас в конфиге"), E("b", {}, "не Flowseal")];
+					head.push(curTag("не подтверждён", true));
+				}
 				curBox.appendChild(E("div", { "class": "zm-fs2-cur-h" }, head));
-				var g = E("div", { "class": "zm-fs2-cur-grid" });
-				rows.forEach(function(r) {
-					g.appendChild(E("span", {}, r[0]));
-					g.appendChild(E("span", {}, r[1]));
-				});
-				curBox.appendChild(g);
+				if (rows.length) {
+					var g = E("div", { "class": "zm-fs2-cur-grid" });
+					rows.forEach(function(r) {
+						g.appendChild(E("span", {}, r[0]));
+						g.appendChild(E("span", {}, r[1]));
+					});
+					curBox.appendChild(g);
+				}
+				if (fp) curBox.appendChild(E("div", { "class": "zm-fs2-fp" }, fp));
+				curBox.style.display = "";
 			}
 
 			function loadBins() {
@@ -63199,7 +63304,8 @@ function z2StratCard(view) {
 					files.forEach(function(f) {
 						var o = document.createElement('option');
 						o.value = f.path;
-						o.textContent = f.name;
+						// маркер прямо в списке: видно, какой файл реально лежит в конфиге
+						o.textContent = f.name + (c.origin === 'flowseal' && c.path === f.path ? '  ·  установлена' : '');
 						fileSel.appendChild(o);
 					});
 					if (last.path && files.some(function(f) { return f.path === last.path; })) fileSel.value = last.path;
@@ -63212,6 +63318,7 @@ function z2StratCard(view) {
 					ulOn = String(res.ulist) === '1';
 					cur = {
 						name: c.name || '', live: !!c.live, first: res.now || '',
+						origin: c.origin || '', fp: c.fp || '', at: c.at || 0, was: c.was || '',
 						gf: c.gf || '', gf_tcp: c.gf_tcp || '', gf_udp: c.gf_udp || '',
 						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', ports_tcp: c.ports_tcp || '', ports_udp: c.ports_udp || '', blocks: c.blocks || '',
 						ws_on: res.ws_on !== false
@@ -63270,7 +63377,7 @@ function z2StratCard(view) {
 					: '   ⇒ Zapret перезапущен');
 				appendLog(lines);
 				cur = {
-					name: nm, live: true, first: '',
+					name: nm, live: true, origin: 'flowseal', fp: res.fp || '', at: 0, was: nm, first: '',
 					gf: res.gf || gfSel.value, gf_tcp: res.gf_tcp || gfTcp.value, gf_udp: res.gf_udp || gfUdp.value,
 					game: gameSel.value, discord: discSel.value, ytws: res.ytws || ytSel.value,
 					ports_tcp: res.ports_tcp || '', ports_udp: res.ports_udp || '',
@@ -63992,6 +64099,9 @@ html.zm-theme-dark .zm-refresh-banner { color: #e3b341; }
 .zm-fs2-cur-tag { font-size: 11px; line-height: 1.65; padding: 0 8px; border-radius: 999px; white-space: nowrap;
 	border: 1px solid rgba(63,185,80,.45); color: #2da44e; background: rgba(63,185,80,.10); }
 html.zm-theme-dark .zm-fs2-cur-tag { color: #56d364; border-color: rgba(86,211,100,.40); background: rgba(86,211,100,.10); }
+.zm-fs2-cur-tag-warn { border-color: rgba(212,132,15,.50); color: #9a6700; background: rgba(212,132,15,.10); }
+html.zm-theme-dark .zm-fs2-cur-tag-warn { color: #d29922; border-color: rgba(210,153,34,.45); background: rgba(210,153,34,.12); }
+.zm-fs2-fp { margin-top: 8px; font-family: monospace; font-size: 11.5px; line-height: 1.5; opacity: .55; }
 .zm-fs2-cur-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 16px; font-size: 12.5px; line-height: 1.5; }
 .zm-fs2-cur-grid > span:nth-child(odd) { opacity: .6; white-space: nowrap; }
 .zm-fs2-cur-grid > span:nth-child(even) { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
