@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.126
+# Version: 5.106
 ZM_VERSION_EOF
 set -e
 
@@ -2666,40 +2666,90 @@ _z2_luci_path() {
 }
 
 _z2_arch() { awk -F\' '/DISTRIB_ARCH/ {print $2}' /etc/openwrt_release 2>/dev/null; }
-_z2_arch_ok() { case "$(_z2_arch)" in *[!A-Za-z0-9_-]*|'') return 1 ;; *) return 0 ;; esac; }
-_z2_openwrt_major() { awk -F\' '/DISTRIB_RELEASE/ {split($2,a,"."); print a[1]; exit}' /etc/openwrt_release 2>/dev/null; }
-_z2_openwrt_ok() {
-	local major; major="$(_z2_openwrt_major)"
-	case "$major" in ''|*[!0-9]*) return 1 ;; esac
-	[ "$major" -ge 25 ] && command -v apk >/dev/null 2>&1
-}
+_z2_arch_ok() { case "$(_z2_arch)" in aarch64_*) return 0 ;; esac; return 1; }
 
-Z2_GH_REPO="alex0310/zapret2-openwrt"
-Z2_BUILD="25.12.6"
+Z2_REPO_OLD="https://packages.routerich.ru/24.10/mediatek/filogic/routerich/"
+Z2_REPO_NEW="https://packages.routerich.ru/25.12/mediatek/filogic/routerich/"
 Z2_IDX_TTL=21600
 
-_z2_release_ver() {
-	local url tag
-	url="$(curl -Ls --connect-timeout 5 --max-time 15 -o /dev/null -w '%{url_effective}' "https://github.com/$Z2_GH_REPO/releases/latest" 2>/dev/null)"
-	tag="${url##*/tag/}"
-	tag="${tag#v}"
-	printf '%s' "$tag" | grep -qE '^[0-9]+(\.[0-9]+)+-r[0-9]+$' || return 1
-	printf '%s' "$tag"
+_z2_repo_url() { if [ "$PKG" = apk ]; then printf '%s\n' "$Z2_REPO_NEW"; else printf '%s\n' "$Z2_REPO_OLD"; fi; }
+
+_z2_idx_sane() {
+	[ -s "$1" ] || return 1
+	grep -qiE 'href="[^"]+\.(apk|ipk)"' "$1" 2>/dev/null || return 1
+	! grep -qiE '<title>[^<]*(40[0-9]|50[0-9]|not found|forbidden|error)' "$1" 2>/dev/null
 }
 
-_z2_asset_name() {
-	local ver="$1" arch="$2"
-	case "$arch" in
-		mipsel_24kc) printf 'zapret2-openwrt-%s-%s-apk.zip' "$ver" "$Z2_BUILD" ;;
-		*) printf 'zapret2-openwrt-%s-%s-%s-apk.zip' "$ver" "$arch" "$Z2_BUILD" ;;
+_z2_index() {
+	local idx="$JOBS_DIR/z2.index" ts="$JOBS_DIR/z2.index.ts" now age=999999999
+	local any="$ZM_FETCH_ANY" rc=1
+	mkdir -p "$JOBS_DIR" 2>/dev/null
+	now="$(date +%s)"
+	[ -s "$ts" ] && age=$(( now - $(sed -n '1p' "$ts" 2>/dev/null || echo 0) ))
+	if [ -s "$idx" ] && [ "$age" -lt "$Z2_IDX_TTL" ] 2>/dev/null; then cat "$idx"; return 0; fi
+	ZM_FETCH_ANY=1
+	_zm_fetch "$(_z2_repo_url)" "$idx.zm" 20 && _z2_idx_sane "$idx.zm" && rc=0
+	ZM_FETCH_ANY="$any"
+	if [ "$rc" = 0 ]; then
+		mv -f "$idx.zm" "$idx" && printf '%s\n' "$now" > "$ts"
+		cat "$idx"; return 0
+	fi
+	rm -f "$idx.zm" 2>/dev/null
+	[ -s "$idx" ] && { cat "$idx"; return 0; }
+	return 1
+}
+
+_z2_name_ver() {
+	local n="$1" f="$2" k="$3" v
+	case "$k" in
+		apk) v="${n#"$f"-}"; v="${v%.apk}" ;;
+		*)   v="${n#"$f"_}"; v="${v%%_*}" ;;
 	esac
+	[ -n "$v" ] && printf '%s' "$v"
+}
+
+_z2_idx_pick() {
+	local f="$1" k="$2" all n v max="" best=""
+	case "$k" in
+		apk) all="$(sed -n "s/.*href=\"\($f-[0-9][^\"]*\.apk\)\".*/\1/p")" ;;
+		*)   all="$(sed -n "s/.*href=\"\($f_[0-9][^\"]*\.ipk\)\".*/\1/p")" ;;
+	esac
+	[ -n "$all" ] || return 0
+	while IFS= read -r n; do
+		[ -n "$n" ] || continue
+		v="$(_z2_name_ver "$n" "$f" "$k")"
+		[ -n "$v" ] || continue
+		if [ -z "$max" ] || _z2_newer "$max" "$v"; then max="$v"; best="$n"; fi
+	done <<ZMEOF
+$all
+ZMEOF
+	[ -n "$best" ] && printf '%s' "$best"
+	return 0
+}
+
+_z2_idx_ver() {
+	local f="$1" k n
+	case "$PKG" in apk) k=apk ;; *) k=ipk ;; esac
+	n="$(_z2_index 2>/dev/null | _z2_idx_pick "$f" "$k")"
+	[ -n "$n" ] && _z2_name_ver "$n" "$f" "$k"
+	return 0
+}
+
+_z2_vnum() {
+	printf '%s' "$1" | sed 's/^[[:space:]]*[vV]//' | awk -F'-r' '{
+		v = $1; r = ($2 == "" ? 0 : $2 + 0)
+		gsub(/[^0-9.]/, ".", v); gsub(/\.+/, ".", v)
+		sub(/^\./, "", v); sub(/\.$/, "", v)
+		if (v == "") v = "0"
+		print v "." r
+	}'
 }
 
 _z2_newer() {
-	awk -v a="$1" -v b="$2" 'BEGIN {
-		gsub(/^v/, "", a); gsub(/^v/, "", b)
-		split(a, x, /[-.r]/); split(b, y, /[-.r]/)
-		for (i = 1; i <= 5; i++) {
+	awk -v a="$(_z2_vnum "$1")" -v b="$(_z2_vnum "$2")" 'BEGIN {
+		if (a == "" || b == "") exit 1
+		n = split(a, x, "."); m = split(b, y, "."); k = n > m ? n : m
+		for (i = 1; i <= k; i++) {
 			if ((x[i] + 0) < (y[i] + 0)) exit 0
 			if ((x[i] + 0) > (y[i] + 0)) exit 1
 		}
@@ -2712,7 +2762,7 @@ _z2_latest_cache() { [ -s "$ZM_STATE_DIR/z2.latest" ] && sed -n '1p' "$ZM_STATE_
 
 _z2_latest() {
 	local c="$ZM_STATE_DIR/z2.latest" v
-	v="$(_z2_release_ver)"
+	v="$(_z2_idx_ver zapret2)"
 	if [ -n "$v" ]; then
 		mkdir -p "$ZM_STATE_DIR" 2>/dev/null
 		printf '%s\n' "$v" > "$c.zm" 2>/dev/null && mv -f "$c.zm" "$c" 2>/dev/null
@@ -21025,63 +21075,59 @@ _z2_fetch_missing() {
 }
 
 _do_install_zapret2_core() {
-	local arch boot=1 upd=0 ver asset url tmp key_url key_path
+	local arch boot=1 upd=0
 	[ -f /etc/init.d/zapret2 ] && upd=1
 	[ -x /etc/init.d/zapret2 ] && ! _zm_boot zapret2 && boot=0
 	arch="$(_z2_arch)"
 	if ! _z2_arch_ok; then
-		echo "ОШИБКА: не удалось определить корректную архитектуру OpenWrt: ${arch:-не определена}"
-		return 1
-	fi
-	if ! _z2_openwrt_ok; then
-		echo "ОШИБКА: установщик Zapret2 из alex0310 поддерживает только OpenWrt 25+ с пакетным менеджером APK (обнаружена версия $(awk -F\\' '/DISTRIB_RELEASE/ {print $2}' /etc/openwrt_release 2>/dev/null), менеджер $PKG)"
+		echo "ОШИБКА: Zapret2 работает только на 64-битных ARM-роутерах (aarch64), у этого роутера — ${arch:-архитектура не определена}"
 		return 1
 	fi
 	if [ -f /etc/init.d/zapret ] && [ ! -f "$EXPERT_MODE_FILE" ]; then
 		echo "ОШИБКА: установлен основной Zapret, он несовместим с Zapret2 — сначала удалите Zapret"
 		return 1
 	fi
-	_ensure_deps || { echo "ОШИБКА: не удалось установить зависимости"; return 1; }
+	_ensure_deps
 
-	ver="$(_z2_release_ver)"
-	[ -n "$ver" ] || { echo "ОШИБКА: не удалось определить последнюю версию Zapret2 на GitHub"; return 1; }
-	asset="$(_z2_asset_name "$ver" "$arch")"
-	url="https://github.com/$Z2_GH_REPO/releases/download/v$ver/$asset"
-	tmp="$JOBS_DIR/install_z2_tmp"; rm -rf "$tmp"; mkdir -p "$tmp" || return 1
-	cd "$tmp" || return 1
+	local base_url raz
+	if [ "$PKG" = "apk" ]; then
+		base_url="https://packages.routerich.ru/25.12/mediatek/filogic/routerich/"; raz="apk"
+	else
+		base_url="https://packages.routerich.ru/24.10/mediatek/filogic/routerich/"; raz="ipk"
+	fi
 
-	echo "==> OpenWrt $(_z2_openwrt_major)+, архитектура $arch, версия Zapret2 $ver"
-	echo "==> Скачиваем пакет $asset"
-	_zm_get "$url" "$asset" "$asset" 180 || { echo "ОШИБКА скачивания архива: $ZM_FETCH_ERR"; return 1; }
-	_zm_zip_ok "$asset" || { echo "ОШИБКА: ZIP-архив повреждён или не является архивом"; return 1; }
-	unzip -oq "$asset" -d "$tmp/packages" || { echo "ОШИБКА: не удалось распаковать архив"; return 1; }
-	set -- "$tmp/packages"/*.apk
-	[ -f "$1" ] || { echo "ОШИБКА: в архиве не найдены APK-пакеты"; return 1; }
-	local pkg_count=0 f
-	for f do
-		[ -f "$f" ] || continue
-		case "${f##*/}" in zapret2-*.apk|luci-app-zapret2-*.apk) ;; *) echo "ОШИБКА: неожиданный APK в архиве: ${f##*/}"; return 1 ;; esac
-		pkg_count=$((pkg_count + 1))
-	done
-	[ "$pkg_count" -ge 1 ] || { echo "ОШИБКА: в архиве нет устанавливаемых пакетов"; return 1; }
+	local tmp="$JOBS_DIR/install_z2_tmp"; rm -rf "$tmp"; mkdir -p "$tmp"; cd "$tmp" || return 1
 
-	key_path="/etc/apk/keys/zapret2-apk-key.pem"
-	if [ ! -s "$key_path" ]; then
-		key_url="https://github.com/$Z2_GH_REPO/releases/download/v$ver/zapret2-apk-key.pem"
-		echo "==> Скачиваем ключ подписи APK"
-		_zm_get "$key_url" "$tmp/zapret2-apk-key.pem" "ключ подписи APK" 60 || { echo "ОШИБКА: не удалось скачать ключ подписи"; return 1; }
-		mkdir -p "${key_path%/*}" || return 1
-		install -m 0644 "$tmp/zapret2-apk-key.pem" "$key_path" || { echo "ОШИБКА: не удалось установить ключ подписи APK"; return 1; }
+	echo "==> Ищем актуальный пакет Zapret2 в $base_url"
+	ZM_FETCH_ANY=1
+	_zm_fetch "$base_url" index.html 15 || { ZM_FETCH_ANY=""; echo "ОШИБКА: не удалось получить список пакетов — $ZM_FETCH_ERR"; return 1; }
+	ZM_FETCH_ANY=""
+
+	local main_file luci_file
+	if [ "$PKG" = "apk" ]; then
+		main_file=$(_z2_idx_pick zapret2 apk < index.html)
+		luci_file=$(_z2_idx_pick luci-app-zapret2 apk < index.html)
+	else
+		main_file=$(_z2_idx_pick zapret2 ipk < index.html)
+		luci_file=$(_z2_idx_pick luci-app-zapret2 ipk < index.html)
+	fi
+	[ -z "$main_file" ] && { echo "ОШИБКА: пакет zapret2 не найден в репозитории"; return 1; }
+
+	echo "==> Скачиваем $main_file"
+	_zm_get "${base_url}${main_file}" "$main_file" "" 60 || { echo "ОШИБКА скачивания $main_file"; return 1; }
+	if [ -n "$luci_file" ]; then
+		echo "==> Скачиваем $luci_file"
+		_zm_get "${base_url}${luci_file}" "$luci_file" "" 60
 	fi
 
 	[ "$upd" = 1 ] && _z2_keep_save
-	echo "==> Устанавливаем подписанные пакеты APK"
+
+	echo "==> Обновляем список пакетов"
 	$UPDATE
-	local saved_pkg_add="$PKG_ADD" install_rc
-	PKG_ADD="apk add"
-	$INSTALL "$tmp"/packages/*.apk; install_rc=$?
-	PKG_ADD="$saved_pkg_add"
-	[ "$install_rc" = 0 ] || { _z2_keep_restore >/dev/null; echo "ОШИБКА установки Zapret2"; return 1; }
+
+	echo "==> Устанавливаем"
+	_zm_arch_accept aarch64_cortex-a53
+	$INSTALL ./*."$raz" || { _z2_keep_restore >/dev/null; echo "ОШИБКА установки"; return 1; }
 	_nochange_restore zapret2
 	[ "$upd" = 1 ] && _z2_keep_restore
 
@@ -21542,8 +21588,8 @@ zapret2_action() {
 			if [ ! -f /etc/init.d/zapret2 ] && [ -f /etc/init.d/zapret ] && [ ! -f "$EXPERT_MODE_FILE" ]; then
 				echo '{"error":"Стоит Zapret — он несовместим с Zapret2. Чтобы поставить Zapret2, удалите Zapret."}'; return 1
 			fi
-			if ! _z2_arch_ok || ! _z2_openwrt_ok; then
-				printf '{"error":"%s"}\n' "$(esc "Zapret2 из alex0310 требует OpenWrt 25+ с APK; обнаружены OpenWrt $(awk -F\\' '/DISTRIB_RELEASE/ {print $2}' /etc/openwrt_release 2>/dev/null), архитектура $(_z2_arch), менеджер $PKG")"; return 1
+			if ! _z2_arch_ok; then
+				printf '{"error":"%s"}\n' "$(esc "Zapret2 работает только на 64-битных ARM-роутерах (aarch64), у этого роутера — $(_z2_arch)")"; return 1
 			fi
 			job_start install_zapret2 do_install_zapret2 ;;
 		remove)         job_start remove_zapret2  do_remove_zapret2 ;;
