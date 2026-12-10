@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.107
+# Version: 5.108
 ZM_VERSION_EOF
 set -e
 
@@ -3943,7 +3943,7 @@ ZPG_V="/www/luci-static/resources/view/zapret-manager"
 ZPG_OFF="$ZM_STATE_DIR/pages.off"
 ZPG_SIZE="$ZM_STATE_DIR/pages.size"
 ZPG_MENU="/usr/share/luci/menu.d/luci-app-zapret-manager.json"
-ZPG_IDS="strategy zapret2 steer forkozz bytetube tgproxy mixomo hosts adblock doh awg tailscale terminal monitor openwrt"
+ZPG_IDS="strategy zapret2 steer forkozz bytetube tgproxy mixomo hosts adblock doh awg warp-scout tailscale terminal monitor openwrt"
 ZPG_LIST='strategy|Zapret|Обход блокировок|Стратегии, тесты, YouTube, Discord, игры и списки
 zapret2|Zapret2|Обход блокировок|Установка и управление Zapret2
 steer|Steer|Обход блокировок|Выбранные сервисы через WARP или VPN
@@ -3955,6 +3955,7 @@ hosts|Hosts|Сеть|Домены в hosts и списки GeoHide
 adblock|Блокировка рекламы|Сеть|Реклама, трекеры и фишинг для всей сети
 doh|DNS over HTTPS|Сеть|Шифрованный DNS для всей сети
 awg|AmneziaWG|Сеть|Туннели AmneziaWG и WARP
+warp-scout|Подбор endpoint WARP|Сеть|Проверка и выбор рабочего endpoint для AmneziaWG
 tailscale|Удалённый доступ|Сеть|Роутер и домашняя сеть из любой сети
 terminal|Терминал|Сеть|Командная строка роутера в браузере
 monitor|Монитор ресурсов|Сервис|Процессор, память, температура и процессы
@@ -47528,6 +47529,11 @@ cat > '/usr/share/luci/menu.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF
 		"order": 52,
 		"action": { "type": "view", "path": "zapret-manager/awg" }
 	},
+	"admin/services/zapret-manager/warp-scout": {
+		"title": "Подбор endpoint WARP",
+		"order": 53,
+		"action": { "type": "view", "path": "zapret-manager/warp-scout" }
+	},
 	"admin/services/zapret-manager/tailscale": {
 		"title": "Удалённый доступ",
 		"order": 54,
@@ -52955,6 +52961,103 @@ return view.extend({
 	}
 });
 ZM_INSTALLER_EOF
+
+cat > '/www/luci-static/resources/view/zapret-manager/warp-scout.js' << 'ZM_INSTALLER_EOF'
+'use strict';
+'require view';
+'require zapret-manager.common as zm';
+var E = (function(raw) { return function() { var a = Array.prototype.slice.call(arguments), i = a.length - 1; if (i >= 1 && (typeof a[i] === 'string' || typeof a[i] === 'number')) a[i] = [ String(a[i]) ]; return raw.apply(null, a); }; })(window.E);
+
+function badge(cls, text) { return E('span', { 'class': 'zm-badge ' + cls }, [ E('span', { 'class': 'zm-dot' }), text ]); }
+function row(label, value) { return E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, [ label ]), E('span', { 'class': 'zm-value', 'style': 'overflow-wrap:anywhere' }, [ value || '—' ]) ]); }
+function ageText(value) {
+	var n = parseInt(value, 10);
+	if (isNaN(n) || n < 0) return 'нет данных';
+	if (n < 60) return n + ' сек. назад';
+	if (n < 3600) return Math.floor(n / 60) + ' мин. назад';
+	return Math.floor(n / 3600) + ' ч. назад';
+}
+
+return view.extend({
+	load: function() {
+		zm.injectCss();
+		return zm.awgStatus().catch(function() { return {}; });
+	},
+	render: function(data) {
+		data = data || {};
+		var busy = false, selected = '', ifaceSelect, log = E('pre', { 'class': 'zm-log' });
+		var root = E('div', { 'class': 'zm-wrap' });
+		var head = E('div', { 'class': 'zm-card', 'style': 'position:relative;overflow:hidden;padding:26px;background:linear-gradient(125deg,rgba(124,92,255,.16),rgba(45,91,255,.08) 55%,transparent)' }, [
+			E('div', { 'style': 'font-size:12px;letter-spacing:.12em;text-transform:uppercase;opacity:.72;margin-bottom:8px' }, [ 'WARP · endpoint lab' ]),
+			E('h2', { 'style': 'margin:0 0 8px;font-size:clamp(22px,3vw,30px)' }, [ 'Подбор endpoint WARP' ]),
+			E('p', { 'class': 'zm-hint', 'style': 'max-width:720px;margin:0' }, [ 'Проверьте доступность точек Cloudflare и переключите AmneziaWG-туннель на лучшую рабочую. Текущий конфиг и ключи не меняются.' ])
+		]);
+		var actionCard = E('div', { 'class': 'zm-card zm-kv' });
+		var listCard = E('div', { 'class': 'zm-card zm-kv' });
+		var sources = E('div', { 'class': 'zm-card', 'style': 'display:flex;gap:10px;flex-wrap:wrap;align-items:center' }, [
+			E('span', { 'class': 'zm-hint', 'style': 'margin:0' }, [ 'Идеи и тестовый подход:' ]),
+			E('a', { 'href': 'https://github.com/openwarpkit/warpscout-android', 'target': '_blank', 'rel': 'noopener noreferrer', 'class': 'cbi-button' }, [ 'WARPSCOUT Android ↗' ]),
+			E('a', { 'href': 'https://github.com/vernette/warpscout', 'target': '_blank', 'rel': 'noopener noreferrer', 'class': 'cbi-button' }, [ 'WARPSCOUT ↗' ])
+		]);
+
+		function interfaces() { return (data.ifaces || []).filter(function(f) { return !!f.warp; }); }
+		function refresh() { return zm.awgStatus().then(function(d) { data = d || {}; paint(); }).catch(function() {}); }
+		function runScan() {
+			if (busy || !selected) return;
+			busy = true; log.textContent = ''; log.classList.add('zm-show'); paint();
+			zm.awgAction('pick', selected).then(function(res) {
+				if (res && res.error) { busy = false; zm.toast(res.error, 'error'); paint(); return; }
+				zm.toast('Сканируем точки WARP. Это может занять несколько минут.', 'warning');
+				zm.pollJob((res && res.job) || 'awg', log, function(ok) {
+					busy = false;
+					zm.toast(ok ? 'Подбор завершён. Проверяем новый endpoint…' : 'Подбор завершился с ошибкой — проверьте журнал.', ok ? 'info' : 'error');
+					refresh();
+				});
+			}).catch(function() { busy = false; zm.toast('Роутер не ответил на запрос.', 'error'); paint(); });
+		}
+		function paint() {
+			var list = interfaces();
+			if (!selected || !list.some(function(f) { return f.name === selected; })) selected = list.length ? list[0].name : '';
+			actionCard.innerHTML = ''; listCard.innerHTML = '';
+			actionCard.appendChild(E('h3', {}, [ 'Запустить проверку' ]));
+			if (data.installed === false) {
+				actionCard.appendChild(E('p', { 'class': 'zm-hint' }, [ 'Сначала установите AmneziaWG в разделе «AmneziaWG», затем создайте WARP-туннель.' ]));
+			} else if (!list.length) {
+				actionCard.appendChild(E('p', { 'class': 'zm-hint' }, [ 'Активных интерфейсов WARP не найдено. Создайте WARP-интерфейс в «AmneziaWG» или подключите WARP для Steer.' ]));
+			} else {
+				ifaceSelect = E('select', { 'class': 'cbi-input-select', 'style': 'min-width:220px;max-width:100%;height:38px', 'change': function(ev) { selected = ev.target.value; } }, list.map(function(f) {
+					return E('option', { 'value': f.name, 'selected': f.name === selected ? 'selected' : null }, [ f.name + (f.up ? ' · подключён' : ' · не подключён') ]);
+				}));
+				actionCard.appendChild(E('div', { 'class': 'zm-actions', 'style': 'align-items:center' }, [
+					E('label', { 'class': 'zm-label', 'for': 'zm-warp-scout-iface' }, [ 'WARP-интерфейс' ]), ifaceSelect,
+					E('button', { 'class': 'cbi-button cbi-button-action', 'disabled': busy ? 'disabled' : null, 'click': runScan }, [ busy ? 'Идёт подбор…' : 'Найти лучший endpoint' ])
+				]));
+				actionCard.appendChild(E('p', { 'class': 'zm-hint' }, [ 'Проверка запускается на роутере через существующий сканер Zapret Manager: проверяются рукопожатие и качество связи, после чего лучший endpoint применяется к выбранному туннелю.' ]));
+			}
+			if (log.textContent || busy) actionCard.appendChild(log);
+			listCard.appendChild(E('h3', {}, [ 'Текущие WARP-туннели' ]));
+			if (!list.length) listCard.appendChild(E('p', { 'class': 'zm-hint' }, [ 'Список появится после создания WARP-интерфейса.' ]));
+			list.forEach(function(f) {
+				var connected = !!f.up;
+				var card = E('div', { 'class': 'zm-tile', 'style': 'display:block;padding:14px;margin:10px 0' }, [
+					E('div', { 'style': 'display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:10px' }, [
+						E('strong', {}, [ f.name ]), badge(connected ? 'zm-ok' : 'zm-warn', connected ? 'Туннель активен' : 'Нет связи')
+					]),
+					row('Endpoint', f.endpoint || 'не задан'),
+					row('Последнее рукопожатие', ageText(f.hs_age)),
+					row('Интерфейс', f.up ? 'поднят' : 'остановлен')
+				]);
+				listCard.appendChild(card);
+			});
+		}
+		root.appendChild(head); root.appendChild(actionCard); root.appendChild(listCard); root.appendChild(sources); root.appendChild(E('div', { 'style': 'display:none' }, []));
+		paint();
+		return root;
+	}
+});
+ZM_INSTALLER_EOF
+chmod 0644 '/www/luci-static/resources/view/zapret-manager/warp-scout.js'
+
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/awg.js'
 cat > '/www/luci-static/resources/view/zapret-manager/terminal.js' << 'ZM_INSTALLER_EOF'
 'use strict';
@@ -79191,110 +79294,6 @@ function toggleTheme(ev) {
 	}, 0);
 }
 
-function warpScoutPage() {
-	var box = E('div', { 'class': 'zm-ws' });
-	var data = null, loading = false, busy = false, selected = {}, logEl = E('pre', { 'class': 'zm-log zm-ws-log' });
-	function refresh() {
-		if (loading) return Promise.resolve(data);
-		loading = true;
-		return zm.awgStatus().then(function (r) { data = r || {}; return data; }, function () { data = data || {}; return data; })
-			.finally(function () { loading = false; render(); });
-	}
-	function isWarp(f) { return !!(f && f.warp && f.owner !== 'steer'); }
-	function stateOf(f) {
-		if (!f.up) return [f.enabled === false ? 'Выключен' : 'Не подключён', 'zm-off'];
-		if (f.hs_age !== '' && +f.hs_age < 180) return ['Handshake есть', 'zm-ok'];
-		return ['Нет свежего handshake', 'zm-warn'];
-	}
-	function rowStat(label, val) {
-		return E('div', { 'class': 'zm-ws-stat' }, [E('small', {}, label), E('b', {}, val)]);
-	}
-	function runOne(name) {
-		if (busy) return Promise.resolve(false);
-		busy = true; render();
-		return zm.awgAction('pick', name).then(function (r) {
-			if (!r || r.error) { zm.toast((r && r.error) || 'Не удалось запустить проверку', 'error'); busy = false; render(); return false; }
-			zm.toast('Проверяем endpoint для ' + name + ' — туннель может кратко переподключиться', 'warning');
-			return new Promise(function (resolve) {
-				zm.pollJob(r.job || 'awg', logEl, function (ok) {
-					busy = false;
-					zm.toast(ok ? 'Подбор завершён для ' + name : 'Не удалось найти подходящий endpoint — детали в журнале', ok ? 'info' : 'error');
-					refresh().then(function () { resolve(!!ok); });
-				});
-			});
-		}).catch(function () { busy = false; render(); zm.toast('Роутер не ответил', 'error'); return false; });
-	}
-	function runSelected() {
-		var names = Object.keys(selected).filter(function (k) { return selected[k]; });
-		if (!names.length) { zm.toast('Сначала выберите один или несколько WARP-туннелей', 'warning'); return; }
-		var chain = Promise.resolve();
-		names.forEach(function (name) { chain = chain.then(function () { return runOne(name); }); });
-	}
-	function render() {
-		box.innerHTML = '';
-		var hero = E('section', { 'class': 'zm-card zm-ws-hero' }, [
-			E('div', { 'class': 'zm-ws-kicker' }, [icon('globe'), E('span', {}, 'WARP ENDPOINT SCOUT')]),
-			E('h2', {}, 'Найдём точку входа, которая работает именно у вас'),
-			E('p', { 'class': 'zm-hint' }, 'Проверка выполняется с роутера через выбранный интерфейс AmneziaWG. В ход идут существующие проверки handshake, доступности узлов и сетевого выхода — без перебора «наугад».'),
-			E('div', { 'class': 'zm-ws-pills' }, [
-				E('span', {}, [icon('shield'), ' локальный тест']),
-				E('span', {}, [icon('activity'), ' проверка живого туннеля']),
-				E('span', {}, [icon('route'), ' применяется к выбранному интерфейсу'])
-			])
-		]);
-		box.appendChild(hero);
-		var toolbar = E('section', { 'class': 'zm-card zm-ws-toolbar' }, [
-			E('div', { 'class': 'zm-ws-titleline' }, [E('div', {}, [E('h3', {}, 'Интерфейсы AmneziaWG'), E('p', { 'class': 'zm-hint' }, 'Отметьте WARP-туннели, которые нужно проверить. Обычные WireGuard-конфиги не изменяются.')]),
-				E('button', { 'class': 'cbi-button', 'disabled': busy || loading ? '' : null, 'click': function () { refresh(); } }, [icon('refresh'), ' Обновить'])]),
-			E('div', { 'class': 'zm-ws-list' })
-		]);
-		var listEl = toolbar.querySelector('.zm-ws-list');
-		var all = data && Array.isArray(data.ifaces) ? data.ifaces : [];
-		var candidates = all.filter(isWarp);
-		if (!data) {
-			listEl.appendChild(E('div', { 'class': 'zm-ws-empty' }, [E('span', { 'class': 'zm-ws-spinner' }), E('b', {}, 'Загружаем интерфейсы…')]));
-		} else if (!data.installed) {
-			listEl.appendChild(E('div', { 'class': 'zm-ws-empty' }, [E('b', {}, 'AmneziaWG ещё не установлен'), E('span', {}, 'Установите компонент, затем обновите список интерфейсов.'), E('a', { 'class': 'cbi-button cbi-button-positive', 'href': zm.pageHref('awg') }, 'Открыть AmneziaWG')]));
-		} else if (!candidates.length) {
-			listEl.appendChild(E('div', { 'class': 'zm-ws-empty' }, [E('b', {}, 'WARP-интерфейсы не найдены'), E('span', {}, 'Создайте WARP-туннель на странице AmneziaWG. Подбор не меняет обычные профили WireGuard.'), E('a', { 'class': 'cbi-button', 'href': zm.pageHref('awg') }, 'Перейти к AmneziaWG')]));
-		} else {
-			candidates.forEach(function (f) {
-				var st = stateOf(f), chosen = !!selected[f.name];
-				var check = E('input', { 'type': 'checkbox', 'checked': chosen ? '' : null, 'disabled': busy ? '' : null, 'change': function (ev) { selected[f.name] = !!ev.target.checked; render(); } });
-				var card = E('label', { 'class': 'zm-ws-iface' + (chosen ? ' is-selected' : '') }, [
-					E('span', { 'class': 'zm-ws-check' }, [check, E('i')]),
-					E('span', { 'class': 'zm-ws-iface-main' }, [E('span', { 'class': 'zm-ws-iface-head' }, [E('b', {}, f.name), E('span', { 'class': 'zm-badge ' + st[1] }, [E('span', { 'class': 'zm-dot' }), st[0]])]),
-						E('span', { 'class': 'zm-ws-endpoint' }, [E('small', {}, 'Текущий endpoint'), E('code', {}, f.endpoint || 'не определён')]),
-						E('span', { 'class': 'zm-ws-stats' }, [rowStat('Адрес туннеля', f.address || '—'), rowStat('Последний handshake', f.hs_age === '' ? '—' : (f.hs_age === '0' ? 'сейчас' : f.hs_age + ' с назад'))])])
-				]);
-				listEl.appendChild(card);
-			});
-		}
-		if (candidates.length) {
-			var actions = E('div', { 'class': 'zm-actions zm-ws-actions' }, [
-				E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy || !Object.keys(selected).some(function (k) { return selected[k]; }) ? '' : null, 'click': runSelected }, [icon('activity'), busy ? ' Идёт проверка…' : ' Подобрать для выбранных']),
-				E('span', { 'class': 'zm-hint' }, 'Интерфейсы проверяются по очереди, чтобы не запускать несколько сетевых тестов одновременно.')
-			]);
-			toolbar.appendChild(actions);
-		}
-		box.appendChild(toolbar);
-		box.appendChild(E('section', { 'class': 'zm-card zm-ws-note' }, [
-			E('h3', {}, 'Что происходит во время сканирования'),
-			E('p', { 'class': 'zm-hint' }, 'Панель использует уже встроенный в Zapret Manager подбор endpoint для WARP-пиров: проверяет доступность кандидатов через AmneziaWG, ожидает handshake и анализирует сетевой выход. После выбора endpoint записывается в конфигурацию интерфейса и туннель переподключается. Проверяйте только WARP-профили, которыми управляет этот роутер.'),
-			E('div', { 'class': 'zm-ws-sources' }, [
-				E('span', {}, 'Связанные наработки и методики:'),
-				E('a', { 'href': 'https://github.com/vernette/warpscout', 'target': '_blank', 'rel': 'noreferrer' }, 'WARPSCOUT · endpoint / edge scanning ↗'),
-				E('a', { 'href': 'https://github.com/openwarpkit/warpscout-android', 'target': '_blank', 'rel': 'noreferrer' }, 'WarpScout Android · сценарии и тесты ↗')
-			])
-		]));
-		var logCard = E('section', { 'class': 'zm-card zm-ws-logcard' }, [E('h3', {}, 'Журнал подбора'), logEl]);
-		box.appendChild(logCard);
-	}
-	render();
-	refresh();
-	return box;
-}
-
 var ROUTES = [
 	{ id: 'dashboard', title: 'Дашборд', sub: 'Состояние всех компонентов', icon: 'dashboard', group: 'Обзор' },
 	{ id: 'strategy', title: 'Zapret', sub: 'Стратегии, тесты и списки', icon: 'shield', group: 'Обход блокировок', dot: 'zapret' },
@@ -79308,7 +79307,7 @@ var ROUTES = [
 	{ id: 'adblock', title: 'Блокировка рекламы', sub: 'Реклама и трекеры для всей сети', icon: 'adblock', group: 'Сеть', dot: 'adblock' },
 	{ id: 'doh', title: 'DNS over HTTPS', sub: 'Шифрованный DNS для всей сети', icon: 'globe', group: 'Сеть', dot: 'doh' },
 	{ id: 'awg', title: 'AmneziaWG', sub: 'Туннели AmneziaWG и WARP', icon: 'anarchy', group: 'Сеть', dot: 'awg' },
-	{ id: 'warpscout', title: 'Подбор endpoint WARP под AmneziaWG', sub: 'Сканирование точек входа и проверка туннеля', icon: 'globe', group: 'Сеть', local: function () { return warpScoutPage(); } },
+	{ id: 'warp-scout', title: 'Подбор endpoint WARP', sub: 'Тестирование точек для AmneziaWG', icon: 'activity', group: 'Сеть', dot: 'awg' },
 	{ id: 'tailscale', title: 'Удалённый доступ', sub: 'Вход в роутер из любой сети', icon: 'phone', group: 'Сеть', dot: 'ts' },
 	{ id: 'terminal', title: 'Терминал', sub: 'Командная строка в браузере', icon: 'terminal', group: 'Сеть', dot: 'term' },
 	{ id: 'system', title: 'Система', sub: 'Поправки, обновления и ZRAM', icon: 'cpu', group: 'Сервис', view: 'system', part: 'main' },
@@ -83733,58 +83732,8 @@ html[data-zm-motion="0"] #zmw-view .zm-node.zm-active, html[data-zm-motion="0"] 
 .zmw-snow { position: fixed; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; z-index: 250; }
 html[data-zm-motion="0"] .zmw-snow { display: none !important; }
 @media print { .zmw-snow { display: none !important; } }
-/* WARP endpoint scout — Zapret Manager native theme tokens */
-#zmw-view .zm-ws { display:grid; gap:16px; }
-#zmw-view .zm-ws .zm-card { border-radius:18px; }
-#zmw-view .zm-ws-hero { position:relative; overflow:hidden; padding:clamp(20px,4vw,34px); background:radial-gradient(ellipse at 92% 2%, color-mix(in srgb,var(--a1) 22%,transparent),transparent 47%),var(--surface); }
-#zmw-view .zm-ws-kicker { display:flex; align-items:center; gap:8px; color:var(--a1); font-size:11px; font-weight:800; letter-spacing:.12em; }
-#zmw-view .zm-ws-kicker .zmw-i { width:16px; height:16px; }
-#zmw-view .zm-ws-hero h2 { max-width:720px; margin:14px 0 8px; font-size:clamp(22px,3.5vw,32px); line-height:1.13; letter-spacing:-.035em; }
-#zmw-view .zm-ws-hero p { max-width:760px; font-size:14px; line-height:1.65; }
-#zmw-view .zm-ws-pills { display:flex; gap:8px; flex-wrap:wrap; margin-top:18px; }
-#zmw-view .zm-ws-pills span { display:inline-flex; align-items:center; gap:6px; padding:7px 10px; border:1px solid color-mix(in srgb,var(--text) 10%,transparent); border-radius:999px; background:color-mix(in srgb,var(--surface) 75%,transparent); color:var(--text-2); font-size:11px; font-weight:650; }
-#zmw-view .zm-ws-pills .zmw-i { width:14px; height:14px; color:var(--a1); }
-#zmw-view .zm-ws-toolbar { padding:18px; }
-#zmw-view .zm-ws-titleline { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; margin-bottom:15px; }
-#zmw-view .zm-ws-titleline h3,#zmw-view .zm-ws-note h3,#zmw-view .zm-ws-logcard h3 { margin:0 0 5px; }
-#zmw-view .zm-ws-titleline p { margin:0; }
-#zmw-view .zm-ws-titleline .cbi-button { display:inline-flex; align-items:center; gap:6px; flex-shrink:0; }
-#zmw-view .zm-ws-titleline .zmw-i,#zmw-view .zm-ws-actions .zmw-i { width:15px; height:15px; }
-#zmw-view .zm-ws-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr)); gap:10px; }
-#zmw-view .zm-ws-iface { display:flex; align-items:flex-start; gap:12px; padding:14px; border:1px solid color-mix(in srgb,var(--text) 11%,transparent); border-radius:14px; background:var(--surface-2); cursor:pointer; transition:border-color .16s,transform .16s,box-shadow .16s; }
-#zmw-view .zm-ws-iface:hover { border-color:color-mix(in srgb,var(--a1) 60%,transparent); transform:translateY(-1px); }
-#zmw-view .zm-ws-iface.is-selected { border-color:var(--a1); box-shadow:inset 0 0 0 1px var(--a1),0 8px 22px -18px var(--a1); }
-#zmw-view .zm-ws-check { position:relative; display:grid; place-items:center; flex:0 0 20px; width:20px; height:20px; margin-top:2px; }
-#zmw-view .zm-ws-check input { position:absolute; inset:0; width:20px; height:20px; margin:0; opacity:0; cursor:pointer; }
-#zmw-view .zm-ws-check i { width:18px; height:18px; border:1.5px solid color-mix(in srgb,var(--text) 30%,transparent); border-radius:6px; background:var(--surface); }
-#zmw-view .zm-ws-check input:checked+i { border-color:var(--a1); background:var(--a1); box-shadow:inset 0 0 0 4px var(--surface); }
-#zmw-view .zm-ws-iface-main { display:grid; gap:11px; min-width:0; flex:1; }
-#zmw-view .zm-ws-iface-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
-#zmw-view .zm-ws-iface-head>b { font:700 15px/1.2 var(--mono); }
-#zmw-view .zm-ws-endpoint { display:grid; gap:3px; padding:9px 10px; border-radius:10px; background:color-mix(in srgb,var(--text) 4%,transparent); }
-#zmw-view .zm-ws-endpoint small,#zmw-view .zm-ws-stat small { color:var(--muted); font-size:10px; }
-#zmw-view .zm-ws-endpoint code { overflow-wrap:anywhere; color:var(--text); font:600 12px/1.4 var(--mono); }
-#zmw-view .zm-ws-stats { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
-#zmw-view .zm-ws-stat { display:grid; gap:3px; min-width:0; }
-#zmw-view .zm-ws-stat b { overflow-wrap:anywhere; font-size:11px; font-weight:650; }
-#zmw-view .zm-ws-empty { display:flex; flex-direction:column; align-items:flex-start; gap:8px; padding:22px; border:1px dashed color-mix(in srgb,var(--text) 18%,transparent); border-radius:14px; color:var(--text-2); }
-#zmw-view .zm-ws-empty>b { color:var(--text); font-size:14px; }
-#zmw-view .zm-ws-empty>span:not(.zm-ws-spinner) { color:var(--muted); font-size:12px; }
-#zmw-view .zm-ws-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:0; }
-#zmw-view .zm-ws-actions .cbi-button { display:inline-flex; align-items:center; gap:7px; }
-#zmw-view .zm-ws-note { padding:18px; }
-#zmw-view .zm-ws-note>p { max-width:900px; line-height:1.65; }
-#zmw-view .zm-ws-sources { display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; margin-top:12px; padding-top:13px; border-top:1px solid color-mix(in srgb,var(--text) 10%,transparent); font-size:12px; }
-#zmw-view .zm-ws-sources>span { color:var(--muted); }
-#zmw-view .zm-ws-sources a { color:var(--a1); text-decoration:none; font-weight:650; }
-#zmw-view .zm-ws-sources a:hover { text-decoration:underline; }
-#zmw-view .zm-ws-logcard { padding:18px; }
-#zmw-view .zm-ws-log { margin:12px 0 0; }
-#zmw-view .zm-ws-spinner { width:18px; height:18px; border:2px solid color-mix(in srgb,var(--a1) 25%,transparent); border-top-color:var(--a1); border-radius:50%; animation:zmws-spin .7s linear infinite; }
-@keyframes zmws-spin { to { transform:rotate(360deg); } }
-@media(max-width:600px) { #zmw-view .zm-ws-titleline { flex-direction:column; } #zmw-view .zm-ws-titleline .cbi-button { align-self:flex-start; } #zmw-view .zm-ws-toolbar,#zmw-view .zm-ws-note,#zmw-view .zm-ws-logcard { padding:14px; } #zmw-view .zm-ws-stats { grid-template-columns:1fr; } }
 ZM_INSTALLER_EOF
-cat > '/www/zm-webui.html'  << 'ZM_INSTALLER_EOF'
+cat > '/www/zm-webui.html' << 'ZM_INSTALLER_EOF'
 <!doctype html>
 <html lang="ru" data-theme="micro">
 <head>
