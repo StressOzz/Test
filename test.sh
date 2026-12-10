@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.125
+# Version: 5.126
 ZM_VERSION_EOF
 set -e
 
@@ -3433,6 +3433,17 @@ _hosts_block() {
 		ytpics) printf '%s\n' \
 			"#Youtube pictures" \
 			"142.251.147.6 i.ytimg.com" ;;
+		ytpicsplus) printf '%s\n' \
+			"#Youtube pictures +" \
+			"142.250.150.91 i.ytimg.com" \
+			"142.250.150.91 i1.ytimg.com" \
+			"142.250.150.91 i2.ytimg.com" \
+			"142.250.150.91 i3.ytimg.com" \
+			"142.250.150.91 i4.ytimg.com" \
+			"142.250.150.91 i9.ytimg.com" \
+			"142.250.150.91 s.ytimg.com" \
+			"142.250.150.91 yt3.ggpht.com" \
+			"142.250.150.91 yt4.ggpht.com" ;;
 		*) return 1 ;;
 	esac
 }
@@ -3446,7 +3457,7 @@ _hosts_drop_lines() {
 	rm -f "$tmp" "$list"
 }
 
-HOSTS_BLOCKS="nalog ntc instagram librusec ai_openai ai_claude ai_gemini ai_aistudio ai_grok ai_copilot ai_deepl ai_elevenlabs ai_windsurf ai_trae ai_manus ai_notion twitch telegram spotify spotifyext rutor rutracker scell roblox ytpics githubraw github tapeop finland"
+HOSTS_BLOCKS="nalog ntc instagram librusec ai_openai ai_claude ai_gemini ai_aistudio ai_grok ai_copilot ai_deepl ai_elevenlabs ai_windsurf ai_trae ai_manus ai_notion twitch telegram spotify spotifyext rutor rutracker scell roblox ytpics ytpicsplus githubraw github tapeop finland"
 _hosts_src() {
 	if grep -q '^### dns.malw.link: hosts file' "${1:-$HOSTS_FILE}" 2>/dev/null; then echo malw
 	elif grep -q '^### geohide.ru: hosts file' "${1:-$HOSTS_FILE}" 2>/dev/null; then
@@ -6567,9 +6578,14 @@ stl_present() { local p; p="$(command -v steer 2>/dev/null)" && [ -x "$p" ]; }
 stl_version() { steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'; }
 stl_v2() { _stl_ver_ok "$(stl_version)"; }
 _stl_mod_x() {
-	local d="$STL_PLUG/$1" b
+	local d="$STL_PLUG/$1" b s
 	[ -x "$STL_SBIN/steer-$1" ] && return 0
-	[ -s "$d/plugin.json" ] && return 0
+	if [ -s "$d/plugin.json" ]; then
+		s="$(_stl_t 15 steer plugin status "$1" --json 2>/dev/null)"
+		if printf '%s' "$s" | grep -q '"state"[[:space:]]*:[[:space:]]*"enabled"'; then return 0; fi
+		if printf '%s' "$s" | grep -q '"state"[[:space:]]*:'; then return 1; fi
+		return 0
+	fi
 	[ -e "$d/MANIFEST" ] && return 0
 	for b in "$d/bin"/*; do [ -e "$b" ] && return 0; done
 	return 1
@@ -22402,6 +22418,12 @@ hosts_toggle() {
 	content="$(_hosts_block "$block")" || { echo '{"error":"неизвестный блок"}'; return 1; }
 	_hosts_on_init
 	enabled="$(_hosts_block_status "$block")"
+	if [ "$enabled" != "true" ]; then
+		case "$block" in
+			ytpics) [ "$(_hosts_block_status ytpicsplus)" = "true" ] && hosts_toggle ytpicsplus >/dev/null ;;
+			ytpicsplus) [ "$(_hosts_block_status ytpics)" = "true" ] && hosts_toggle ytpics >/dev/null ;;
+		esac
+	fi
 	src="$(_hosts_src)"
 	mkdir -p "$JOBS_DIR"
 	printf '%s\n' "$content" | _hosts_hostnames > "$h"
@@ -57582,7 +57604,8 @@ var LABELS = {
 	rutracker: [ 'rutracker.org', 'Торренты' ],
 	scell: [ 'Supercell', 'Clash, Brawl Stars' ],
 	roblox: [ 'Картинки Roblox', 'tr.rbxcdn.com — аватары и превью' ],
-	ytpics: [ 'Картинки YouTube', 'i.ytimg.com — превью и миниатюры' ],
+	ytpics: [ 'Картинки YouTube', 'i.ytimg.com — основной адрес превью' ],
+	ytpicsplus: [ 'Картинки YouTube +', 'Расширенный набор адресов превью' ],
 	githubraw: [ 'GitHub Raw', 'githubusercontent.com' ],
 	github: [ 'GitHub', 'Код и релизы' ],
 	tapeop: [ 'tapeop.dev', 'Сайт' ],
@@ -57639,7 +57662,14 @@ return view.extend({
 			function tile(it) {
 				var l = LABELS[it.id] || [ it.id, '' ];
 				return zm.svcCard({ name: l[0], key: it.id, on: !!sel[it.id], title: l[1] ? l[0] + ' — ' + l[1] : l[0], click: function() {
-					edit(function(p) { if (p[it.id]) delete p[it.id]; else p[it.id] = true; });
+					edit(function(p) {
+						if (p[it.id]) delete p[it.id];
+						else {
+							if (it.id === 'ytpics') delete p.ytpicsplus;
+							if (it.id === 'ytpicsplus') delete p.ytpics;
+							p[it.id] = true;
+						}
+					});
 				} });
 			}
 			function aiGroup(ai) {
@@ -57692,6 +57722,7 @@ return view.extend({
 		function applyPick() {
 			var list = changes();
 			if (!list.length || busy) return;
+			list.sort(function(a, b) { return (!!pick[a] ? 1 : 0) - (!!pick[b] ? 1 : 0); });
 			if (list.some(function(id) { return !!pick[id]; })) {
 				return hostsRisk(false).then(function(ok) { if (ok) applyNow(list); return ok ? undefined : false; });
 			}
