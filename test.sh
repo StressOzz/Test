@@ -6,21 +6,25 @@ set -e
 
 ZM_INST_MODE="${1:-}"
 GREEN="\033[1;32m"; CYAN="\033[1;36m"; YELLOW="\033[1;33m"; MAGENTA="\033[1;35m"; NC="\033[0m"
+_zmi_free() { df -kP "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4; ok=1; exit } END { if (!ok) print 0 }'; }
 case "$ZM_INST_MODE" in
 	''|flash) ;;
 	ram|light|pc)
 		_zmi_e=""
-		[ "$(df -kP /tmp 2>/dev/null | awk 'NR == 2 { print $4 + 0 }')" -ge 12288 ] 2>/dev/null || _zmi_e="нужно хотя бы 12 МБ свободной оперативной памяти в /tmp"
+		[ "$(_zmi_free /tmp)" -ge 12288 ] 2>/dev/null || _zmi_e="нужно хотя бы 12 МБ свободной оперативной памяти в /tmp"
 		for _zmi_s in main zmweb; do [ "$(uci -q get "uhttpd.$_zmi_s.no_symlinks" 2>/dev/null)" = 1 ] && _zmi_e="веб-сервер uhttpd настроен не открывать файлы по ссылкам (no_symlinks) — из памяти панель не откроется"; done
 		[ "$ZM_INST_MODE" = light ] && { command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 || _zmi_e="на роутере нет tar или gzip — без них архив страниц не собрать"; }
 		if [ -n "$_zmi_e" ]; then echo -e "${YELLOW}Панель в оперативную память не поставить: $_zmi_e.${NC}"; echo -e "${YELLOW}Запустите установщик без «$ZM_INST_MODE» — панель встанет на флеш.${NC}"; exit 1; fi ;;
-	*) echo -e "${YELLOW}Не понял «$ZM_INST_MODE». Можно: flash — на флеш, light — в память с архивом на флеше, ram — в память до перезагрузки${NC}"; exit 1 ;;
+	*) echo -e "${YELLOW}Не понял «$ZM_INST_MODE». Можно: flash — на флеш, light — в память с архивом на флеше, ram — в память до перезагрузки, pc — режим ПК${NC}"; exit 1 ;;
 esac
 
 _zmi_say() { echo -e "${CYAN}==>${NC} $*"; }
 _zmi_ok() { echo -e "   ${GREEN}✓${NC} $*"; }
 _zmi_step() { echo -e "   → $*"; }
 _zmi_warn() { echo -e "   ${YELLOW}!${NC} $*"; }
+if ! command -v uci >/dev/null 2>&1 || { ! command -v apk >/dev/null 2>&1 && ! command -v opkg >/dev/null 2>&1; }; then
+    printf '%s\n' 'Нужны OpenWrt, uci и пакетный менеджер apk или opkg.' >&2; exit 1
+fi
 if command -v apk >/dev/null 2>&1; then PM="apk"; INSTALL="apk add"
 else PM="opkg"; INSTALL="opkg install"; fi
 _zmi_has() {
@@ -66,8 +70,9 @@ done
 _zmi_ok "Можно ставить"
 _zmi_say "Убираем файлы прежней версии панели"
 if [ -s /tmp/zapret-manager-luci/resolv.conf.zm-bak ]; then
-	if [ -e /tmp/resolv.conf ]; then cat /tmp/zapret-manager-luci/resolv.conf.zm-bak > /tmp/resolv.conf 2>/dev/null || true
-	else cat /tmp/zapret-manager-luci/resolv.conf.zm-bak > /etc/resolv.conf 2>/dev/null || true; fi
+	_zm_res=/etc/resolv.conf
+	[ ! -e /tmp/resolv.conf ] || _zm_res=/tmp/resolv.conf
+	cat /tmp/zapret-manager-luci/resolv.conf.zm-bak > "$_zm_res" || { _zmi_warn "Не удалось восстановить DNS; резервная копия сохранена"; exit 1; }
 fi
 rm -rf \
 	/tmp/zapret-manager-luci* \
@@ -80,7 +85,6 @@ _zmi_say "Записываем файлы панели"
 mkdir -p /opt/zapret-manager-luci
 chmod 0755 /opt/zapret-manager-luci
 _zm_old_ver="$(sed -n 's/^ZM_VERSION="\([0-9][0-9.]*\)"$/\1/p' /opt/zapret-manager-luci/backend.sh 2>/dev/null | head -n 1)"
-_zmi_free() { df -kP "$1" 2>/dev/null | awk 'NR == 2 { print $4 + 0; f = 1 } END { if (!f) print 0 }'; }
 _zmi_be=/opt/zapret-manager-luci/backend.sh
 _zmi_md=/opt/zapret-manager-luci/mod
 _zmi_st=/opt/zapret-manager-luci/stage.zm
@@ -2662,90 +2666,40 @@ _z2_luci_path() {
 }
 
 _z2_arch() { awk -F\' '/DISTRIB_ARCH/ {print $2}' /etc/openwrt_release 2>/dev/null; }
-_z2_arch_ok() { case "$(_z2_arch)" in aarch64_*) return 0 ;; esac; return 1; }
+_z2_arch_ok() { case "$(_z2_arch)" in *[!A-Za-z0-9_-]*|'') return 1 ;; *) return 0 ;; esac; }
+_z2_openwrt_major() { awk -F\' '/DISTRIB_RELEASE/ {split($2,a,"."); print a[1]; exit}' /etc/openwrt_release 2>/dev/null; }
+_z2_openwrt_ok() {
+	local major; major="$(_z2_openwrt_major)"
+	case "$major" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$major" -ge 25 ] && command -v apk >/dev/null 2>&1
+}
 
-Z2_REPO_OLD="https://packages.routerich.ru/24.10/mediatek/filogic/routerich/"
-Z2_REPO_NEW="https://packages.routerich.ru/25.12/mediatek/filogic/routerich/"
+Z2_GH_REPO="alex0310/zapret2-openwrt"
+Z2_BUILD="25.12.6"
 Z2_IDX_TTL=21600
 
-_z2_repo_url() { if [ "$PKG" = apk ]; then printf '%s\n' "$Z2_REPO_NEW"; else printf '%s\n' "$Z2_REPO_OLD"; fi; }
-
-_z2_idx_sane() {
-	[ -s "$1" ] || return 1
-	grep -qiE 'href="[^"]+\.(apk|ipk)"' "$1" 2>/dev/null || return 1
-	! grep -qiE '<title>[^<]*(40[0-9]|50[0-9]|not found|forbidden|error)' "$1" 2>/dev/null
+_z2_release_ver() {
+	local url tag
+	url="$(curl -Ls --connect-timeout 5 --max-time 15 -o /dev/null -w '%{url_effective}' "https://github.com/$Z2_GH_REPO/releases/latest" 2>/dev/null)"
+	tag="${url##*/tag/}"
+	tag="${tag#v}"
+	printf '%s' "$tag" | grep -qE '^[0-9]+(\.[0-9]+)+-r[0-9]+$' || return 1
+	printf '%s' "$tag"
 }
 
-_z2_index() {
-	local idx="$JOBS_DIR/z2.index" ts="$JOBS_DIR/z2.index.ts" now age=999999999
-	local any="$ZM_FETCH_ANY" rc=1
-	mkdir -p "$JOBS_DIR" 2>/dev/null
-	now="$(date +%s)"
-	[ -s "$ts" ] && age=$(( now - $(sed -n '1p' "$ts" 2>/dev/null || echo 0) ))
-	if [ -s "$idx" ] && [ "$age" -lt "$Z2_IDX_TTL" ] 2>/dev/null; then cat "$idx"; return 0; fi
-	ZM_FETCH_ANY=1
-	_zm_fetch "$(_z2_repo_url)" "$idx.zm" 20 && _z2_idx_sane "$idx.zm" && rc=0
-	ZM_FETCH_ANY="$any"
-	if [ "$rc" = 0 ]; then
-		mv -f "$idx.zm" "$idx" && printf '%s\n' "$now" > "$ts"
-		cat "$idx"; return 0
-	fi
-	rm -f "$idx.zm" 2>/dev/null
-	[ -s "$idx" ] && { cat "$idx"; return 0; }
-	return 1
-}
-
-_z2_name_ver() {
-	local n="$1" f="$2" k="$3" v
-	case "$k" in
-		apk) v="${n#"$f"-}"; v="${v%.apk}" ;;
-		*)   v="${n#"$f"_}"; v="${v%%_*}" ;;
+_z2_asset_name() {
+	local ver="$1" arch="$2"
+	case "$arch" in
+		mipsel_24kc) printf 'zapret2-openwrt-%s-%s-apk.zip' "$ver" "$Z2_BUILD" ;;
+		*) printf 'zapret2-openwrt-%s-%s-%s-apk.zip' "$ver" "$arch" "$Z2_BUILD" ;;
 	esac
-	[ -n "$v" ] && printf '%s' "$v"
-}
-
-_z2_idx_pick() {
-	local f="$1" k="$2" all n v max="" best=""
-	case "$k" in
-		apk) all="$(sed -n "s/.*href=\"\($f-[0-9][^\"]*\.apk\)\".*/\1/p")" ;;
-		*)   all="$(sed -n "s/.*href=\"\($f_[0-9][^\"]*\.ipk\)\".*/\1/p")" ;;
-	esac
-	[ -n "$all" ] || return 0
-	while IFS= read -r n; do
-		[ -n "$n" ] || continue
-		v="$(_z2_name_ver "$n" "$f" "$k")"
-		[ -n "$v" ] || continue
-		if [ -z "$max" ] || _z2_newer "$max" "$v"; then max="$v"; best="$n"; fi
-	done <<ZMEOF
-$all
-ZMEOF
-	[ -n "$best" ] && printf '%s' "$best"
-	return 0
-}
-
-_z2_idx_ver() {
-	local f="$1" k n
-	case "$PKG" in apk) k=apk ;; *) k=ipk ;; esac
-	n="$(_z2_index 2>/dev/null | _z2_idx_pick "$f" "$k")"
-	[ -n "$n" ] && _z2_name_ver "$n" "$f" "$k"
-	return 0
-}
-
-_z2_vnum() {
-	printf '%s' "$1" | sed 's/^[[:space:]]*[vV]//' | awk -F'-r' '{
-		v = $1; r = ($2 == "" ? 0 : $2 + 0)
-		gsub(/[^0-9.]/, ".", v); gsub(/\.+/, ".", v)
-		sub(/^\./, "", v); sub(/\.$/, "", v)
-		if (v == "") v = "0"
-		print v "." r
-	}'
 }
 
 _z2_newer() {
-	awk -v a="$(_z2_vnum "$1")" -v b="$(_z2_vnum "$2")" 'BEGIN {
-		if (a == "" || b == "") exit 1
-		n = split(a, x, "."); m = split(b, y, "."); k = n > m ? n : m
-		for (i = 1; i <= k; i++) {
+	awk -v a="$1" -v b="$2" 'BEGIN {
+		gsub(/^v/, "", a); gsub(/^v/, "", b)
+		split(a, x, /[-.r]/); split(b, y, /[-.r]/)
+		for (i = 1; i <= 5; i++) {
 			if ((x[i] + 0) < (y[i] + 0)) exit 0
 			if ((x[i] + 0) > (y[i] + 0)) exit 1
 		}
@@ -2758,7 +2712,7 @@ _z2_latest_cache() { [ -s "$ZM_STATE_DIR/z2.latest" ] && sed -n '1p' "$ZM_STATE_
 
 _z2_latest() {
 	local c="$ZM_STATE_DIR/z2.latest" v
-	v="$(_z2_idx_ver zapret2)"
+	v="$(_z2_release_ver)"
 	if [ -n "$v" ]; then
 		mkdir -p "$ZM_STATE_DIR" 2>/dev/null
 		printf '%s\n' "$v" > "$c.zm" 2>/dev/null && mv -f "$c.zm" "$c" 2>/dev/null
@@ -6830,7 +6784,10 @@ BEGIN {
 				else if (cl == "остановлен") cl = "сервисы остановлены"
 				else if (cl == "идёт через обход") cl = "сервисы идут через обход блокировок"
 			}
-			if (rest ~ /^узел перестал отвечать/) {
+			if (v == "warn" && rest ~ / — группа .+ работает через /) {
+				# Steer 2.4.10: сохранить рабочий маршрут группы и причину от ядра.
+				sub(/^узел перестал отвечать/, "узел не отвечает", rest)
+			} else if (rest ~ /^узел перестал отвечать/) {
 				rest = "узел не отвечает"
 				r = y; sub(/; выход вернётся сам, когда узел ответит$/, "", r); sub(/ \(проверьте path и host\)$/, "", r)
 				if (r == "узел не отвечает") r = ""
@@ -21068,59 +21025,63 @@ _z2_fetch_missing() {
 }
 
 _do_install_zapret2_core() {
-	local arch boot=1 upd=0
+	local arch boot=1 upd=0 ver asset url tmp key_url key_path
 	[ -f /etc/init.d/zapret2 ] && upd=1
 	[ -x /etc/init.d/zapret2 ] && ! _zm_boot zapret2 && boot=0
 	arch="$(_z2_arch)"
 	if ! _z2_arch_ok; then
-		echo "ОШИБКА: Zapret2 работает только на 64-битных ARM-роутерах (aarch64), у этого роутера — ${arch:-архитектура не определена}"
+		echo "ОШИБКА: не удалось определить корректную архитектуру OpenWrt: ${arch:-не определена}"
+		return 1
+	fi
+	if ! _z2_openwrt_ok; then
+		echo "ОШИБКА: установщик Zapret2 из alex0310 поддерживает только OpenWrt 25+ с пакетным менеджером APK (обнаружена версия $(awk -F\\' '/DISTRIB_RELEASE/ {print $2}' /etc/openwrt_release 2>/dev/null), менеджер $PKG)"
 		return 1
 	fi
 	if [ -f /etc/init.d/zapret ] && [ ! -f "$EXPERT_MODE_FILE" ]; then
 		echo "ОШИБКА: установлен основной Zapret, он несовместим с Zapret2 — сначала удалите Zapret"
 		return 1
 	fi
-	_ensure_deps
+	_ensure_deps || { echo "ОШИБКА: не удалось установить зависимости"; return 1; }
 
-	local base_url raz
-	if [ "$PKG" = "apk" ]; then
-		base_url="https://packages.routerich.ru/25.12/mediatek/filogic/routerich/"; raz="apk"
-	else
-		base_url="https://packages.routerich.ru/24.10/mediatek/filogic/routerich/"; raz="ipk"
-	fi
+	ver="$(_z2_release_ver)"
+	[ -n "$ver" ] || { echo "ОШИБКА: не удалось определить последнюю версию Zapret2 на GitHub"; return 1; }
+	asset="$(_z2_asset_name "$ver" "$arch")"
+	url="https://github.com/$Z2_GH_REPO/releases/download/v$ver/$asset"
+	tmp="$JOBS_DIR/install_z2_tmp"; rm -rf "$tmp"; mkdir -p "$tmp" || return 1
+	cd "$tmp" || return 1
 
-	local tmp="$JOBS_DIR/install_z2_tmp"; rm -rf "$tmp"; mkdir -p "$tmp"; cd "$tmp" || return 1
+	echo "==> OpenWrt $(_z2_openwrt_major)+, архитектура $arch, версия Zapret2 $ver"
+	echo "==> Скачиваем пакет $asset"
+	_zm_get "$url" "$asset" "$asset" 180 || { echo "ОШИБКА скачивания архива: $ZM_FETCH_ERR"; return 1; }
+	_zm_zip_ok "$asset" || { echo "ОШИБКА: ZIP-архив повреждён или не является архивом"; return 1; }
+	unzip -oq "$asset" -d "$tmp/packages" || { echo "ОШИБКА: не удалось распаковать архив"; return 1; }
+	set -- "$tmp/packages"/*.apk
+	[ -f "$1" ] || { echo "ОШИБКА: в архиве не найдены APK-пакеты"; return 1; }
+	local pkg_count=0 f
+	for f do
+		[ -f "$f" ] || continue
+		case "${f##*/}" in zapret2-*.apk|luci-app-zapret2-*.apk) ;; *) echo "ОШИБКА: неожиданный APK в архиве: ${f##*/}"; return 1 ;; esac
+		pkg_count=$((pkg_count + 1))
+	done
+	[ "$pkg_count" -ge 1 ] || { echo "ОШИБКА: в архиве нет устанавливаемых пакетов"; return 1; }
 
-	echo "==> Ищем актуальный пакет Zapret2 в $base_url"
-	ZM_FETCH_ANY=1
-	_zm_fetch "$base_url" index.html 15 || { ZM_FETCH_ANY=""; echo "ОШИБКА: не удалось получить список пакетов — $ZM_FETCH_ERR"; return 1; }
-	ZM_FETCH_ANY=""
-
-	local main_file luci_file
-	if [ "$PKG" = "apk" ]; then
-		main_file=$(_z2_idx_pick zapret2 apk < index.html)
-		luci_file=$(_z2_idx_pick luci-app-zapret2 apk < index.html)
-	else
-		main_file=$(_z2_idx_pick zapret2 ipk < index.html)
-		luci_file=$(_z2_idx_pick luci-app-zapret2 ipk < index.html)
-	fi
-	[ -z "$main_file" ] && { echo "ОШИБКА: пакет zapret2 не найден в репозитории"; return 1; }
-
-	echo "==> Скачиваем $main_file"
-	_zm_get "${base_url}${main_file}" "$main_file" "" 60 || { echo "ОШИБКА скачивания $main_file"; return 1; }
-	if [ -n "$luci_file" ]; then
-		echo "==> Скачиваем $luci_file"
-		_zm_get "${base_url}${luci_file}" "$luci_file" "" 60
+	key_path="/etc/apk/keys/zapret2-apk-key.pem"
+	if [ ! -s "$key_path" ]; then
+		key_url="https://github.com/$Z2_GH_REPO/releases/download/v$ver/zapret2-apk-key.pem"
+		echo "==> Скачиваем ключ подписи APK"
+		_zm_get "$key_url" "$tmp/zapret2-apk-key.pem" "ключ подписи APK" 60 || { echo "ОШИБКА: не удалось скачать ключ подписи"; return 1; }
+		mkdir -p "${key_path%/*}" || return 1
+		install -m 0644 "$tmp/zapret2-apk-key.pem" "$key_path" || { echo "ОШИБКА: не удалось установить ключ подписи APK"; return 1; }
 	fi
 
 	[ "$upd" = 1 ] && _z2_keep_save
-
-	echo "==> Обновляем список пакетов"
+	echo "==> Устанавливаем подписанные пакеты APK"
 	$UPDATE
-
-	echo "==> Устанавливаем"
-	_zm_arch_accept aarch64_cortex-a53
-	$INSTALL ./*."$raz" || { _z2_keep_restore >/dev/null; echo "ОШИБКА установки"; return 1; }
+	local saved_pkg_add="$PKG_ADD" install_rc
+	PKG_ADD="apk add"
+	$INSTALL "$tmp"/packages/*.apk; install_rc=$?
+	PKG_ADD="$saved_pkg_add"
+	[ "$install_rc" = 0 ] || { _z2_keep_restore >/dev/null; echo "ОШИБКА установки Zapret2"; return 1; }
 	_nochange_restore zapret2
 	[ "$upd" = 1 ] && _z2_keep_restore
 
@@ -21581,8 +21542,8 @@ zapret2_action() {
 			if [ ! -f /etc/init.d/zapret2 ] && [ -f /etc/init.d/zapret ] && [ ! -f "$EXPERT_MODE_FILE" ]; then
 				echo '{"error":"Стоит Zapret — он несовместим с Zapret2. Чтобы поставить Zapret2, удалите Zapret."}'; return 1
 			fi
-			if ! _z2_arch_ok; then
-				printf '{"error":"%s"}\n' "$(esc "Zapret2 работает только на 64-битных ARM-роутерах (aarch64), у этого роутера — $(_z2_arch)")"; return 1
+			if ! _z2_arch_ok || ! _z2_openwrt_ok; then
+				printf '{"error":"%s"}\n' "$(esc "Zapret2 из alex0310 требует OpenWrt 25+ с APK; обнаружены OpenWrt $(awk -F\\' '/DISTRIB_RELEASE/ {print $2}' /etc/openwrt_release 2>/dev/null), архитектура $(_z2_arch), менеджер $PKG")"; return 1
 			fi
 			job_start install_zapret2 do_install_zapret2 ;;
 		remove)         job_start remove_zapret2  do_remove_zapret2 ;;
@@ -30554,29 +30515,29 @@ _doh_host_ips() {
 _doh_wire() {
 	[ -s "$1" ] || { echo bad; return; }
 	if ! command -v hexdump >/dev/null 2>&1 && ! command -v od >/dev/null 2>&1; then
-		[ "$(wc -c < "$1")" -ge 12 ] && echo ok || echo bad
+		echo bad
 		return
 	fi
-	{ hexdump -v -e '1/1 "%02x "' "$1" 2>/dev/null || od -An -v -tx1 "$1" 2>/dev/null; } | awk -v ID="$2" -v NX="$3" '
+	{ hexdump -v -e '1/1 "%02x "' "$1" 2>/dev/null || od -An -v -tx1 "$1" 2>/dev/null; } | awk -v ID="$2" -v NX="$3" -v Q="${4:-example.com.}" '
 		function hx(s) { return (index(H, substr(s, 1, 1)) - 1) * 16 + index(H, substr(s, 2, 1)) - 1 }
-		function nm(p,   l) { while (p <= n) { l = b[p]; if (l == 0) return p + 1; if (l >= 192) return p + 2; p += l + 1 } return n + 1 }
+		function nm(p,   l,ptr) { while (p <= n) { l=b[p++]; if (!l) return p; if (l>=192) { ptr=(l-192)*256+b[p]+1; return (p<=n && ptr>=13 && ptr<p-1) ? p+1 : 0 }; if (l>63) return 0; p+=l }; return 0 }
 		BEGIN { H = "0123456789abcdef" }
-		{ for (i = 1; i <= NF; i++) b[++n] = hx(tolower($i)) }
+		{ for (i=1; i<=NF; i++) b[++n]=hx(tolower($i)) }
 		END {
-			if (n < 12 || b[1] * 256 + b[2] != ID || b[3] < 128) { print "bad"; exit }
-			rc = b[4] % 16; qd = b[5] * 256 + b[6]; an = b[7] * 256 + b[8]
-			if (NX) { print (rc == 0 || rc == 3) ? "ok" : "rcode"; exit }
-			if (rc != 0) { print "rcode"; exit }
-			if (an == 0) { print "empty"; exit }
-			p = 13
-			for (i = 0; i < qd; i++) p = nm(p) + 4
-			a = 0; z = 0
-			for (i = 0; i < an && p + 10 <= n; i++) {
-				p = nm(p); t = b[p] * 256 + b[p + 1]; l = b[p + 8] * 256 + b[p + 9]; p += 10
-				if (t == 1 && l == 4) { a++; if (b[p] == 0 || b[p] == 127) z++ }
-				p += l
+			if (n<17 || b[1]*256+b[2]!=ID || int(b[3]/8)!=16 || int(b[3]/2)%2 || b[5]!=0 || b[6]!=1) { print "bad"; exit }
+			p=13; name=""
+			while (p<=n && (l=b[p++])!=0) {
+				if (l>63 || p+l-1>n) { print "bad"; exit }
+				for (i=0;i<l;i++) name=name sprintf("%c",b[p++]); name=name "."
 			}
-			print (a && a == z) ? "sink" : "ok"
+			if (tolower(name)!=Q || p+3>n || b[p]!=0 || b[p+1]!=1 || b[p+2]!=0 || b[p+3]!=1) { print "bad"; exit }; p+=4
+			rc=b[4]%16; an=b[7]*256+b[8]; total=an+b[9]*256+b[10]+b[11]*256+b[12]
+			for (i=0;i<total;i++) {
+				p=nm(p); if (!p || p+9>n) { print "bad"; exit }; t=b[p]*256+b[p+1]; cl=b[p+2]*256+b[p+3]; l=b[p+8]*256+b[p+9]; p+=10
+				if (p+l-1>n || (t==1 && cl==1 && l!=4)) { print "bad"; exit }
+				if (i<an && t==1 && cl==1) { a++; if (b[p]==0 || b[p]==127) z++ }; p+=l
+			}
+			if (p!=n+1) print "bad"; else if (NX && rc==3) print "ok"; else if (rc) print "rcode"; else if (NX) print "ok"; else if (!a) print "empty"; else print (a==z) ? "sink" : "ok"
 		}'
 }
 
@@ -30603,7 +30564,7 @@ _doh_pos() { awk -v t="$1" 'BEGIN { gsub(/,/, ".", t); print (t + 0 > 0) ? 1 : 0
 _doh_ms() { awk -v t="$1" 'BEGIN { gsub(/,/, ".", t); v = t * 1000; if (v < 1) v = 1; printf "%d", v + 0.5 }'; }
 
 _doh_probe() {
-	local url="$1" t="${3:-/tmp/zm-doh.$$}" rest hp host port ips ip res w rc l1 l2 r="" best="" k n=0 lab
+	local url="$1" t="${3:-/tmp/zm-doh.$$}" rest hp host port ips ip res w rc l1 l2 r="" best="" k="" n=0 lab
 	local code1 tc1 ta1 tt1 ct1 ec1 code2 tt2 ct2 ec2 W='%{http_code}|%{time_connect}|%{time_appconnect}|%{time_total}|%{content_type}|%{exitcode}\n'
 	rest="${url#*://}"; hp="${rest%%/*}"
 	case "$hp" in
@@ -30637,20 +30598,22 @@ EOF
 		if [ -z "$l1" ] || [ "${code1:-000}" = 000 ]; then
 			[ "$ec1" = 0 ] && ec1="$rc"
 			r="$(_doh_fail_of "$ec1" "$(_doh_pos "$tc1")" "$(_doh_pos "$ta1")")"
+		elif [ "$ec1" != 0 ]; then r="$(_doh_fail_of "$ec1" 1 1)"
 		elif [ "$code1" != 200 ]; then r="http_$code1"
 		else
-			case "$(printf '%s' "$ct1" | tr 'A-Z' 'a-z')" in *application/dns-message*) r="$(_doh_wire "$t.b1" 11111 1)" ;; *) r=bad ;; esac
+			case "$(printf '%s' "${ct1%%;*}" | tr 'A-Z' 'a-z' | sed 's/[[:space:]]*$//')" in application/dns-message) r="$(_doh_wire "$t.b1" 11111 1 "zm$lab.example.com.")" ;; *) r=bad ;; esac
 			if [ "$r" = ok ]; then
 				case "$ec2" in ''|*[!0-9]*) ec2="$rc" ;; esac
 				if [ -z "$l2" ] || [ "${code2:-000}" = 000 ]; then r="$(_doh_fail_of "${ec2:-28}" 1 1)"
+				elif [ "$ec2" != 0 ]; then r="$(_doh_fail_of "$ec2" 1 1)"
 				elif [ "$code2" != 200 ]; then r="http_$code2"
 				else
-					case "$(printf '%s' "$ct2" | tr 'A-Z' 'a-z')" in *application/dns-message*) r="$(_doh_wire "$t.b2" 4660)" ;; *) r=bad ;; esac
+					case "$(printf '%s' "${ct2%%;*}" | tr 'A-Z' 'a-z' | sed 's/[[:space:]]*$//')" in application/dns-message) r="$(_doh_wire "$t.b2" 4660)" ;; *) r=bad ;; esac
 				fi
 			fi
 			[ "$r" = ok ] && { best="ok $(_doh_ms "$tt2") $(_doh_ms "$ta1") $ip"; break; }
 		fi
-		[ -z "$k" ] || [ "$(_doh_rank "$r")" -gt "$(_doh_rank "$k")" ] && k="$r"
+		if [ -z "$k" ] || [ "$(_doh_rank "$r")" -gt "$(_doh_rank "$k")" ]; then k="$r"; fi
 	done
 	rm -f "$t.q1" "$t.q2" "$t.b1" "$t.b2"
 	[ -n "$best" ] && { echo "$best"; return 0; }
@@ -32774,6 +32737,14 @@ _st_install_awg() {
 
 _st_warp_field() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$ST_WARP_CONF" | head -n1; }
 
+_st_warp_jc() {
+	awk -v def="$MIXOMO_AWG_JC" '
+		{ sub(/[#;].*$/, ""); gsub(/[[:space:]]/, ""); l=tolower($0) }
+		l ~ /^\[/ { iface=(l=="[interface]"); next }
+		iface && l ~ /^jc=[0-9]+$/ { v=substr(l,4) }
+		END { print length(v) ? v : def }' "$ST_WARP_CONF"
+}
+
 _st_warp_conf_write() {
 	mkdir -p "$ST_DIR"
 	printf '%s\n' \
@@ -32807,7 +32778,7 @@ _st_warp_iface_write() {
 	uci set "network.$ST_WARP_IF.private_key=$priv"
 	uci add_list "network.$ST_WARP_IF.addresses=$addr"
 	uci set "network.$ST_WARP_IF.mtu=1280"
-	uci set "network.$ST_WARP_IF.awg_jc=$MIXOMO_AWG_JC"
+	uci set "network.$ST_WARP_IF.awg_jc=$(_st_warp_jc)"
 	uci set "network.$ST_WARP_IF.awg_jmin=$MIXOMO_AWG_JMIN"
 	uci set "network.$ST_WARP_IF.awg_jmax=$MIXOMO_AWG_JMAX"
 	uci set "network.$ST_WARP_IF.awg_s1=$MIXOMO_AWG_S1"
@@ -32933,7 +32904,7 @@ _st_warp_pre1() {
 	ip addr add "$addr" dev "$dev" >/dev/null 2>&1
 	ip link set "$dev" up >/dev/null 2>&1
 	( umask 077; printf '%s\n' "[Interface]" "PrivateKey = $key" \
-		"Jc = $MIXOMO_AWG_JC" "Jmin = $MIXOMO_AWG_JMIN" "Jmax = $MIXOMO_AWG_JMAX" "S1 = $MIXOMO_AWG_S1" "S2 = $MIXOMO_AWG_S2" \
+		"Jc = $(_st_warp_jc)" "Jmin = $MIXOMO_AWG_JMIN" "Jmax = $MIXOMO_AWG_JMAX" "S1 = $MIXOMO_AWG_S1" "S2 = $MIXOMO_AWG_S2" \
 		"H1 = $MIXOMO_AWG_H1" "H2 = $MIXOMO_AWG_H2" "H3 = $MIXOMO_AWG_H3" "H4 = $MIXOMO_AWG_H4" ${i1:+"I1 = $i1"} "" \
 		"[Peer]" "PublicKey = $AWG_WARP_PEER" "AllowedIPs = 0.0.0.0/0" "Endpoint = $ep" "PersistentKeepalive = 5" > "$conf" )
 	if ! awg setconf "$dev" "$conf" >/dev/null 2>&1; then
@@ -39874,7 +39845,7 @@ $(_i1_sip)"
 }
 
 _awg_iface_opts() {
-	awk -v JC="$MIXOMO_AWG_JC" 'function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+	awk 'function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
 		{ l = $0; sub(/[#;].*$/, "", l); l = trim(l); if (l == "") next
 		  if (l ~ /^\[.*\]$/) { sec = tolower(trim(substr(l, 2, length(l) - 2))); next }
 		  if (sec != "interface") next
@@ -39884,7 +39855,6 @@ _awg_iface_opts() {
 		  n = ""
 		  for (i = 1; i <= length(k); i++) { c = substr(k, i, 1); if (c ~ /[A-Z]/ && i > 1 && substr(k, i - 1, 1) ~ /[a-z0-9]/) n = n "_"; n = n tolower(c) }
 		  gsub(/[^a-z0-9_]/, "", n); if (n == "") next
-		  if (n == "jc") { print "awg_jc", JC; next }
 		  if (n ~ /^(random_trailers|disable_cookies)$/) { lv = tolower(v); v = (lv == "on" || lv == "true" || lv == "yes" || lv == "1") ? 1 : 0 }
 		  print "awg_" n, v }' "$1"
 }
@@ -39899,7 +39869,6 @@ _awg_uci_conf() {
 	for o in $(uci -q show "network.$1" | sed -n "s/^network\.$1\.\(awg_[a-z0-9_]*\)=.*/\1/p"); do
 		v="$(uci -q get "network.$1.$o")"
 		[ -n "$v" ] || continue
-		if [ "$o" = awg_jc ]; then v="$MIXOMO_AWG_JC"; fi
 		case "$o" in awg_random_trailers|awg_disable_cookies) [ "$v" = 1 ] && v=on || v=off ;; esac
 		echo "$(echo "${o#awg_}" | awk -F_ '{ for (i = 1; i <= NF; i++) printf "%s%s", toupper(substr($i, 1, 1)), substr($i, 2) }') = $v"
 	done
@@ -42641,7 +42610,12 @@ chmod 0644 "$_zmi_st"/mod/*.sh
 _zmi_swap() {
 	rm -rf "$_zmi_md.old"
 	if [ -d "$_zmi_md" ]; then mv -f "$_zmi_md" "$_zmi_md.old"; fi
-	mv -f "$1" "$_zmi_md" && mv -f "$2" "$_zmi_be"
+	if mv -f "$1" "$_zmi_md"; then
+		mv -f "$2" "$_zmi_be" && return 0
+		rm -rf "$_zmi_md"
+	fi
+	[ ! -d "$_zmi_md.old" ] || mv -f "$_zmi_md.old" "$_zmi_md"
+	return 1
 }
 if [ "$_zmi_st" = /opt/zapret-manager-luci/stage.zm ]; then
 	_zmi_swap "$_zmi_st/mod" "$_zmi_st/backend.sh"
@@ -42651,16 +42625,8 @@ else
 		_zmi_swap "$_zmi_md.zm" "$_zmi_be.zm-new"
 	else
 		rm -rf "$_zmi_md.zm" "$_zmi_be.zm-new"
-		_zmi_step "На флеше мало места ($(_zmi_free /opt/zapret-manager-luci) КБ) — заменяем основные файлы панели на месте"
-		_zm_n=0
-		while pgrep -f '/opt/zapret-manager-luci/backend[.]sh' >/dev/null 2>&1 && [ "$_zm_n" -lt 15 ]; do sleep 1; _zm_n=$((_zm_n + 1)); done
-		rm -rf "$_zmi_be" "$_zmi_md" "$_zmi_md.old"
-		if ! cp -R "$_zmi_st/mod" "$_zmi_md" 2>/dev/null || ! cp "$_zmi_st/backend.sh" "$_zmi_be" 2>/dev/null; then
-			rm -rf "$_zmi_be" "$_zmi_md" "$_zmi_st"
-			echo -e "${YELLOW}Не хватило места на флеше, чтобы записать панель (свободно $(_zmi_free /opt/zapret-manager-luci) КБ).${NC}"
-			echo -e "${YELLOW}Освободите место — например, удалите ненужные пакеты — и запустите установку ещё раз. Настройки панели сохранены.${NC}"
-			exit 1
-		fi
+		_zmi_warn "Не удалось подготовить новую версию. Проверьте место и права записи; прежние модули не удалены."
+		exit 1
 	fi
 fi
 rm -rf "$_zmi_st" "$_zmi_md.old"
@@ -47030,10 +46996,11 @@ zm_bk_down() {
 	[ -f "$f" ] || { echo '{"error":"копия не найдена"}'; return; }
 	case "$off" in ''|*[!0-9]*) off=0 ;; esac
 	sz="$(wc -c < "$f" | tr -d ' ')"
+	off="$(printf '%s' "$off" | sed 's/^0*//')"; off=${off:-0}
 	if command -v ucode >/dev/null 2>&1 && [ -f "$ZM_BK_UC" ]; then
 		printf '{"size":%s,"off":%s,"data":"%s"}\n' "$sz" "$off" "$(ucode "$ZM_BK_UC" enc "$f" "$off" 196608)"
 	elif command -v base64 >/dev/null 2>&1; then
-		printf '{"size":%s,"off":%s,"data":"%s"}\n' "$sz" "$off" "$(dd if="$f" bs=4096 skip=$((off / 4096)) count=48 2>/dev/null | base64 | tr -d '\n')"
+		printf '{"size":%s,"off":%s,"data":"%s"}\n' "$sz" "$off" "$(dd if="$f" bs=4096 skip=$((off / 4096)) count=49 2>/dev/null | tail -c +$((off % 4096 + 1)) | head -c 196608 | base64 | tr -d '\n')"
 	else
 		echo '{"error":"на роутере нет ucode и base64 — скачать файл не получится"}'
 	fi
@@ -76260,9 +76227,9 @@ chmod 0644 /www/luci-static/resources/zapret-manager/build.txt 2>/dev/null || tr
 
 ZM_RPC_WANT="$(grep -c 'json_add_object' /usr/libexec/rpcd/zapret-manager 2>/dev/null || true)"
 _zm_rpcd_ready() {
-	ubus -t 5 list zapret-manager >/dev/null 2>&1 || return 1
-	_zm_have="$(ubus -v list zapret-manager 2>/dev/null | grep -c '^[[:space:]]*"' || true)"
-	[ "$_zm_have" = "$ZM_RPC_WANT" ] || [ "$_zm_have" = 0 ]
+	[ "${ZM_RPC_WANT:-0}" -gt 0 ] || return 1
+	_zm_have="$(ubus -t 5 -v list zapret-manager 2>/dev/null | grep -c '^[[:space:]]*"' || true)"
+	[ "$_zm_have" = "$ZM_RPC_WANT" ]
 }
 _zm_rpcd_wait() {
 	_zm_i=0
@@ -80255,15 +80222,16 @@ function showLogin(note, noteKind) {
 	if (loginEl) return;
 	var user = E('input', { 'type': 'text', 'name': 'username', 'autocomplete': 'username', 'autocapitalize': 'off', 'spellcheck': 'false', 'value': sget(K_USER) || 'root', 'required': '' });
 	var pass = E('input', { 'type': 'password', 'name': 'password', 'autocomplete': 'current-password', 'placeholder': '••••••••' });
-	var eye = E('button', { 'type': 'button', 'class': 'zmw-eye', 'tabindex': '-1', 'aria-label': 'Показать пароль' }, [ icon('eye') ]);
+	var eye = E('button', { 'type': 'button', 'class': 'zmw-eye', 'aria-label': 'Показать пароль' }, [ icon('eye') ]);
 	eye.addEventListener('click', function () {
 		var show = pass.type === 'password';
 		pass.type = show ? 'text' : 'password';
+		eye.setAttribute('aria-label', show ? 'Скрыть пароль' : 'Показать пароль');
 		eye.innerHTML = ''; eye.appendChild(icon(show ? 'eyeOff' : 'eye'));
 		pass.focus();
 	});
 	var remember = E('input', { 'type': 'checkbox', 'checked': '' });
-	var errEl = E('div', { 'class': 'zmw-login-msg' + (note ? ' zmw-show zmw-' + (noteKind || 'info') : '') }, [ note || '' ]);
+	var errEl = E('div', { 'role': 'status', 'aria-live': 'polite', 'class': 'zmw-login-msg' + (note ? ' zmw-show zmw-' + (noteKind || 'info') : '') }, [ note || '' ]);
 	var btn = E('button', { 'type': 'submit', 'class': 'zmw-btn-primary' }, [ E('span', {}, [ 'Войти' ]), icon('arrow') ]);
 
 	var mxRain = E('canvas', { 'class': 'zmw-mx-rain', 'aria-hidden': 'true' });
@@ -80304,6 +80272,7 @@ function showLogin(note, noteKind) {
 			if (acl && !acl['zapret-manager'] && !acl['*']) { fail('У пользователя нет доступа к Zapret Manager'); return; }
 			return ubus('zapret-manager', 'status', {}, s).then(function (st) {
 				if (st[0] === 3 || st[0] === 4) { fail('rpcd-плагин zapret-manager не найден — переустановите панель'); return; }
+				if (st[0] !== 0) { fail('Не удалось подтвердить доступ к панели (ubus: ' + st[0] + ')'); return; }
 				sid = s;
 				L.env.sessionid = s;
 				sset(K_SID, s, remember.checked);
