@@ -6567,9 +6567,14 @@ stl_present() { local p; p="$(command -v steer 2>/dev/null)" && [ -x "$p" ]; }
 stl_version() { steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'; }
 stl_v2() { _stl_ver_ok "$(stl_version)"; }
 _stl_mod_x() {
-	local d="$STL_PLUG/$1" b
+	local d="$STL_PLUG/$1" b s
 	[ -x "$STL_SBIN/steer-$1" ] && return 0
-	[ -s "$d/plugin.json" ] && return 0
+	if [ -s "$d/plugin.json" ]; then
+		s="$(_stl_t 15 steer plugin status "$1" --json 2>/dev/null)"
+		if printf '%s' "$s" | grep -q '"state"[[:space:]]*:[[:space:]]*"enabled"'; then return 0; fi
+		if printf '%s' "$s" | grep -q '"state"[[:space:]]*:'; then return 1; fi
+		return 0
+	fi
 	[ -e "$d/MANIFEST" ] && return 0
 	for b in "$d/bin"/*; do [ -e "$b" ] && return 0; done
 	return 1
@@ -25363,7 +25368,7 @@ fs2_replace() {
 	local f out map need role_map body bl sec role lname lp n skipn total rc tcp udp gmf
 	local drop missing_bl missing_lua p h meta en cur vsec blst res_json
 	local badded=0 benabled=0 bdl=0 bskip=0 fixed=0 ladded=0
-	local dmap dxmap imap dline df hsh ips ipf domn ipn lsec dkeep ulw ulm ipskip fpnow
+	local dmap dxmap imap dline df hsh ips ipf domn ipn lsec dkeep ulw ulm fpnow
 	_fs2_job_reset
 	_fs2_log 3 "==> Ставим стратегию Flowseal: $path"
 	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
@@ -25699,11 +25704,6 @@ E
 	if [ -s "$gmf" ]; then
 		_fs2_log 76 "   ✓ игровой фильтр по портам: $(tr '\n' ' ' < "$gmf" | sed 's/ $//')"
 	fi
-	# Блоки без места на ipset — свойство готового конфига, а не выполненное действие:
-	# в шагах не печатаем, отдаём в блок итога отдельной строкой.
-	ipskip=""
-	[ -s "$ipsf" ] && ipskip="$(tr '\n' ' ' < "$ipsf" | sed 's/ $//')"
-
 	while IFS= read -r vsec; do
 		[ -n "$vsec" ] || continue
 		meta="$(_fs2_blob_meta "$vsec")"
@@ -25775,12 +25775,12 @@ E
 	printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
 		"$path" "$(_fs2_short "$path")" "$gf" "$FS2_YTWS" \
 		"$ovg" "$ovd" "$gft" "$gfu" "${n:-0}" "$(date +%s)" "$secs" "$tcp" "$udp" > "$FS2_DIR/last"
-	res_json="$(printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","blobs_added":%s,"blobs_enabled":%s,"blobs_downloaded":%s,"blobs_fixed":%s,"lua_added":%s,"problems":%s,"ipset_skip":"%s","running":%s,"fp":"%s"}' \
+	res_json="$(printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","blobs_added":%s,"blobs_enabled":%s,"blobs_downloaded":%s,"blobs_fixed":%s,"lua_added":%s,"problems":%s,"running":%s,"fp":"%s"}' \
 		"${n:-0}" "$skipn" "$(esc "$path")" "$(esc "$gf")" "$(esc "$gft")" "$(esc "$gfu")" \
 		"$(esc "$tcp")" "$(esc "$udp")" \
 		"$(esc "$(printf '%s' "$missing_bl" | sed 's/^ //; s/ /, /g')")" \
 		"$(esc "$(printf '%s' "$missing_lua" | sed 's/^ //; s/ /, /g')")" \
-		"$badded" "$benabled" "$bdl" "$fixed" "$ladded" "$bad" "$(esc "$ipskip")" "$FS2_RUN" "$fpnow")"
+		"$badded" "$benabled" "$bdl" "$fixed" "$ladded" "$bad" "$FS2_RUN" "$fpnow")"
 	_fs2_log 98 "==> Готово: встало блоков $n, пропущено $skipn"
 	printf '%s\n' "$res_json"
 	_fs2_job_done "$res_json"
@@ -63369,9 +63369,6 @@ function z2StratCard(view) {
 						(res.skipped ? ', пропущено ' + res.skipped : ''),
 					'      · Порты захвата: TCP ' + (res.ports_tcp || '—') + ' / UDP ' + (res.ports_udp || '—')];
 				if (res.missing_blobs) lines.push('      ! при следующей проверке докачаются блобы: ' + res.missing_blobs);
-				// Блоки без места на ipset — свойство готового конфига, а не шаг: держим их в итоге,
-				// иначе строка стоит после перезапуска и читается как «работа ещё идёт».
-				if (res.ipset_skip) lines.push('      ! не переносятся блоки на ipset: ' + res.ipset_skip);
 				lines.push(res.running === false
 					? '   ! Zapret не был запущен — конфиг записан, служба поднимется при включении'
 					: '   ⇒ Zapret перезапущен');
