@@ -21007,7 +21007,7 @@ _zp_boot_set() {
 	status
 }
 
-_z2_keep_files() { printf '%s\n' /etc/config/zapret2 /opt/zapret2/ipset/zapret_hosts_user_exclude.txt /opt/zapret2/ipset/zapret_hosts_discord.txt /opt/zapret2/init.d/openwrt/custom.d/50-discord_media.sh; }
+_z2_keep_files() { printf '%s\n' /etc/config/zapret2 /opt/zapret2/ipset/zapret_hosts_user_exclude.txt /opt/zapret2/ipset/zapret_hosts_discord.txt /opt/zapret2/init.d/openwrt/custom.d/50-discord_media.sh /opt/zapret2/init.d/openwrt/custom.d/50-wssize.sh; }
 _z2_keep_save() {
 	local k="$ZM_STATE_DIR/z2.keep" f
 	rm -rf "$k"; mkdir -p "$k" || return 1
@@ -21029,6 +21029,44 @@ _z2_keep_restore() {
 _z2_fetch_missing() {
 	[ -s "$1" ] && return 0
 	_nochange_fetch "$@"
+}
+
+# Список исключений Zapret2 из репозитория автора — всегда с заменой файла.
+# Зовётся при установке Zapret2 и при каждой записи конфига (_z2c_put: смена
+# стратегии, блок стратегии, сброс). Пишем в stderr: _z2c_put печатает JSON
+# в stdout, и лишняя строка там сломает разбор ответа в панели.
+_z2_exclude_refresh() {
+	local f="/opt/zapret2/ipset/zapret_hosts_user_exclude.txt"
+	local tmp="$f.zm-new" bak="$f.zm-old"
+	local sz ln old n
+	mkdir -p "$(dirname "$f")" 2>/dev/null || true
+	if _nochange_in "$f"; then
+		echo "   · $(basename "$f"): помечен #nochange — оставляем ваш вариант, не заменяем" >&2
+		return 0
+	fi
+	echo "   → список исключений: качаем $(basename "$f")" >&2
+	if ! _zm_fetch "$EXCLUDE_URL" "$tmp" 60 || ! _zm_dl_sane "$tmp"; then
+		rm -f "$tmp"
+		echo "   ! список исключений не скачался — оставлен прежний файл" >&2
+		return 1
+	fi
+	sz="$(wc -c < "$tmp" | tr -d ' ')"
+	ln="$(grep -cve '^[[:space:]]*$' "$tmp" 2>/dev/null)"
+	if [ -f "$f" ]; then
+		old="$(wc -c < "$f" | tr -d ' ')"
+		n="$(grep -cve '^[[:space:]]*$' "$f" 2>/dev/null)"
+		cp -p "$f" "$bak" 2>/dev/null || true
+		echo "   · было: ${n:-0} строк, ${old:-0} байт — старая копия в $(basename "$bak")" >&2
+	else
+		echo "   · файла не было — создаём" >&2
+	fi
+	if mv -f "$tmp" "$f"; then
+		echo "   ✓ стало: ${ln:-0} строк, ${sz:-0} байт" >&2
+		return 0
+	fi
+	rm -f "$tmp"
+	echo "   ! не удалось записать $f" >&2
+	return 1
 }
 
 # --- Zapret2 из GitHub: alex0310/zapret2-openwrt -------------------------------------
@@ -21407,7 +21445,7 @@ _do_install_zapret2_core() {
 		echo "   ! стратегию скачать не удалось — осталась та, что положил пакет"
 	fi
 	_z2_fetch_missing /opt/zapret2/ipset/zapret_hosts_discord.txt "${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/zapret_hosts_discord.txt" || true
-	_z2_fetch_missing /opt/zapret2/ipset/zapret_hosts_user_exclude.txt "$EXCLUDE_URL" || true
+	_z2_exclude_refresh || true
 	_z2_fetch_missing /opt/zapret2/init.d/openwrt/custom.d/50-discord_media.sh "${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/50-discord_media.sh" || true
 
 	if [ "$boot" = 0 ]; then
@@ -21527,9 +21565,79 @@ _z2c_apply() {
 	return 1
 }
 
+# ---------------------------------------------------------------- YouTube WS: починка готового конфига
+# Секцию GooglevideoWS рождает конвертер .bat, и он добавляет к ней то, что
+# WS-профилю на роутере только мешает: list filter_l7 'tls' (Flowseal: без него
+# заметно стабильнее), list hostlist 'list_hosts_youtube' (профилю нужен только
+# googlevideo.com) и ip_id=zero (на роутере ведёт себя иначе). Плюс проверяем
+# --ipcache-hostname=1: без него wssize не срабатывает вовсе.
+# Правим уже записанный конфиг, поэтому починка доезжает и до тех, кто
+# импортировал стратегии раньше. Возврат 0 — файл изменён, 1 — править нечего.
+_ws_normalize() {
+	local src="$1" dst="$2" sect="${WS_SEC:-GooglevideoWS}" ws ip rc
+	[ -f "$src" ] || return 1
+	[ -n "$dst" ] || return 1
+	# Проход 1: какие секции стратегий — наши. Имя секции приходит из .bat и может
+	# быть любым, поэтому смотрим ещё и на профиль внутри скрипта (--name=GooglevideoWS).
+	ws="$(awk -v S="$sect" '
+		function secname(l,   n) {
+			n = l; sub(/^config strategy[ \t]+/, "", n); gsub(/[\047"]/, "", n); return n
+		}
+		/^config strategy[ \t]/ { idx++; mine[idx] = (secname($0) == S); ip[idx] = 0; cur = idx; next }
+		/^config[ \t]/ { cur = 0 }
+		cur && /--name=GooglevideoWS/ { mine[cur] = 1 }
+		cur && /--ipcache-hostname=/ { ip[cur] = 1 }
+		cur && /--hostlist-domains=/ { dom[cur] = 1 }
+		END { for (i = 1; i <= idx; i++) if (mine[i]) printf "%d %d %d,", i, ip[i], dom[i] }
+	' "$src" 2>/dev/null)"
+	[ -n "$ws" ] || return 1
+	# Проход 2: чистим только эти секции
+	awk -v WS="$ws" '
+		BEGIN {
+			n = split(WS, a, ",")
+			for (i = 1; i <= n; i++) {
+				if (a[i] == "") continue
+				# b[1] — номер секции, b[2] — есть ли ipcache, b[3] — есть ли hostlist-domains
+				split(a[i], b, " ")
+				insec[b[1]] = 1; hasip[b[1]] = b[2]; dmv[b[1]] = b[3]
+			}
+		}
+		/^config strategy[ \t]/ { idx++; inws = (idx in insec) ? 1 : 0; print; next }
+		/^config[ \t]/ { inws = 0 }
+		{
+			if (!inws) { print; next }
+			if ($0 ~ /^[ \t]*list[ \t]+filter_l7[ \t]/) { ch = 1; next }
+			# Хостлист убираем только если в скрипте есть --hostlist-domains=: иначе
+			# секция осталась бы вообще без ограничения по домену и полезла бы на весь 443.
+			if ($0 ~ /^[ \t]*list[ \t]+hostlist[ \t]/) {
+				if (dmv[idx] == 1) { ch = 1; next }
+				print; next
+			}
+			if ($0 ~ /ip_id=zero/) { gsub(/ip_id=zero/, "ip_id=seq:ip_id_conn"); ch = 1 }
+			if (hasip[idx] != 1 && $0 ~ /--name=[^ \t]/) {
+				sub(/--name=[^ \t]+/, "& --ipcache-hostname=1"); ch = 1
+			}
+			print
+		}
+		END { exit(ch ? 0 : 2) }
+	' "$src" > "$dst" 2>/dev/null
+	rc=$?
+	[ "$rc" = 0 ] && [ -s "$dst" ] && return 0
+	rm -f "$dst"
+	return 1
+}
+
 _z2c_put() {
-	local src="$1" prev="$ZM_STATE_DIR/zapret2.prev" run=false
+	local src="$1" prev="$ZM_STATE_DIR/zapret2.prev" run=false wsfix=""
 	mkdir -p "$ZM_STATE_DIR"
+	# Чиним секцию WS-профиля до записи: иначе в конфиг уедет то, с чем видео не грузится.
+	wsfix="$ZM_STATE_DIR/zapret2.ws"
+	if _ws_normalize "$src" "$wsfix"; then
+		src="$wsfix"
+		echo "   · секция WS-профиля приведена в рабочий вид (без filter_l7, без list_hosts_youtube, ip_id=seq:ip_id_conn, ipcache-hostname=1)" >&2
+	fi
+	# Список исключений держим свежим на каждой смене стратегии.
+	_z2_exclude_refresh || true
 	_z2c_up && run=true
 	cp "$Z2_CONF" "$prev" 2>/dev/null || { echo '{"error":"не удалось сохранить резервную копию"}'; return 1; }
 	cp "$src" "$Z2_CONF.zm-new" && mv -f "$Z2_CONF.zm-new" "$Z2_CONF" || { rm -f "$Z2_CONF.zm-new"; echo '{"error":"не удалось записать /etc/config/zapret2"}'; return 1; }
@@ -21540,6 +21648,8 @@ _z2c_put() {
 		echo '{"error":"Zapret2 не запустился с новым файлом — вернул предыдущую версию"}'
 		return 1
 	fi
+	# Файл для nftables нужен только пока WS-стратегия включена — приводим к этому.
+	_ws_nft_sync "$Z2_CONF" >/dev/null 2>&1 || true
 	printf '{"ok":true,"running":%s,"blobs":%s}\n' "$run" "$(cat "$JOBS_DIR/z2_blobs.json" 2>/dev/null || echo '{}')"
 }
 
@@ -23938,9 +24048,22 @@ wssize_retry|wssize-retry.lua"
 # YouTube WS — профиль GooglevideoWS из service.bat Flowseal 2.0.
 # Режимы те же, что у f2n (-ytws): disabled|ws-fake|ws-disorder|ws-disorder2.
 # В батнике на этом месте стоят заглушки %YoutubeWSOptions% и %YoutubeWSProfile%.
+#
+# Перенос на роутер отличается от винды, поэтому профиль собран по разбору
+# Flowseal (обсуждение Flowseal/zapret-discord-youtube#19421, комментарий
+# 20158452) и правкам из темы. Что важно именно здесь:
+#   · --ipcache-hostname=1 обязателен: без него nfqws2 не сопоставляет имя
+#     googlevideo.com до расшифровки TLS, и правило wssize не срабатывает —
+#     ютуб открывается, а видео не грузится;
+#   · ip_id=zero на роутере ведёт себя иначе, нужен ip_id=seq:ip_id_conn
+#     (у fake — rnd);
+#   · filter_l7 'tls' в секции WS-профиля только мешает;
+#   · хостлист list_hosts_youtube не нужен: профиль сам берёт googlevideo.com.
+# Последние два пункта вычищаются из готового конфига в _ws_normalize: секцию
+# рождает конвертер .bat, и они появляются там помимо нашей воли.
 FS2_YTWS_DEF="ws-disorder"
 FS2_YTWS_OPTS='--lua-init=@"..\lua\wssize-compensate.lua" --lua-init=@"..\lua\wssize-retry.lua"'
-FS2_YTWS_BASE='--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello'
+FS2_YTWS_BASE='--name=GooglevideoWS --ipcache-hostname=1 --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello'
 
 # Файлы, которые уже лежат в пакете nfqws2 и подключаются им самим
 # (zapret2/init.d/openwrt/zapret2: LUAOPT=--lua-init=@.../{zapret-lib,zapret-antidpi,zapret-auto}.lua).
@@ -24447,11 +24570,15 @@ _fs2_enc() {
 _fs2_ytws_act() {
 	case "$1" in
 		ws-fake)
-			printf '%s' '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero' ;;
+			# fake на роутере не заводится: Flowseal в теме 19421 предполагает, что фейк
+			# не «проходит» с ip_id=rnd и tcp_seq/tcp_ack, и советует disorder. Режим
+			# оставлен для опытов, но рабочим не считается.
+			printf '%s' '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=rnd:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=rnd' ;;
 		ws-disorder2)
-			printf '%s' '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero' ;;
+			printf '%s' '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=seq:ip_id_conn' ;;
 		*)
-			printf '%s' '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero' ;;
+			# ip_id=zero на роутере ведёт себя иначе, чем на винде: нужен seq:ip_id_conn
+			printf '%s' '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=seq:ip_id_conn' ;;
 	esac
 }
 
@@ -24490,6 +24617,135 @@ _fs2_ytws_set() {
 # enabled='0' -- включить обратно можно, не переписывая стратегию заново.
 WS_OFF_FLAG="${WS_OFF_FLAG:-/opt/zapret-manager-luci/ws_off}"
 WS_SEC="GooglevideoWS"
+
+# ---------------------------------------------------------------- YouTube WS: скрипт для nftables
+# Без него wssize на роутере не работает. Идея: nfqws2 подменяет окно в SYN на 1,
+# и соединение надо держать в очереди до конца, а вот уже установленные потоки
+# googlevideo трогать нельзя. Скрипт помечает ct mark битом прошедшего SYN
+# (0x02000000) и битом нужной компенсации (0x01000000) и ставит в очередь только
+# помеченные. Взят дословно из ответа Flowseal в обсуждении
+# Flowseal/zapret-discord-youtube#19421 (комментарий 20158452). Дословно — потому
+# что любая правка здесь означает непроверенные правила файрвола.
+WS_NFT="/opt/zapret2/init.d/openwrt/custom.d/50-wssize.sh"
+
+_ws_nft_write() {
+	cat > "$1" <<'ZM_WSSIZE_EOF'
+# Selective full-flow queueing for SYNs rewritten to Window=1 / WS=1.
+# Called by zapret2's stock OpenWrt custom firewall runner (nftables, POSTNAT).
+# 0x02000000: this flow's SYN passed the classifier.
+# 0x01000000: that SYN required ongoing window compensation.
+# Existing flows without the seen bit retain the old full-flow treatment.
+
+z2_wssize_delete_commands()
+{
+    local chain
+    for chain in postnat flow_offload_zapret; do
+        nft -a list chain inet "$ZAPRET_NFT_TABLE" "$chain" 2>/dev/null |
+            awk -v t="$ZAPRET_NFT_TABLE" -v c="$chain" '
+                /comment "wssize-selective:/ && /# handle [0-9]+$/ {
+                    print "delete rule inet " t " " c " handle " $NF
+                }'
+    done
+    if nft list table inet z2_wssize_selective >/dev/null 2>&1; then
+        printf '%s\n' 'delete table inet z2_wssize_selective'
+    fi
+}
+
+zapret_custom_firewall_nft()
+{
+    local rules check_rc
+    [ "$NFQWS2_ENABLE" = 1 ] || return 0
+    if [ "$POSTNAT" != 1 ]; then
+        logger -t zapret2 'wssize-selective: POSTNAT required; using full TCP443 queue fallback'
+        nft_apply_nfqws_in_out tcp 443 keepalive "$NFQWS2_TCP_PKT_IN"
+        return
+    fi
+    rules="$(mktemp /tmp/z2-wssize-nft.XXXXXX)" || return 1
+    z2_wssize_delete_commands > "$rules"
+    cat >> "$rules" <<EOF
+table inet z2_wssize_selective {
+ chain after_queue {
+  type filter hook postrouting priority 102; policy accept;
+  meta nfproto ipv4 meta mark & $DESYNC_MARK == 0 meta mark & $DESYNC_MARK_POSTNAT != 0 tcp dport 443 tcp flags & (syn | ack) == syn counter ct mark set (ct mark & 0xfeffffff) | 0x02000000 comment "wssize-selective:syn-seen"
+  meta nfproto ipv4 meta mark & $DESYNC_MARK == 0 meta mark & $DESYNC_MARK_POSTNAT != 0 tcp dport 443 tcp flags & (syn | ack) == syn tcp window 1 tcp option window count 1 counter ct mark set ct mark | 0x01000000 comment "wssize-selective:syn-comp"
+ }
+}
+insert rule inet $ZAPRET_NFT_TABLE postnat meta nfproto ipv4 tcp dport 443 ct mark & 0x01000000 != 0 meta mark set meta mark | $DESYNC_MARK_POSTNAT ct mark set ct mark | $DESYNC_MARK counter queue flags bypass to $QNUM comment "wssize-selective:queue-comp"
+insert rule inet $ZAPRET_NFT_TABLE postnat meta nfproto ipv4 tcp dport 443 ct mark & 0x02000000 == 0 meta mark set meta mark | $DESYNC_MARK_POSTNAT ct mark set ct mark | $DESYNC_MARK counter queue flags bypass to $QNUM comment "wssize-selective:queue-legacy"
+insert rule inet $ZAPRET_NFT_TABLE flow_offload_zapret meta nfproto ipv4 tcp dport 443 ct mark & 0x01000000 != 0 counter return comment "wssize-selective:keep-comp"
+insert rule inet $ZAPRET_NFT_TABLE flow_offload_zapret meta nfproto ipv4 tcp dport 443 ct mark & 0x02000000 == 0 counter return comment "wssize-selective:keep-legacy"
+EOF
+    if [ "${Z2_WSSIZE_CHECK_ONLY:-0}" = 1 ]; then
+        nft --check --file "$rules"
+        check_rc=$?
+        rm -f "$rules"
+        return "$check_rc"
+    fi
+    if ! nft --check --file "$rules" || ! nft --file "$rules"; then
+        logger -t zapret2 'wssize-selective: install failed; using full TCP443 queue fallback'
+        nft_apply_nfqws_in_out tcp 443 keepalive "$NFQWS2_TCP_PKT_IN"
+    fi
+    rm -f "$rules"
+}
+
+zapret_custom_firewall_nft_flush()
+{
+    local rules
+    rules="$(mktemp /tmp/z2-wssize-nft.XXXXXX)" || return 1
+    z2_wssize_delete_commands > "$rules"
+    if [ -s "$rules" ]; then nft --file "$rules"; fi
+    rm -f "$rules"
+}
+
+ZM_WSSIZE_EOF
+}
+
+_ws_nft_install() {
+	local f="$WS_NFT" tmp="$WS_NFT.zm-new"
+	mkdir -p "$(dirname "$f")" 2>/dev/null || true
+	_ws_nft_write "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+	[ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
+	if [ -f "$f" ] && cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
+	if _nochange_in "$f"; then
+		rm -f "$tmp"
+		echo "   · $(basename "$f"): помечен #nochange — оставлен ваш вариант" >&2
+		return 0
+	fi
+	[ -f "$f" ] && cp -p "$f" "$f.zm-old" 2>/dev/null
+	mv -f "$tmp" "$f" || { rm -f "$tmp"; echo "   ! не удалось записать $f" >&2; return 1; }
+	chmod 644 "$f" 2>/dev/null
+	echo "   ✓ $(basename "$f"): скрипт для nftables на месте (в очередь идут только помеченные ws=1)" >&2
+	return 0
+}
+
+_ws_nft_remove() {
+	local f="$WS_NFT"
+	[ -f "$f" ] || return 0
+	rm -f "$f" && echo "   · $(basename "$f"): убран — WS-стратегия выключена" >&2
+	return 0
+}
+
+# Включена ли секция профиля (option enabled '1').
+_ws_enabled() {
+	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
+	awk -v S="$WS_SEC" '
+		function secname(l,   n) {
+			n = l; sub(/^config strategy[ \t]+/, "", n); gsub(/[\047"]/, "", n); return n
+		}
+		/^config strategy[ \t]/ { inws = (secname($0) == S); next }
+		/^config[ \t]/ { inws = 0 }
+		inws && /^[ \t]*option[ \t]+enabled[ \t]/ { v = $3; gsub(/[\047"]/, "", v); if (v == "1") { print "1"; exit } }
+	' "$f" 2>/dev/null | grep -q 1
+}
+
+# Держим файл в согласии с конфигом: включена WS — файл есть, выключена — нет.
+# Пока стратегия не включена, скрипт в custom.d не нужен: он подменяет штатную
+# постановку 443 в очередь, а без WS это ни к чему.
+_ws_nft_sync() {
+	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
+	_ws_present "$f" || return 0
+	if _ws_enabled "$f"; then _ws_nft_install; else _ws_nft_remove; fi
+}
 
 _ws_off() { [ -e "$WS_OFF_FLAG" ]; }
 
@@ -57720,16 +57976,8 @@ return view.extend({
 		panes.byp.appendChild(exclCard);
 		panes.byp.appendChild(xsetCard);
 		var flowEl = E('div', {}), FLOW_TXT = { hw: 'аппаратный', sw: 'программный' };
-		function flowApply() {
-			zm.toast('Применяем поправку для Steer', 'warning');
-			return zm.systemToggleSteerOffloadFix('on').then(function(r) {
-				if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); return; }
-				zm.toast(r.steer_offload_fix ? 'Поправка для Steer применена' : 'Поправка для Steer отключена', 'info');
-				flowCheck(false);
-			}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
-		}
 		function startSequence() {
-			var steps = [ function() { return flowCheck(true); } ];
+			var steps = [ function() { return flowCheck(); } ];
 			if (!data.blocker) {
 				steps.push(loadCustom);
 				steps.push(loadExcl);
@@ -57745,25 +57993,15 @@ return view.extend({
 				setTimeout(go, 30000);
 			})();
 		}
-		function flowCheck(ask) {
+				function flowCheck() {
 			if (!data.installed || data.blocker) { flowEl.innerHTML = ''; return null; }
 			return qcall(function() { return zm.systemStatus(); }).then(function(s) {
 				flowEl.innerHTML = '';
 				if (!s || s.error || !s.steer_installed || !FLOW_TXT[s.flow_mode] || s.steer_offload_fix || s.steer_offload_off || s.fw4_tpl === false) return;
-				if (!document.body.classList.contains('zmw-body')) flowEl.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, [
-					E('span', {}, 'Включён Flow Offloading (' + FLOW_TXT[s.flow_mode] + '), а поправка для Steer не применена — трафик секций Steer по кабелю может не идти.' + (data.torrent && data.torrent !== 'allow' ? ' Пока поправка не применена, режим «' + (data.torrent === 'block' ? 'Не пускать' : 'Напрямую') + '» для торрентов может не сработать.' : '')),
-					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': flowApply }, 'Применить поправку')
-				]));
-				if (!ask) return;
-				return zm.warnOnce('ask_steer_flow', function() { return zm.dialog({
-					title: 'Поправка для Steer не применена',
-					intro: 'На роутере включён Flow Offloading (' + FLOW_TXT[s.flow_mode] + '): установленные соединения ускоряются мимо правил роутера.',
-					blocks: [
-						{ type: 'note', kind: 'warn', text: 'Без поправки трафик секций Steer (VPN, WARP, туннели) по кабелю может перестать идти — сайты не откроются, хотя по Wi‑Fi всё будет работать.' },
-						{ type: 'note', text: 'Поправка не ускоряет только соединения Steer, остальной трафик ускоряется как раньше. Включить и отключить её можно и в разделе «Система».' }
-					],
-					okText: 'Применить поправку', cancelText: 'Оставить как есть'
-				}).then(function(v) { if (v) flowApply(); return true; }); });
+				if (document.body.classList.contains('zmw-body')) return;
+				var lines = [ 'Steer: трафик проходит через Steer не полностью.' ];
+				if (data.torrent && data.torrent !== 'allow') lines.push(E('br'), 'Торренты: режим применяется к трафику не полностью.');
+				flowEl.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, [ E('span', {}, lines) ]));
 			}).catch(function() {});
 		}
 		[ zm.rebootSlot(), mainCard, hostsWarn, flowEl, logEl, dnsCard, secCard, tabBar, panes.conn, panes.svc, panes.dev, panes.byp, panes.set ].forEach(function(n) { wrap.appendChild(n); });
@@ -63398,7 +63636,7 @@ function z2StratCard(view) {
 			var YT = {
 				'ws-disorder': 'включён: disorder (как в Flowseal)',
 				'ws-disorder2': 'включён: disorder 2',
-				'ws-fake': 'включён: fake',
+				'ws-fake': 'включён: fake (на роутере не заводится)',
 				'disabled': 'выключен'
 			};
 			var GF = { 'disabled': 'выключен', 'tcp': 'TCP', 'udp': 'UDP', 'all': 'TCP и UDP' };
@@ -68595,14 +68833,15 @@ var CREDITS = [
 	{ g: 'block', product: 'zapret, zapret2', author: 'bol-van', url: 'https://github.com/bol-van' },
 	{ g: 'block', product: 'zapret-openwrt', author: 'remittor', url: 'https://github.com/remittor/zapret-openwrt' },
 	{ g: 'block', product: 'Zapret2, сервер удалённого доступа', author: 'routerich', url: 'https://github.com/routerich' },
+	{ g: 'block', product: 'zapret2-openwrt (сборки пакетов)', author: 'alex0310', url: 'https://github.com/alex0310/zapret2-openwrt' },
 	{ g: 'block', product: 'стратегии Flowseal', author: 'Flowseal', url: 'https://github.com/Flowseal/zapret-discord-youtube' },
 	{ g: 'block', product: 'ByeDPI', author: 'hufrea', url: 'https://github.com/hufrea/byedpi' },
 	{ g: 'block', product: 'ByeDPI-OpenWrt', author: 'DPITrickster', url: 'https://github.com/DPITrickster/ByeDPI-OpenWrt' },
 	{ g: 'block', product: 'zapret4rocket (список РКН)', author: 'IndeecFOX', url: 'https://github.com/IndeecFOX/zapret4rocket' },
 	{ g: 'block', product: 'dpi-checkers', author: 'hyperion-cs', url: 'https://github.com/hyperion-cs/dpi-checkers' },
-	{ g: 'block', product: 'список доменов для теста YouTube', author: 'romanvht', url: 'https://github.com/romanvht' },
 	{ g: 'vpn', product: 'sTGWS, Steer, каталог списков', author: 'xyzmean', url: 'https://github.com/xyzmean' },
-	{ g: 'vpn', product: 'NetShift (основа Forkozz)', author: 'yandexru45', url: 'https://github.com/yandexru45/netshift' },
+	{ g: 'vpn', product: 'сборки Steer (репозиторий релизов)', author: 'splify2', url: 'https://github.com/splify2/releases' },
+	{ g: 'vpn', product: 'NetShift / Forkozz', author: 'yandexru45', url: 'https://github.com/yandexru45/netshift' },
 	{ g: 'vpn', product: 'sing-box', author: 'SagerNet', url: 'https://github.com/SagerNet/sing-box' },
 	{ g: 'vpn', product: 'sing-box-extended-lite', author: 'yandexru45', url: 'https://github.com/yandexru45/sing-box-extended-lite' },
 	{ g: 'vpn', product: 'Mixomo, GeoHideDNS', author: 'Internet-Helper', url: 'https://github.com/Internet-Helper' },
@@ -68618,8 +68857,6 @@ var CREDITS = [
 	{ g: 'vpn', product: 'TailSocks (клиент для Android)', author: 'bropines', url: 'https://github.com/bropines/tailsocks' },
 	{ g: 'vpn', product: 'awg-openwrt (пакеты AmneziaWG)', author: 'Slava-Shchipunov', url: 'https://github.com/Slava-Shchipunov/awg-openwrt' },
 	{ g: 'vpn', product: 'awg-openwrt (сборки)', author: '2Grey', url: 'https://github.com/2Grey/awg-openwrt' },
-	{ g: 'vpn', product: 'warpscout (разведка WARP)', author: 'vernette', url: 'https://github.com/vernette/warpscout' },
-	{ g: 'vpn', product: 'base-relay (реле регистрации WARP)', author: 'nellimonix', url: 'https://github.com/nellimonix/base-relay' },
 	{ g: 'vpn', product: 'генератор WARP для Mixomo', author: 'santa-atmo.ru', url: 'https://santa-atmo.ru' },
 	{ g: 'tg', product: 'tg-ws-proxy (список доменов Cloudflare)', author: 'Flowseal', url: 'https://github.com/Flowseal/tg-ws-proxy' },
 	{ g: 'tg', product: 'tg-ws-proxy-go (MTProto)', author: 'spatiumstas', url: 'https://github.com/spatiumstas/tg-ws-proxy-go' },
@@ -68648,12 +68885,10 @@ var CREDITS = [
 	{ g: 'dns', product: 'b4geoip-forkop (сборка для sing-box)', author: 'Greeg0ry', url: 'https://github.com/Greeg0ry/b4geoip-forkop' },
 	{ g: 'dns', product: 'Tachyon Lists (каталог списков для Steer и Forkozz)', author: 'Dushnilin', url: 'https://github.com/Dushnilin/tachyon-lists' },
 	{ g: 'dns', product: 'sing-box-supercell-ruleset', author: 'ushan0v', url: 'https://github.com/ushan0v/sing-box-supercell-ruleset' },
-	{ g: 'other', product: 'IP Geolocation by DB-IP (страны и регионы на карте)', author: 'DB-IP', url: 'https://db-ip.com' },
 	{ g: 'other', product: 'ttyd (терминал)', author: 'tsl0922', url: 'https://github.com/tsl0922/ttyd' },
 	{ g: 'other', product: 'hls.js (радио в формате HLS)', author: 'video-dev', url: 'https://github.com/video-dev/hls.js' },
 	{ g: 'other', product: 'шрифты тем оформления (Google Fonts)', author: 'Google', url: 'https://fonts.google.com' },
 	{ g: 'other', product: 'флаги стран (country-flag-emoji-polyfill)', author: 'TalkJS', url: 'https://github.com/talkjs/country-flag-emoji-polyfill' },
-	{ g: 'other', product: 'тема «Контраст» (палитра Hi-Contrast из luci-theme-footstrap)', author: 'VizzleTF', url: 'https://github.com/VizzleTF/luci-theme-footstrap' }
 ];
 var CREDIT_GROUPS = [
 	[ 'zm', 'Zapret Manager' ], [ 'block', 'Обход блокировок' ], [ 'vpn', 'VPN, прокси и туннели' ],
