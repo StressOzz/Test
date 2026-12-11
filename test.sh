@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.108
+# Version: 5.106
 ZM_VERSION_EOF
 set -e
 
@@ -3943,7 +3943,7 @@ ZPG_V="/www/luci-static/resources/view/zapret-manager"
 ZPG_OFF="$ZM_STATE_DIR/pages.off"
 ZPG_SIZE="$ZM_STATE_DIR/pages.size"
 ZPG_MENU="/usr/share/luci/menu.d/luci-app-zapret-manager.json"
-ZPG_IDS="strategy zapret2 steer forkozz bytetube tgproxy mixomo hosts adblock doh awg warp-scout tailscale terminal monitor openwrt"
+ZPG_IDS="strategy zapret2 steer forkozz bytetube tgproxy mixomo hosts adblock doh awg tailscale terminal monitor openwrt"
 ZPG_LIST='strategy|Zapret|Обход блокировок|Стратегии, тесты, YouTube, Discord, игры и списки
 zapret2|Zapret2|Обход блокировок|Установка и управление Zapret2
 steer|Steer|Обход блокировок|Выбранные сервисы через WARP или VPN
@@ -3955,7 +3955,6 @@ hosts|Hosts|Сеть|Домены в hosts и списки GeoHide
 adblock|Блокировка рекламы|Сеть|Реклама, трекеры и фишинг для всей сети
 doh|DNS over HTTPS|Сеть|Шифрованный DNS для всей сети
 awg|AmneziaWG|Сеть|Туннели AmneziaWG и WARP
-warp-scout|Подбор endpoint WARP|Сеть|Проверка и выбор рабочего endpoint для AmneziaWG
 tailscale|Удалённый доступ|Сеть|Роутер и домашняя сеть из любой сети
 terminal|Терминал|Сеть|Командная строка роутера в браузере
 monitor|Монитор ресурсов|Сервис|Процессор, память, температура и процессы
@@ -9838,6 +9837,7 @@ case "$cmd" in
 	fs2_job)                                       fs2_job ;;
 	fs2_check)                                     fs2_check ;;
 	fs2_ulist)                                     fs2_ulist "$1" ;;
+	ws_toggle)                                     ws_toggle "$1" ;;
 	z2_blob_set)                                    z2_blob_set "$1" ;;
 	strategy_list_v)            strategy_list_v ;;
 	strategy_set_v)              strategy_set_v "$1" ;;
@@ -10023,7 +10023,7 @@ case "$cmd" in
 	dns_presets_migrate)                  dns_presets_migrate ;;
 	zapret_doh_migrate)                   [ -f "$ZO_DOH_FLAG" ] && [ -f "$CONF" ] && _zo_doh_stale && { _zo_doh_follow; echo '{"changed":true}'; } || echo '{"changed":false}' ;;
 	multi)                                _zm_multi "$1" ;;
-	*) echo '{"error":"неизвестная команда"}'; exit 1 ;;
+	*) if [ "${cmd#_}" = "$cmd" ] && command -v "$cmd" >/dev/null 2>&1; then "$cmd" "$@"; else echo '{"error":"неизвестная команда"}'; exit 1; fi ;;
 esac
 }
 if [ -n "$ZM_DEFER" ]; then
@@ -47529,11 +47529,6 @@ cat > '/usr/share/luci/menu.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF
 		"order": 52,
 		"action": { "type": "view", "path": "zapret-manager/awg" }
 	},
-	"admin/services/zapret-manager/warp-scout": {
-		"title": "Подбор endpoint WARP",
-		"order": 53,
-		"action": { "type": "view", "path": "zapret-manager/warp-scout" }
-	},
 	"admin/services/zapret-manager/tailscale": {
 		"title": "Удалённый доступ",
 		"order": 54,
@@ -52961,103 +52956,6 @@ return view.extend({
 	}
 });
 ZM_INSTALLER_EOF
-
-cat > '/www/luci-static/resources/view/zapret-manager/warp-scout.js' << 'ZM_INSTALLER_EOF'
-'use strict';
-'require view';
-'require zapret-manager.common as zm';
-var E = (function(raw) { return function() { var a = Array.prototype.slice.call(arguments), i = a.length - 1; if (i >= 1 && (typeof a[i] === 'string' || typeof a[i] === 'number')) a[i] = [ String(a[i]) ]; return raw.apply(null, a); }; })(window.E);
-
-function badge(cls, text) { return E('span', { 'class': 'zm-badge ' + cls }, [ E('span', { 'class': 'zm-dot' }), text ]); }
-function row(label, value) { return E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, [ label ]), E('span', { 'class': 'zm-value', 'style': 'overflow-wrap:anywhere' }, [ value || '—' ]) ]); }
-function ageText(value) {
-	var n = parseInt(value, 10);
-	if (isNaN(n) || n < 0) return 'нет данных';
-	if (n < 60) return n + ' сек. назад';
-	if (n < 3600) return Math.floor(n / 60) + ' мин. назад';
-	return Math.floor(n / 3600) + ' ч. назад';
-}
-
-return view.extend({
-	load: function() {
-		zm.injectCss();
-		return zm.awgStatus().catch(function() { return {}; });
-	},
-	render: function(data) {
-		data = data || {};
-		var busy = false, selected = '', ifaceSelect, log = E('pre', { 'class': 'zm-log' });
-		var root = E('div', { 'class': 'zm-wrap' });
-		var head = E('div', { 'class': 'zm-card', 'style': 'position:relative;overflow:hidden;padding:26px;background:linear-gradient(125deg,rgba(124,92,255,.16),rgba(45,91,255,.08) 55%,transparent)' }, [
-			E('div', { 'style': 'font-size:12px;letter-spacing:.12em;text-transform:uppercase;opacity:.72;margin-bottom:8px' }, [ 'WARP · endpoint lab' ]),
-			E('h2', { 'style': 'margin:0 0 8px;font-size:clamp(22px,3vw,30px)' }, [ 'Подбор endpoint WARP' ]),
-			E('p', { 'class': 'zm-hint', 'style': 'max-width:720px;margin:0' }, [ 'Проверьте доступность точек Cloudflare и переключите AmneziaWG-туннель на лучшую рабочую. Текущий конфиг и ключи не меняются.' ])
-		]);
-		var actionCard = E('div', { 'class': 'zm-card zm-kv' });
-		var listCard = E('div', { 'class': 'zm-card zm-kv' });
-		var sources = E('div', { 'class': 'zm-card', 'style': 'display:flex;gap:10px;flex-wrap:wrap;align-items:center' }, [
-			E('span', { 'class': 'zm-hint', 'style': 'margin:0' }, [ 'Идеи и тестовый подход:' ]),
-			E('a', { 'href': 'https://github.com/openwarpkit/warpscout-android', 'target': '_blank', 'rel': 'noopener noreferrer', 'class': 'cbi-button' }, [ 'WARPSCOUT Android ↗' ]),
-			E('a', { 'href': 'https://github.com/vernette/warpscout', 'target': '_blank', 'rel': 'noopener noreferrer', 'class': 'cbi-button' }, [ 'WARPSCOUT ↗' ])
-		]);
-
-		function interfaces() { return (data.ifaces || []).filter(function(f) { return !!f.warp; }); }
-		function refresh() { return zm.awgStatus().then(function(d) { data = d || {}; paint(); }).catch(function() {}); }
-		function runScan() {
-			if (busy || !selected) return;
-			busy = true; log.textContent = ''; log.classList.add('zm-show'); paint();
-			zm.awgAction('pick', selected).then(function(res) {
-				if (res && res.error) { busy = false; zm.toast(res.error, 'error'); paint(); return; }
-				zm.toast('Сканируем точки WARP. Это может занять несколько минут.', 'warning');
-				zm.pollJob((res && res.job) || 'awg', log, function(ok) {
-					busy = false;
-					zm.toast(ok ? 'Подбор завершён. Проверяем новый endpoint…' : 'Подбор завершился с ошибкой — проверьте журнал.', ok ? 'info' : 'error');
-					refresh();
-				});
-			}).catch(function() { busy = false; zm.toast('Роутер не ответил на запрос.', 'error'); paint(); });
-		}
-		function paint() {
-			var list = interfaces();
-			if (!selected || !list.some(function(f) { return f.name === selected; })) selected = list.length ? list[0].name : '';
-			actionCard.innerHTML = ''; listCard.innerHTML = '';
-			actionCard.appendChild(E('h3', {}, [ 'Запустить проверку' ]));
-			if (data.installed === false) {
-				actionCard.appendChild(E('p', { 'class': 'zm-hint' }, [ 'Сначала установите AmneziaWG в разделе «AmneziaWG», затем создайте WARP-туннель.' ]));
-			} else if (!list.length) {
-				actionCard.appendChild(E('p', { 'class': 'zm-hint' }, [ 'Активных интерфейсов WARP не найдено. Создайте WARP-интерфейс в «AmneziaWG» или подключите WARP для Steer.' ]));
-			} else {
-				ifaceSelect = E('select', { 'class': 'cbi-input-select', 'style': 'min-width:220px;max-width:100%;height:38px', 'change': function(ev) { selected = ev.target.value; } }, list.map(function(f) {
-					return E('option', { 'value': f.name, 'selected': f.name === selected ? 'selected' : null }, [ f.name + (f.up ? ' · подключён' : ' · не подключён') ]);
-				}));
-				actionCard.appendChild(E('div', { 'class': 'zm-actions', 'style': 'align-items:center' }, [
-					E('label', { 'class': 'zm-label', 'for': 'zm-warp-scout-iface' }, [ 'WARP-интерфейс' ]), ifaceSelect,
-					E('button', { 'class': 'cbi-button cbi-button-action', 'disabled': busy ? 'disabled' : null, 'click': runScan }, [ busy ? 'Идёт подбор…' : 'Найти лучший endpoint' ])
-				]));
-				actionCard.appendChild(E('p', { 'class': 'zm-hint' }, [ 'Проверка запускается на роутере через существующий сканер Zapret Manager: проверяются рукопожатие и качество связи, после чего лучший endpoint применяется к выбранному туннелю.' ]));
-			}
-			if (log.textContent || busy) actionCard.appendChild(log);
-			listCard.appendChild(E('h3', {}, [ 'Текущие WARP-туннели' ]));
-			if (!list.length) listCard.appendChild(E('p', { 'class': 'zm-hint' }, [ 'Список появится после создания WARP-интерфейса.' ]));
-			list.forEach(function(f) {
-				var connected = !!f.up;
-				var card = E('div', { 'class': 'zm-tile', 'style': 'display:block;padding:14px;margin:10px 0' }, [
-					E('div', { 'style': 'display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:10px' }, [
-						E('strong', {}, [ f.name ]), badge(connected ? 'zm-ok' : 'zm-warn', connected ? 'Туннель активен' : 'Нет связи')
-					]),
-					row('Endpoint', f.endpoint || 'не задан'),
-					row('Последнее рукопожатие', ageText(f.hs_age)),
-					row('Интерфейс', f.up ? 'поднят' : 'остановлен')
-				]);
-				listCard.appendChild(card);
-			});
-		}
-		root.appendChild(head); root.appendChild(actionCard); root.appendChild(listCard); root.appendChild(sources); root.appendChild(E('div', { 'style': 'display:none' }, []));
-		paint();
-		return root;
-	}
-});
-ZM_INSTALLER_EOF
-chmod 0644 '/www/luci-static/resources/view/zapret-manager/warp-scout.js'
-
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/awg.js'
 cat > '/www/luci-static/resources/view/zapret-manager/terminal.js' << 'ZM_INSTALLER_EOF'
 'use strict';
@@ -79307,7 +79205,6 @@ var ROUTES = [
 	{ id: 'adblock', title: 'Блокировка рекламы', sub: 'Реклама и трекеры для всей сети', icon: 'adblock', group: 'Сеть', dot: 'adblock' },
 	{ id: 'doh', title: 'DNS over HTTPS', sub: 'Шифрованный DNS для всей сети', icon: 'globe', group: 'Сеть', dot: 'doh' },
 	{ id: 'awg', title: 'AmneziaWG', sub: 'Туннели AmneziaWG и WARP', icon: 'anarchy', group: 'Сеть', dot: 'awg' },
-	{ id: 'warp-scout', title: 'Подбор endpoint WARP', sub: 'Тестирование точек для AmneziaWG', icon: 'activity', group: 'Сеть', dot: 'awg' },
 	{ id: 'tailscale', title: 'Удалённый доступ', sub: 'Вход в роутер из любой сети', icon: 'phone', group: 'Сеть', dot: 'ts' },
 	{ id: 'terminal', title: 'Терминал', sub: 'Командная строка в браузере', icon: 'terminal', group: 'Сеть', dot: 'term' },
 	{ id: 'system', title: 'Система', sub: 'Поправки, обновления и ZRAM', icon: 'cpu', group: 'Сервис', view: 'system', part: 'main' },
