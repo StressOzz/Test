@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.110
+# Version: 5.109
 ZM_VERSION_EOF
 set -e
 
@@ -2672,7 +2672,15 @@ Z2_REPO_OLD="https://packages.routerich.ru/24.10/mediatek/filogic/routerich/"
 Z2_REPO_NEW="https://packages.routerich.ru/25.12/mediatek/filogic/routerich/"
 Z2_IDX_TTL=21600
 
-_z2_repo_url() { if [ "$PKG" = apk ]; then printf '%s\n' "$Z2_REPO_NEW"; else printf '%s\n' "$Z2_REPO_OLD"; fi; }
+_z2_repo_url() {
+	local br tgt
+	br="$(_z2_branch)"; tgt="$(_z2_tgt)"
+	if [ -n "$br" ] && [ -n "$tgt" ]; then
+		printf '%s\n' "https://packages.routerich.ru/$br/$tgt/routerich/"
+		return 0
+	fi
+	if [ "$PKG" = apk ]; then printf '%s\n' "$Z2_REPO_NEW"; else printf '%s\n' "$Z2_REPO_OLD"; fi
+}
 
 _z2_idx_sane() {
 	[ -s "$1" ] || return 1
@@ -21072,6 +21080,225 @@ _z2_fetch_missing() {
 	_nochange_fetch "$@"
 }
 
+# --- Zapret2 на OpenWrt 24.10 (opkg) -------------------------------------------------
+# Почему установка «как на 25.12» на 24.10 падает:
+#   · пакетный менеджер opkg (на 25.12 — apk), локальные пакеты в формате .ipk;
+#   · kmod-nft-queue и kmod-nfnetlink-queue, от которых зависит zapret2, лежат только
+#     в релизных каталогах <release>/core и привязаны к ТОЧНОЙ версии ядра;
+#   · плоский каталог <target>/routerich/ содержит только сами пакеты zapret
+#     и ни одного kmod, ncat, curl, gzip — их надо тянуть из релизных каталогов;
+#   · индекс Packages на зеркале периодически приходит обрезанным, и opkg в этом
+#     случае сообщает «Signature check failed». Поэтому качаем с докачкой и сверяем
+#     размер и SHA256 из индекса, прежде чем отдавать файл в opkg.
+Z2_SIG_TOUCHED=0
+Z2_FORCE_DEPENDS=0
+Z2_GH_KMODS="https://downloads.openwrt.org"
+
+_z2_rel()    { awk -F\' '/DISTRIB_RELEASE/ {print $2}' /etc/openwrt_release 2>/dev/null; }
+_z2_tgt()    { awk -F\' '/DISTRIB_TARGET/ {print $2}' /etc/openwrt_release 2>/dev/null; }
+_z2_branch() { _z2_rel | cut -d. -f1,2; }
+
+_z2_kver() {
+	local v
+	v="$(opkg list-installed 2>/dev/null | awk '$1 == "kernel" { print $3; exit }')"
+	if [ -z "$v" ]; then
+		v="$(awk '/^Package: kernel$/ { f = 1; next } f && /^Version: / { print $2; exit }' /usr/lib/opkg/status 2>/dev/null)"
+	fi
+	printf '%s' "$v"
+}
+
+_z2_stanza() { awk -v p="$2" '$0 == "Package: " p { on = 1 } on { print } on && $0 == "" { exit }' "$1"; }
+_z2_field()  { printf '%s\n' "$1" | sed -n "s/^$2: //p" | head -n 1; }
+
+_z2_len() { # Content-Length, если сервер его отдаёт
+	local n=""
+	if _zm_has curl; then
+		n="$(command curl -sSI --connect-timeout 8 --max-time 20 "$1" 2>/dev/null | tr -d '\r' | awk 'tolower($1) == "content-length:" { v = $2 } END { if (v != "") print v }')"
+	fi
+	printf '%s' "$n"
+}
+_z2_url_ok() {
+	if _zm_has curl; then command curl -fsSI --connect-timeout 8 --max-time 20 "$1" >/dev/null 2>&1; return $?; fi
+	if _zm_has wget; then command wget -q --spider -T 20 "$1" >/dev/null 2>&1; return $?; fi
+	return 1
+}
+_z2_sha_ok() {
+	local h
+	if [ -z "$2" ]; then return 0; fi
+	if ! command -v sha256sum >/dev/null 2>&1; then return 0; fi
+	h="$(sha256sum "$1" 2>/dev/null | awk '{ print $1 }')"
+	if [ "$h" = "$2" ]; then return 0; fi
+	return 1
+}
+
+_z2_dl() { # url файл размер сумма имя — качает с докачкой, сверяет размер и SHA256
+	local url="$1" out="$2" want="$3" sha="$4" nm="$5" i=0 have=0 rc=0 prev=""
+	if [ -z "$want" ]; then want="$(_z2_len "$url")"; fi
+	rm -f "$out"
+	while [ "$i" -lt 12 ]; do
+		i=$((i + 1))
+		have=0
+		if [ -s "$out" ]; then have="$(wc -c < "$out" | tr -d ' ')"; fi
+		if [ -n "$want" ] && [ "$have" = "$want" ]; then break; fi
+		if [ -n "$want" ] && [ "$have" -gt "$want" ] 2>/dev/null; then rm -f "$out"; have=0; prev=""; fi
+		rc=0
+		if _zm_has curl; then
+			if [ "$have" -gt 0 ] 2>/dev/null; then
+				# с места обрыва: сервер отдаёт 206 Partial Content
+				command curl -fsSL --http1.1 -C - --connect-timeout 10 --max-time 300 -A "Mozilla/5.0" -o "$out" "$url" 2>/dev/null || rc=$?
+				if [ "$rc" = 33 ]; then rm -f "$out"; rc=0; fi
+			else
+				command curl -fsSL --http1.1 --connect-timeout 10 --max-time 300 -A "Mozilla/5.0" -o "$out" "$url" 2>/dev/null || rc=$?
+			fi
+			if [ "$rc" = 22 ]; then echo "   !! $nm — файла нет на сервере (HTTP 404)"; return 1; fi
+		elif _zm_has wget; then
+			command wget -q -c -T 20 -U "Mozilla/5.0" -O "$out" "$url" 2>/dev/null || true
+		else
+			echo "   !! $nm — на роутере нет ни curl, ни wget"
+			return 1
+		fi
+		have=0
+		if [ -s "$out" ]; then have="$(wc -c < "$out" | tr -d ' ')"; fi
+		if [ -n "$want" ] && [ "$have" = "$want" ]; then break; fi
+		if [ -z "$want" ] && [ "$have" -gt 0 ] 2>/dev/null; then
+			# размер неизвестен: принимаем, только если два прогона дали одно и то же
+			if [ -n "$prev" ] && [ "$prev" = "$have" ]; then break; fi
+			prev="$have"
+		fi
+		if [ "$i" -lt 12 ]; then echo "   · $nm — получено $have из ${want:-?} байт, докачиваем"; fi
+		sleep 1
+	done
+	have=0
+	if [ -s "$out" ]; then have="$(wc -c < "$out" | tr -d ' ')"; fi
+	if [ -n "$want" ] && [ "$have" != "$want" ]; then echo "   !! $nm — скачалось $have из $want байт"; return 1; fi
+	if [ "$have" -le 0 ] 2>/dev/null; then echo "   !! $nm — пустой файл"; return 1; fi
+	if ! _z2_sha_ok "$out" "$sha"; then echo "   !! $nm — контрольная сумма не совпала, файл битый"; return 1; fi
+	echo "   ✓ $nm — $(_zm_size_txt "$have")"
+	return 0
+}
+
+_z2_feed_add() { # имя url
+	local f="${ZM_OPKG_CFEEDS:-/etc/opkg/customfeeds.conf}"
+	if [ ! -d "${f%/*}" ]; then return 1; fi
+	{ : >> "$f"; } 2>/dev/null || return 1
+	if awk -v n="$1" '$1 == "src/gz" && $2 == n { f = 1 } END { exit !f }' "$f"; then return 0; fi
+	if [ ! -f "$f.zm-z2-bak" ]; then cp -p "$f" "$f.zm-z2-bak" 2>/dev/null || true; fi
+	printf 'src/gz %s %s\n' "$1" "$2" >> "$f" || return 1
+	echo "   · фид $1 → $2"
+	return 0
+}
+
+_z2_sig_off() {
+	local c="${ZM_OPKG_CONF:-/etc/opkg.conf}"
+	if ! grep -q '^option check_signature 1' "$c" 2>/dev/null; then return 1; fi
+	cp -p "$c" "$c.zm-z2-bak" 2>/dev/null || return 1
+	sed -i 's/^option check_signature 1/option check_signature 0/' "$c" || return 1
+	Z2_SIG_TOUCHED=1
+	echo "   ! индекс зеркала подписан ключом, которого нет на роутере — проверка подписи отключена"
+	echo "     вернуть как было: cp -p $c.zm-z2-bak $c"
+	return 0
+}
+
+_z2_sig_back() { # вернуть проверку подписи, если мы её снимали
+	local c="${ZM_OPKG_CONF:-/etc/opkg.conf}"
+	if [ "${Z2_SIG_TOUCHED:-0}" != 1 ]; then return 0; fi
+	if [ -f "$c.zm-z2-bak" ]; then
+		cp -p "$c.zm-z2-bak" "$c" 2>/dev/null && rm -f "$c.zm-z2-bak"
+	fi
+	Z2_SIG_TOUCHED=0
+	echo "   · проверка подписи возвращена как была"
+	return 0
+}
+
+_z2_opkg_prep() { # base_url плоского каталога — ставит всё, от чего зависит zapret2
+	local base="$1" root need="" hard="" p rel tgt kver mk kb kh cand
+	rel="$(_z2_rel)"; tgt="$(_z2_tgt)"; kver="$(_z2_kver)"
+	Z2_FORCE_DEPENDS=0
+	# base_url указывает на .../<target>/routerich/, а релизные каталоги лежат рядом с ним:
+	# .../<target>/<release>/core. Поэтому «routerich» из пути убираем.
+	root="${base%/routerich/}"
+	if [ "$root" = "$base" ]; then
+		root="${base%/routerich}"
+		if [ "$root" = "$base" ]; then root="https://packages.routerich.ru/$(_z2_branch)/$tgt"; fi
+	fi
+
+	need=""
+	for p in ncat curl gzip kmod-nft-queue kmod-nfnetlink-queue; do
+		if ! _pkg_is_installed "$p"; then need="$need $p"; fi
+	done
+	if [ -z "$need" ]; then echo "   ✓ зависимости на месте"; return 0; fi
+	echo "   · не хватает:$need"
+
+	$UPDATE >/dev/null 2>&1 || true
+	if [ -n "$need" ]; then
+		# shellcheck disable=SC2086
+		$INSTALL $need >/dev/null 2>&1 || true
+	fi
+	need=""
+	for p in ncat curl gzip kmod-nft-queue kmod-nfnetlink-queue; do
+		if ! _pkg_is_installed "$p"; then need="$need $p"; fi
+	done
+	if [ -z "$need" ]; then echo "   ✓ поставили из штатных фидов"; return 0; fi
+
+	echo "   · подключаем каталоги зеркала под релиз ${rel:-?}"
+	if [ -n "$rel" ] && [ -n "$tgt" ]; then
+		if [ -s "$JOBS_DIR/z2.core.Packages" ] || _z2_dl "$root/$rel/core/Packages" "$JOBS_DIR/z2.core.Packages" "" "" "индекс core"; then
+			if grep -q '^Package: kernel$' "$JOBS_DIR/z2.core.Packages" 2>/dev/null; then
+				mk="$(_z2_field "$(_z2_stanza "$JOBS_DIR/z2.core.Packages" kernel)" Version)"
+			fi
+		fi
+		if [ -n "$mk" ] && [ "$mk" = "$kver" ]; then
+			# ядро совпало — kmod можно брать прямо из зеркала
+			_z2_feed_add zm_zapret2_core "$root/$rel/core" || true
+			_z2_feed_add zm_zapret2_pkgs "$root/$rel/packages" || true
+		else
+			echo "   ! ядро зеркала ${mk:-неизвестно}, у вас ${kver:-неизвестно} — kmod берём с $Z2_GH_KMODS"
+			kb="$(printf '%s' "$kver" | cut -d'~' -f1)"
+			kh="$(printf '%s' "$kver" | cut -d'~' -f2 | sed 's/-r[0-9]*$//')"
+			cand="$Z2_GH_KMODS/releases/$rel/targets/$tgt/kmods/$kb-1-$kh"
+			if [ -n "$kver" ] && _z2_url_ok "$cand/Packages"; then
+				_z2_feed_add zm_zapret2_kmods "$cand" || true
+				_z2_feed_add zm_zapret2_pkgs "$root/$rel/packages" || true
+			else
+				echo "   !! каталога kmod под ядро $kver нет: $cand"
+			fi
+		fi
+
+		$UPDATE >/dev/null 2>&1 || true
+		need=""
+		for p in ncat curl gzip kmod-nft-queue kmod-nfnetlink-queue; do
+			if ! _pkg_is_installed "$p"; then need="$need $p"; fi
+		done
+		if [ -n "$need" ]; then
+			if _z2_sig_off; then
+				$UPDATE >/dev/null 2>&1 || true
+				# shellcheck disable=SC2086
+				$INSTALL $need >/dev/null 2>&1 || true
+			fi
+		fi
+		need=""
+		for p in ncat curl gzip kmod-nft-queue kmod-nfnetlink-queue; do
+			if ! _pkg_is_installed "$p"; then need="$need $p"; fi
+		done
+	fi
+
+	if [ -z "$need" ]; then echo "   ✓ зависимости поставлены"; return 0; fi
+
+	for p in $need; do
+		case "$p" in
+			kmod-*) hard="$hard $p" ;;
+		esac
+	done
+	if [ -n "$hard" ]; then
+		echo "   !! не ставятся модули ядра:$hard — почти всегда это несовпадение версии ядра"
+		_z2_sig_back
+		return 1
+	fi
+	echo "   ! не ставится:$need — продолжим без них"
+	Z2_FORCE_DEPENDS=1
+	return 0
+}
+
 _do_install_zapret2_core() {
 	local arch boot=1 upd=0
 	[ -f /etc/init.d/zapret2 ] && upd=1
@@ -21087,45 +21314,116 @@ _do_install_zapret2_core() {
 	fi
 	_ensure_deps
 
-	local base_url raz
-	if [ "$PKG" = "apk" ]; then
-		base_url="https://packages.routerich.ru/25.12/mediatek/filogic/routerich/"; raz="apk"
-	else
-		base_url="https://packages.routerich.ru/24.10/mediatek/filogic/routerich/"; raz="ipk"
+	local base_url raz rel
+	rel="$(_z2_rel)"
+	if [ -z "$rel" ] || [ -z "$(_z2_tgt)" ]; then
+		echo "ОШИБКА: не определил релиз и платформу роутера в /etc/openwrt_release"
+		return 1
 	fi
+	# Каталог строится по реальному релизу и платформе, а не зашит в 24.10/mediatek/filogic
+	base_url="https://packages.routerich.ru/$(_z2_branch)/$(_z2_tgt)/routerich/"
+	if [ "$PKG" = "apk" ]; then raz="apk"; else raz="ipk"; fi
 
 	local tmp="$JOBS_DIR/install_z2_tmp"; rm -rf "$tmp"; mkdir -p "$tmp"; cd "$tmp" || return 1
 
-	echo "==> Ищем актуальный пакет Zapret2 в $base_url"
-	ZM_FETCH_ANY=1
-	_zm_fetch "$base_url" index.html 15 || { ZM_FETCH_ANY=""; echo "ОШИБКА: не удалось получить список пакетов — $ZM_FETCH_ERR"; return 1; }
-	ZM_FETCH_ANY=""
+	local files=""
 
-	local main_file luci_file
 	if [ "$PKG" = "apk" ]; then
-		main_file=$(_z2_idx_pick zapret2 apk < index.html)
-		luci_file=$(_z2_idx_pick luci-app-zapret2 apk < index.html)
+		echo "==> Ищем актуальный пакет Zapret2 в $base_url"
+		ZM_FETCH_ANY=1
+		_zm_fetch "$base_url" idx.html 15 || { ZM_FETCH_ANY=""; echo "ОШИБКА: не удалось получить список пакетов — $ZM_FETCH_ERR"; return 1; }
+		ZM_FETCH_ANY=""
+		local main_file luci_file
+		main_file=$(_z2_idx_pick zapret2 apk < idx.html)
+		luci_file=$(_z2_idx_pick luci-app-zapret2 apk < idx.html)
+		[ -n "$main_file" ] || { echo "ОШИБКА: пакет zapret2 не найден в репозитории"; return 1; }
+		echo "==> Скачиваем $main_file"
+		_zm_get "${base_url}${main_file}" "$main_file" "" 60 || { echo "ОШИБКА скачивания $main_file"; return 1; }
+		if [ -n "$luci_file" ]; then
+			echo "==> Скачиваем $luci_file"
+			_zm_get "${base_url}${luci_file}" "$luci_file" "" 60
+		fi
+		[ "$upd" = 1 ] && _z2_keep_save
+		echo "==> Обновляем список пакетов"
+		$UPDATE
+		echo "==> Устанавливаем"
+		_zm_arch_accept aarch64_cortex-a53
+		$INSTALL ./*.apk || { _z2_keep_restore >/dev/null; echo "ОШИБКА установки"; return 1; }
 	else
-		main_file=$(_z2_idx_pick zapret2 ipk < index.html)
-		luci_file=$(_z2_idx_pick luci-app-zapret2 ipk < index.html)
+		# OpenWrt 24.10 и младше — opkg. Имена, размеры и суммы берём из Packages,
+		# а не из HTML-листинга: только так видно, что пакет скачался целиком.
+		echo "==> Готовим зависимости"
+		if ! _z2_opkg_prep "$base_url"; then
+			echo "ОШИБКА: не удалось поставить пакеты, от которых зависит Zapret2"
+			_z2_keep_restore >/dev/null
+			return 1
+		fi
+
+		echo "==> Читаем индекс пакетов Zapret2"
+		local idx="$tmp/Packages" st fn sz sh
+		if ! _z2_dl "$base_url/Packages" "$idx" "" "" "индекс Zapret2"; then
+			: > "$idx"
+			_zm_fetch "$base_url" "$tmp/idx.html" 20 || true
+		fi
+		if [ -s "$idx" ] && ! grep -q '^Package: zapret2$' "$idx" 2>/dev/null; then
+			echo "   ! индекс пришёл не целиком — берём имена из листинга"
+			: > "$idx"
+			if [ ! -s "$tmp/idx.html" ]; then _zm_fetch "$base_url" "$tmp/idx.html" 20 || true; fi
+		fi
+
+		for p in zapret2 luci-app-zapret2; do
+			st=""; fn=""; sz=""; sh=""
+			if [ -s "$idx" ]; then
+				st="$(_z2_stanza "$idx" "$p")"
+				if [ -n "$st" ]; then
+					fn="$(_z2_field "$st" Filename)"
+					sz="$(_z2_field "$st" Size)"
+					sh="$(_z2_field "$st" SHA256sum)"
+				fi
+			fi
+			if [ -z "$fn" ] && [ -s "$tmp/idx.html" ]; then
+				fn="$(_z2_idx_pick "$p" ipk < "$tmp/idx.html")"
+			fi
+			if [ -z "$fn" ]; then
+				if [ "$p" = zapret2 ]; then
+					echo "ОШИБКА: пакет zapret2 не найден в репозитории"
+					_z2_keep_restore >/dev/null
+					return 1
+				fi
+				echo "   ! luci-app-zapret2 не найден — панель встанет без web-интерфейса"
+				continue
+			fi
+			echo "==> Скачиваем $fn"
+			if ! _z2_dl "${base_url}${fn}" "$tmp/$fn" "$sz" "$sh" "$fn"; then
+				echo "ОШИБКА скачивания $fn"
+				_z2_keep_restore >/dev/null
+				return 1
+			fi
+			files="$files $tmp/$fn"
+		done
+
+		[ "$upd" = 1 ] && _z2_keep_save
+
+		echo "==> Устанавливаем"
+		_zm_arch_accept aarch64_cortex-a53
+		# shellcheck disable=SC2086
+		if ! $INSTALL $files; then
+			if [ "$Z2_FORCE_DEPENDS" = 1 ]; then
+				echo "   ! ставим с --force-depends: без этого не обойтись, пока не встанет ncat"
+				# shellcheck disable=SC2086
+				opkg install --force-depends $files || { _z2_keep_restore >/dev/null; echo "ОШИБКА установки"; return 1; }
+			else
+				_z2_keep_restore >/dev/null
+				echo "ОШИБКА установки"
+				return 1
+			fi
+		fi
+		if [ -x /opt/zapret2/nfq2/nfqws2 ] && [ -f /etc/init.d/zapret2 ]; then
+			echo "   ✓ zapret2 и его файлы на месте"
+		else
+			echo "   !! пакет отчитался об установке, но файлов нет — проверьте вывод выше"
+		fi
 	fi
-	[ -z "$main_file" ] && { echo "ОШИБКА: пакет zapret2 не найден в репозитории"; return 1; }
-
-	echo "==> Скачиваем $main_file"
-	_zm_get "${base_url}${main_file}" "$main_file" "" 60 || { echo "ОШИБКА скачивания $main_file"; return 1; }
-	if [ -n "$luci_file" ]; then
-		echo "==> Скачиваем $luci_file"
-		_zm_get "${base_url}${luci_file}" "$luci_file" "" 60
-	fi
-
-	[ "$upd" = 1 ] && _z2_keep_save
-
-	echo "==> Обновляем список пакетов"
-	$UPDATE
-
-	echo "==> Устанавливаем"
-	_zm_arch_accept aarch64_cortex-a53
-	$INSTALL ./*."$raz" || { _z2_keep_restore >/dev/null; echo "ОШИБКА установки"; return 1; }
 	_nochange_restore zapret2
 	[ "$upd" = 1 ] && _z2_keep_restore
 
