@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.110
+# Version: 5.111
 ZM_VERSION_EOF
 set -e
 
@@ -2666,7 +2666,6 @@ _z2_luci_path() {
 }
 
 _z2_arch() { awk -F\' '/DISTRIB_ARCH/ {print $2}' /etc/openwrt_release 2>/dev/null; }
-_z2_arch_ok() { case "$(_z2_arch)" in aarch64_*) return 0 ;; esac; return 1; }
 
 Z2_IDX_TTL=21600
 
@@ -21070,6 +21069,22 @@ _z2_beat() { # таймаут шаг описание команда...
 	return "$rc"
 }
 
+# Запуск init-скрипта: stdin отвязан. Без этого скрипт службы может ждать ввода
+# и висеть навсегда — снаружи это выглядит как «установка зависла».
+_z2_svc() { /etc/init.d/zapret2 "$@" </dev/null; }
+
+# Ждёт, пока служба поднимется, и пишет, сколько уже ждём. Возвращает 0, если поднялась.
+_z2_wait_up() { # секунд
+	local n="${1:-20}" i=0
+	while [ "$i" -lt "$n" ]; do
+		if _z2_run; then return 0; fi
+		sleep 1
+		i=$((i + 1))
+		if [ $((i % 5)) = 0 ]; then printf '     ... %s с — ждём запуска nfqws2\n' "$i"; fi
+	done
+	_z2_run
+}
+
 _z2_len() { # Content-Length, если сервер его отдаёт
 	local n=""
 	if _zm_has curl; then
@@ -21254,8 +21269,8 @@ _do_install_zapret2_core() {
 	t0="$(date +%s)"
 	[ -x /etc/init.d/zapret2 ] && ! _zm_boot zapret2 && boot=0
 	arch="$(_z2_arch)"
-	if ! _z2_arch_ok; then
-		echo "ОШИБКА: Zapret2 работает только на 64-битных ARM-роутерах (aarch64), у этого роутера — ${arch:-архитектура не определена}"
+	if [ -z "$arch" ]; then
+		echo "ОШИБКА: не удалось определить архитектуру роутера (DISTRIB_ARCH в /etc/openwrt_release)"
 		return 1
 	fi
 	if [ -f /etc/init.d/zapret ] && [ ! -f "$EXPERT_MODE_FILE" ]; then
@@ -21264,7 +21279,7 @@ _do_install_zapret2_core() {
 	fi
 	_ensure_deps
 
-	local rel br tag pick file pkarch url tmp zdir main_f luci_f ext cfg_bak zi run
+	local rel br tag pick file pkarch url tmp zdir main_f luci_f ext run
 	rel="$(_z2_rel)"; br="$(_z2_branch)"
 	if [ -z "$rel" ] || [ -z "$br" ]; then
 		echo "ОШИБКА: не удалось прочитать /etc/openwrt_release — версия OpenWrt неизвестна"
@@ -21350,8 +21365,6 @@ _do_install_zapret2_core() {
 	fi
 
 	echo "==> Копируем стратегию"
-	cfg_bak="$tmp/zapret2.prev"
-	[ -f /etc/config/zapret2 ] && cp -p /etc/config/zapret2 "$cfg_bak" 2>/dev/null
 	mkdir -p /opt/zapret2/ipset /opt/zapret2/init.d/openwrt/custom.d 2>/dev/null || true
 	if _nochange_fetch /etc/config/zapret2 "$Z2_DEF_URL"; then
 		echo "   ✓ стратегия записана в /etc/config/zapret2"
@@ -21362,45 +21375,60 @@ _do_install_zapret2_core() {
 	_z2_fetch_missing /opt/zapret2/ipset/zapret_hosts_user_exclude.txt "$EXCLUDE_URL" || true
 	_z2_fetch_missing /opt/zapret2/init.d/openwrt/custom.d/50-discord_media.sh "${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/50-discord_media.sh" || true
 
-	echo "==> Запускаем Zapret2"
 	if [ "$boot" = 0 ]; then
-		/etc/init.d/zapret2 disable >/dev/null 2>&1
+		_z2_svc disable >/dev/null 2>&1
 		echo "   · автозапуск оставлен выключенным, как был"
 	else
-		/etc/init.d/zapret2 enable >/dev/null 2>&1 || true
+		_z2_svc enable >/dev/null 2>&1 || true
 	fi
-	/etc/init.d/zapret2 restart >/dev/null 2>&1 || true
-	zi=0; run=0
-	while [ "$zi" -lt 8 ]; do
-		if _z2_run; then run=1; break; fi
-		sleep 1
-		zi=$((zi + 1))
-	done
+
+	# Стратегия из GitHub ссылается на blob_* — это файлы-заглушки (fake), без них
+	# nfqws2 не стартует. Проверка ниже докачивает недостающие сама, как в карточке «Блобы».
+	echo "==> Проверяем блобы под эту стратегию"
+	_z2_blob_verify "$JOBS_DIR/z2_blobs.json"
+
+	echo "==> Запускаем Zapret2"
+	if _z2_run; then
+		_z2_beat 90 "" "Перезапускаем службу на новой стратегии" _z2_svc restart || true
+	else
+		_z2_beat 90 "" "Запускаем службу" _z2_svc start || true
+	fi
+	run=0
+	_z2_wait_up 25 && run=1
+
+	if [ "$run" != 1 ]; then
+		echo "   ! не поднялся с первого раза — проверяем блобы ещё раз и пробуем снова"
+		_z2_blob_verify "$JOBS_DIR/z2_blobs.json"
+		_z2_beat 90 "" "Ещё одна попытка запуска" _z2_svc restart || true
+		_z2_wait_up 20 && run=1
+	fi
+
 	if [ "$run" = 1 ]; then
 		echo "   ✓ Zapret2 запущен"
 	else
-		echo "   !! Zapret2 не поднялся со стратегией с GitHub"
-		if [ -f "$cfg_bak" ]; then
-			echo "      возвращаем конфиг, с которым пакет установился — так хотя бы не останется без обхода"
-			cp -p "$cfg_bak" /etc/config/zapret2
-			/etc/init.d/zapret2 restart >/dev/null 2>&1 || true
-			zi=0
-			while [ "$zi" -lt 6 ]; do
-				if _z2_run; then echo "      ✓ Zapret2 запущен на конфиге из пакета"; break; fi
-				sleep 1
-				zi=$((zi + 1))
-			done
+		echo "   !! Zapret2 не запустился"
+		if command -v logread >/dev/null 2>&1; then
+			logread -e zapret2 2>/dev/null | tail -n 8 | sed 's/^/      /'
 		fi
+		echo "      откройте карточку «Блобы» и нажмите «Проверить» — не хватает файлов-заглушек;"
+		echo "      после догрузки нажмите «Перезапустить»"
 	fi
 
-	# пункт меню в LuCI появляется только после сброса кэша
+	# Пункт меню в LuCI появляется после сброса кэша меню. rpcd здесь НЕ перезапускаем:
+	# его рестарт стирает сессии и выбрасывает из панели на форму входа.
 	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
-	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd restart >/dev/null 2>&1
+	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1
 
 	cd /
 	rm -rf "$tmp"
-	rm -f "$JOBS_DIR/z2.index.ts" 2>/dev/null || true
-	echo "==> Готово, Zapret2 установлен за $(_z2_dur $(( $(date +%s) - t0 )))"
+	if [ "$run" = 1 ]; then
+		echo "==> Готово, Zapret2 установлен и запущен за $(_z2_dur $(( $(date +%s) - t0 )))"
+		return 0
+	fi
+	echo "==> Zapret2 установлен за $(_z2_dur $(( $(date +%s) - t0 ))), но служба не запустилась"
+	echo "    установка сама догрузила всё, что нашла; если причиной были файлы-заглушки —"
+	echo "    откройте карточку «Блобы», нажмите «Проверить», затем «Перезапустить»"
+	return 1
 }
 
 do_remove_zapret2() {
@@ -21816,9 +21844,6 @@ zapret2_action() {
 		install|update)
 			if [ ! -f /etc/init.d/zapret2 ] && [ -f /etc/init.d/zapret ] && [ ! -f "$EXPERT_MODE_FILE" ]; then
 				echo '{"error":"Стоит Zapret — он несовместим с Zapret2. Чтобы поставить Zapret2, удалите Zapret."}'; return 1
-			fi
-			if ! _z2_arch_ok; then
-				printf '{"error":"%s"}\n' "$(esc "Zapret2 работает только на 64-битных ARM-роутерах (aarch64), у этого роутера — $(_z2_arch)")"; return 1
 			fi
 			job_start install_zapret2 do_install_zapret2 ;;
 		remove)         job_start remove_zapret2  do_remove_zapret2 ;;
@@ -64042,7 +64067,7 @@ function z2StratCard(view) {
 			var z2Block = d.zapret2 !== 'installed' && d.zapret === 'installed' && !d.expert;
 
 			if (z2Block) {
-				cards.appendChild(zm.blockCard(E('div', { 'class': 'zm-card' }), 'Zapret2', 'Только для 64-битных ARM-роутеров (aarch64). Несовместим с основным Zapret.', 'Стоит Zapret — он несовместим с Zapret2. Чтобы поставить Zapret2, удалите Zapret.'));
+				cards.appendChild(zm.blockCard(E('div', { 'class': 'zm-card' }), 'Zapret2', '', 'Стоит Zapret — он несовместим с Zapret2. Чтобы поставить Zapret2, удалите Zapret.'));
 				return;
 			}
 			var z2Card = E('div', { 'class': 'zm-card' }, [
@@ -64060,7 +64085,6 @@ function z2StratCard(view) {
 						(d.zapret2 === 'installed' && d.zapret2_upd) ? E('span', { 'class': 'zm-badge zm-warn', 'style': 'margin-left:8px', 'title': 'В репозитории есть версия новее' }, [ E('span', { 'class': 'zm-dot' }), 'есть ' + String(d.zapret2_latest || 'новее') ]) : ''
 					])
 				]),
-				E('p', { 'class': 'zm-hint' }, 'Только для 64-битных ARM-роутеров (aarch64). Несовместим с основным Zapret.'),
 				E('div', { 'class': 'zm-actions' }, z2Actions)
 			]);
 			if (d.zapret2 !== 'installed') z2Card.removeChild(z2Card.querySelector('.zm-z2-ver'));
@@ -64176,7 +64200,7 @@ function z2StratCard(view) {
 					if (ok && (action === 'install' || action === 'remove')) {
 						view.bannerEl.innerHTML = '';
 						view.bannerEl.appendChild(action === 'install'
-							? zm.refreshBanner('В меню LuCI добавлен пункт Zapret2 — выйдите и зайдите заново, чтобы он открывался.')
+							? zm.refreshBanner('Пункт Zapret2 добавлен в меню LuCI — обновите страницу, чтобы он появился.')
 							: zm.refreshBanner('Пункт Zapret2 убран из меню LuCI — обновите страницу.', false));
 					}
 				});
