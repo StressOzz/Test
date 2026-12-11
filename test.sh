@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.110
+# Version: 5.109
 ZM_VERSION_EOF
 set -e
 
@@ -63375,18 +63375,18 @@ function z2StratCard(view) {
 			var logText = '', settled = false;
 			// снимок формы: пока он совпадает с текущими полями, применять нечего
 			var base = '';
-			var SEL = { 'class': 'cbi-input-select', 'style': 'flex:1 1 auto; min-width:0; width:auto; max-width:100%' };
-			var SEL2 = { 'class': 'cbi-input-select', 'style': 'flex:0 1 15em; min-width:9em; width:auto' };
-			var INP = { 'class': 'cbi-input-text', 'style': 'width:9.5em; font-family:monospace', 'inputmode': 'numeric' };
+			// Ширину задаёт сетка .zm-fs2-form: свои flex/width тут только мешают.
+			var SEL = { 'class': 'cbi-input-select', 'style': 'width:100%; max-width:100%; min-width:0' };
+			var INP = { 'class': 'cbi-input-text', 'style': 'width:100%; min-width:0; font-family:monospace', 'inputmode': 'numeric' };
 			var fileSel = E('select', SEL);
 			var gfSel = E('select', SEL);
 			var gfTcp = E('input', INP);
 			var gfUdp = E('input', INP);
-			var gameSel = E('select', SEL2);
-			var discSel = E('select', SEL2);
+			var gameSel = E('select', SEL);
+			var discSel = E('select', SEL);
 			var ytSel = E('select', SEL);
-			var tcpWrap = E('span', { 'class': 'zm-hint' }, 'TCP');
-			var udpWrap = E('span', { 'class': 'zm-hint' }, 'UDP');
+			var tcpWrap = E('span', { 'class': 'zm-fs2-tag' }, 'TCP');
+			var udpWrap = E('span', { 'class': 'zm-fs2-tag' }, 'UDP');
 			// Панель «что стоит сейчас»: имя набора и его характеристики из последней замены.
 			// Стратегии при смене полей не читаем — разбор только по кнопке «Заменить».
 			var curBox = E('div', { 'class': 'zm-fs2-cur', 'style': 'display:none' });
@@ -63497,12 +63497,32 @@ function z2StratCard(view) {
 				refreshB();
 			}
 
+			// Длинное имя файла браузер обрезает в селекте без многоточия — дублируем значение
+			// в подсказку, чтобы его можно было прочитать целиком, не раздвигая карточку.
+			function tipSel(sel) {
+				function upd() {
+					var o = sel.options[sel.selectedIndex];
+					sel.title = o ? o.textContent : '';
+				}
+				sel.addEventListener('change', upd);
+				sel.zmTip = upd;
+				upd();
+			}
+			function tips() {
+				[fileSel, gfSel, gameSel, discSel, ytSel].forEach(function(s) { if (s.zmTip) s.zmTip(); });
+			}
+			[fileSel, gfSel, gameSel, discSel, ytSel].forEach(tipSel);
+			function fsRow(label, node) {
+				return E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, label), node ]);
+			}
+
 			function setVal(sel, v) {
 				var i, want = String(v || '').replace(/\.bin$/, '');
 				if (!want) return false;
 				for (i = 0; i < sel.options.length; i++) {
 					if (String(sel.options[i].value).replace(/\.bin$/, '') === want) {
 						sel.value = sel.options[i].value;
+						if (sel.zmTip) sel.zmTip();
 						return true;
 					}
 				}
@@ -63518,6 +63538,7 @@ function z2StratCard(view) {
 					sel.appendChild(o);
 				});
 				if (pick) setVal(sel, pick);
+				if (sel.zmTip) sel.zmTip();
 			}
 			// Что стоит сейчас: имя набора и его характеристики. Если применять было нечего — панели нет.
 			function curFace(n) { return String(n || "").replace(/\.bin$/, ""); }
@@ -63616,6 +63637,7 @@ function z2StratCard(view) {
 					if (last.gf_udp) gfUdp.value = last.gf_udp;
 					if (last.game) setVal(gameSel, last.game);
 					if (last.discord) setVal(discSel, last.discord);
+					tips();
 					ulOn = String(res.ulist) === '1';
 					cur = {
 						name: c.name || '', live: !!c.live, first: res.now || '',
@@ -63761,21 +63783,14 @@ function z2StratCard(view) {
 					'Сначала выставьте, что нужно, и нажмите «Заменить» — файл читается и применяется только в этот момент. ' +
 					'Порты захвата, списки, домены, ipset, блобы и lua подставляются из файла и доскачиваются сами.'),
 				curBox,
-				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Стратегия'), fileSel ]),
-				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Игровой фильтр'), gfSel ]),
-				E('div', { 'class': 'zm-row' }, [
-					E('span', { 'class': 'zm-label' }, 'Порты игры'),
-					tcpWrap, gfTcp, udpWrap, gfUdp
-				]),
-				E('div', { 'class': 'zm-row' }, [
-					E('span', { 'class': 'zm-label' }, 'Фейк game'),
-					gameSel,
-					E('span', { 'class': 'zm-label', 'style': 'margin-left:10px' }, 'Фейк discord'),
-					discSel
-				]),
-				E('div', { 'class': 'zm-row' }, [
-					E('span', { 'class': 'zm-label' }, 'YouTube WS'),
-					ytSel
+				// Все поля в одном блоке: подписи одной колонкой, поля одной ширины.
+				E('div', { 'class': 'zm-fs2-form' }, [
+					fsRow('Стратегия', fileSel),
+					fsRow('Игровой фильтр', gfSel),
+					fsRow('Порты игры', E('div', { 'class': 'zm-fs2-ports' }, [ tcpWrap, gfTcp, udpWrap, gfUdp ])),
+					fsRow('Фейк game', gameSel),
+					fsRow('Фейк discord', discSel),
+					fsRow('YouTube WS', ytSel)
 				]),
 				ulBox,
 				E('div', { 'class': 'zm-actions' }, [ applyB, checkB ]),
@@ -64379,6 +64394,37 @@ html.zm-theme-dark .zm-tile.zm-tile-off { color: #ff7b72; }
 html.zm-theme-dark .zm-refresh-banner { color: #e3b341; }
 
 .zm-actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin: 14px 0; }
+/* Форма Flowseal: подпись слева, поле справа, у всех строк одни и те же колонки.
+   Раньше строки были flex-ом: подпись подпирала поле, селект уезжал за край
+   карточки, длинное значение обрезалось, а страница уезжала в горизонтальную прокрутку. */
+.zm-fs2-form { display: flex; flex-direction: column; gap: 10px; margin: 14px 0 0; }
+.zm-fs2-form > .zm-row { display: grid; grid-template-columns: 8.6em minmax(0, 1fr); align-items: center; gap: 4px 12px; margin: 0; font-size: 13px; }
+.zm-fs2-form > .zm-row > .zm-label { min-width: 0; line-height: 1.35; }
+.zm-fs2-form select, .zm-fs2-form input { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; margin: 0; }
+.zm-fs2-form select { text-overflow: ellipsis; }
+/* Общая сетка на всю форму: колонку подписи задаёт самая длинная подпись, поэтому
+   все подписи стоят столбиком и все поля начинаются с одного x. Где display:contents
+   не понимают, остаётся сетка в каждой строке с колонкой подписи 8.6em. */
+@supports (display: contents) {
+	.zm-fs2-form { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 10px 12px; }
+	.zm-fs2-form > .zm-row { display: contents; }
+}
+
+/* Порты игры: TCP и UDP делят строку поровну, значения видны целиком */
+.zm-fs2-ports { display: grid; grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 8px; min-width: 0; }
+.zm-fs2-ports > .zm-fs2-tag { font-size: 12px; opacity: .6; white-space: nowrap; }
+
+/* Средняя ширина: две пары «подпись + поле» уже не влезают — TCP и UDP друг под другом */
+@media (max-width: 740px) {
+	.zm-fs2-ports { grid-template-columns: auto minmax(0, 1fr); }
+}
+
+/* Узкая панель: подпись встаёт над полем, сетка возвращается к построчной */
+@media (max-width: 560px) {
+	.zm-fs2-form { display: flex; flex-direction: column; align-items: stretch; gap: 3px; }
+	.zm-fs2-form > .zm-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; margin-bottom: 7px; }
+}
+
 .zm-fs2-list { margin: 10px 0 0; max-height: 22em; overflow: auto; border: 1px solid rgba(128,128,128,.25); border-radius: 6px; }
 .zm-fs2-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .zm-fs2-table th { text-align: left; font-weight: 600; padding: 5px 8px; opacity: .7; border-bottom: 1px solid rgba(128,128,128,.25); }
