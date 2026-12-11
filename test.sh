@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.109
+# Version: 5.110
 ZM_VERSION_EOF
 set -e
 
@@ -21566,40 +21566,65 @@ _z2c_apply() {
 }
 
 # ---------------------------------------------------------------- YouTube WS: починка готового конфига
-# Секцию GooglevideoWS рождает конвертер .bat, и он добавляет к ней то, что
-# WS-профилю на роутере только мешает: list filter_l7 'tls' (Flowseal: без него
-# заметно стабильнее), list hostlist 'list_hosts_youtube' (профилю нужен только
-# googlevideo.com) и ip_id=zero (на роутере ведёт себя иначе). Плюс проверяем
-# --ipcache-hostname=1: без него wssize не срабатывает вовсе.
+# Секцию GooglevideoWS рождает конвертер .bat, и он приводит её к виду, который на
+# роутере не работает. Flowseal в теме #19421 (комментарий 20158452) перечислил, что
+# именно нужно поправить, и здесь ровно этот список:
+#   · --ipcache-hostname=1 в начале скрипта — без него wssize не срабатывает;
+#   · list filter_l7 'tls' убрать — без него заметно стабильнее;
+#   · ip_id=zero заменить на ip_id=seq:ip_id_conn (на роутере ведёт себя иначе);
+#   · вместо хостлиста list_hosts_youtube — только домен googlevideo.com.
+# Последний пункт — причина, по которой конвертер .bat сам по себе не годится: он
+# вырезает --hostlist-domains= из скрипта и уносит домен в отдельный список. Секция
+# остаётся с list hostlist, а профилю нужен один домен, поэтому строку снимаем, а
+# домен возвращаем в скрипт (он обязан стоять выше desync-правил).
 # Правим уже записанный конфиг, поэтому починка доезжает и до тех, кто
 # импортировал стратегии раньше. Возврат 0 — файл изменён, 1 — править нечего.
 _ws_normalize() {
-	local src="$1" dst="$2" sect="${WS_SEC:-GooglevideoWS}" ws ip rc
+	local src="$1" dst="$2" sect="${WS_SEC:-GooglevideoWS}" ws rc
 	[ -f "$src" ] || return 1
 	[ -n "$dst" ] || return 1
 	# Проход 1: какие секции стратегий — наши. Имя секции приходит из .bat и может
 	# быть любым, поэтому смотрим ещё и на профиль внутри скрипта (--name=GooglevideoWS).
+	# ip — есть --ipcache-hostname, dom — домен записан прямо в скрипте, nm — есть --name=,
+	# sc — в секции вообще есть option script (без него домен вписать некуда),
+	# ml — option script многострочный (кавычка не закрыта на той же строке).
 	ws="$(awk -v S="$sect" '
 		function secname(l,   n) {
 			n = l; sub(/^config strategy[ \t]+/, "", n); gsub(/[\047"]/, "", n); return n
 		}
-		/^config strategy[ \t]/ { idx++; mine[idx] = (secname($0) == S); ip[idx] = 0; cur = idx; next }
+		function qc(s,   i, n) {
+			n = 0
+			for (i = 1; i <= length(s); i++) if (substr(s, i, 1) == "\047") n++
+			return n
+		}
+		/^config strategy[ \t]/ { idx++; mine[idx] = (secname($0) == S); sc[idx] = 0; ml[idx] = 0; cur = idx; next }
 		/^config[ \t]/ { cur = 0 }
-		cur && /--name=GooglevideoWS/ { mine[cur] = 1 }
+		cur && /--name=GooglevideoWS/ { mine[cur] = 1; nm[cur] = 1 }
 		cur && /--ipcache-hostname=/ { ip[cur] = 1 }
 		cur && /--hostlist-domains=/ { dom[cur] = 1 }
-		END { for (i = 1; i <= idx; i++) if (mine[i]) printf "%d %d %d,", i, ip[i], dom[i] }
+		cur && /^[ \t]*option[ \t]+script[ \t]/ { sc[cur] = 1; if (qc($0) % 2 == 1) ml[cur] = 1 }
+		END { for (i = 1; i <= idx; i++) if (mine[i]) printf "%d %d %d %d %d %d,", i, ip[i], dom[i], nm[i], sc[i], ml[i] }
 	' "$src" 2>/dev/null)"
 	[ -n "$ws" ] || return 1
-	# Проход 2: чистим только эти секции
-	awk -v WS="$ws" '
+	# Проход 2: чистим только эти секции. Правила — ровно из рабочих стратегий Flowseal:
+	#   · list filter_l7 'tls' убираем: без него заметно стабильнее;
+	#   · list hostlist убираем: профилю нужен не весь список YouTube, а только домен
+	#     googlevideo.com, и он должен стоять в самом скрипте (--hostlist-domains=);
+	#   · домен дописываем в начало скрипта, если его там нет — иначе профиль накрыл бы
+	#     весь TCP/443 на IPv4 (правило действует на всё, что идёт ниже него);
+	#   · ip_id=zero на роутере ведёт себя иначе — правим на seq:ip_id_conn;
+	#   · --ipcache-hostname=1 обязателен и тоже ставится в начало: без него wssize
+	#     не срабатывает.
+	awk -v WS="$ws" -v D="--hostlist-domains=googlevideo.com" '
 		BEGIN {
 			n = split(WS, a, ",")
 			for (i = 1; i <= n; i++) {
 				if (a[i] == "") continue
-				# b[1] — номер секции, b[2] — есть ли ipcache, b[3] — есть ли hostlist-domains
+				# b[1] — секция, b[2] — ipcache, b[3] — домен в скрипте,
+				# b[4] — --name=, b[5] — option script, b[6] — многострочный script
 				split(a[i], b, " ")
-				insec[b[1]] = 1; hasip[b[1]] = b[2]; dmv[b[1]] = b[3]
+				insec[b[1]] = 1; hasip[b[1]] = b[2]; indom[b[1]] = b[3]
+				hasnm[b[1]] = b[4]; hassc[b[1]] = b[5]; multi[b[1]] = b[6]
 			}
 		}
 		/^config strategy[ \t]/ { idx++; inws = (idx in insec) ? 1 : 0; print; next }
@@ -21607,15 +21632,35 @@ _ws_normalize() {
 		{
 			if (!inws) { print; next }
 			if ($0 ~ /^[ \t]*list[ \t]+filter_l7[ \t]/) { ch = 1; next }
-			# Хостлист убираем только если в скрипте есть --hostlist-domains=: иначе
-			# секция осталась бы вообще без ограничения по домену и полезла бы на весь 443.
+			# hostlist снимаем только когда есть куда вписать домен, иначе секция
+			# осталась бы вообще без ограничения по домену
 			if ($0 ~ /^[ \t]*list[ \t]+hostlist[ \t]/) {
-				if (dmv[idx] == 1) { ch = 1; next }
+				if (indom[idx] == 1 || hassc[idx] == 1) { ch = 1; next }
 				print; next
 			}
 			if ($0 ~ /ip_id=zero/) { gsub(/ip_id=zero/, "ip_id=seq:ip_id_conn"); ch = 1 }
-			if (hasip[idx] != 1 && $0 ~ /--name=[^ \t]/) {
+			if (hasip[idx] != 1 && hasnm[idx] == 1 && $0 ~ /--name=[^ \t]/) {
 				sub(/--name=[^ \t]+/, "& --ipcache-hostname=1"); ch = 1
+			}
+			if ($0 ~ /^[ \t]*option[ \t]+script[ \t]/) {
+				addip = (hasip[idx] != 1 && hasnm[idx] != 1)
+				adddm = (indom[idx] != 1)
+				if (!addip && !adddm) { print; next }
+				ch = 1
+				if (multi[idx] == 1) {
+					# многострочный script: дописываем строками сразу после первого
+					# токена, чтобы новые правила стояли выше desync-правил
+					print
+					if (addip) print "--ipcache-hostname=1"
+					if (adddm) print D
+					next
+				}
+				# однострочный: вписываем внутрь кавычек, сразу после первого токена —
+				# иначе пустая первая строка значения, а в конец нельзя: домен обязан
+				# стоять выше desync-правил
+				if (adddm) sub(/script[ \t]+[\047"][^ \t\047"]*/, "&\n" D)
+				if (addip) sub(/script[ \t]+[\047"][^ \t\047"]*/, "&\n--ipcache-hostname=1")
+				print; next
 			}
 			print
 		}
@@ -21634,7 +21679,7 @@ _z2c_put() {
 	wsfix="$ZM_STATE_DIR/zapret2.ws"
 	if _ws_normalize "$src" "$wsfix"; then
 		src="$wsfix"
-		echo "   · секция WS-профиля приведена в рабочий вид (без filter_l7, без list_hosts_youtube, ip_id=seq:ip_id_conn, ipcache-hostname=1)" >&2
+		echo "   · секция WS-профиля приведена к рабочему виду Flowseal (ipcache-hostname=1 и домен googlevideo.com в начале, без filter_l7 и без list_hosts_youtube, ip_id=seq:ip_id_conn)" >&2
 	fi
 	# Список исключений держим свежим на каждой смене стратегии.
 	_z2_exclude_refresh || true
@@ -24058,9 +24103,9 @@ wssize_retry|wssize-retry.lua"
 #   · ip_id=zero на роутере ведёт себя иначе, нужен ip_id=seq:ip_id_conn
 #     (у fake — rnd);
 #   · filter_l7 'tls' в секции WS-профиля только мешает;
-#   · хостлист list_hosts_youtube не нужен: профиль сам берёт googlevideo.com.
-# Последние два пункта вычищаются из готового конфига в _ws_normalize: секцию
-# рождает конвертер .bat, и они появляются там помимо нашей воли.
+#   · хостлист list_hosts_youtube не нужен: профилю нужен только домен googlevideo.com.
+#     Конвертер .bat ставит хостлист сам, перенося туда домен, поэтому строку снимаем,
+#     а домен возвращаем в скрипт — в _ws_normalize, уже на готовом конфиге.
 FS2_YTWS_DEF="ws-disorder"
 FS2_YTWS_OPTS='--lua-init=@"..\lua\wssize-compensate.lua" --lua-init=@"..\lua\wssize-retry.lua"'
 FS2_YTWS_BASE='--name=GooglevideoWS --ipcache-hostname=1 --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello'
