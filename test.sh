@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.110
+# Version: 5.109
 ZM_VERSION_EOF
 set -e
 
@@ -608,12 +608,6 @@ _zm_fetch_one() {
 	return 1
 }
 _zm_size_txt() { local b="${1:-0}"; if [ "$b" -lt 1024 ]; then echo "$b Б"; elif [ "$b" -lt 1048576 ]; then echo "$(( (b + 512) / 1024 )) КБ"; else awk -v b="$b" 'BEGIN { printf "%.1f МБ\n", b / 1048576 }'; fi; }
-_zm_get() {
-	local nm="${3:-${1##*/}}"
-	if _zm_fetch "$1" "$2" "${4:-120}"; then echo "   ✓ $nm — $(_zm_size_txt "$ZM_FETCH_SIZE")"; return 0; fi
-	echo "   !! $nm — не скачался: $ZM_FETCH_ERR"
-	return 1
-}
 gh_mirrors() { _zm_ghp_load; [ "$ZM_GHP_MODE" = auto ] && echo $(_zm_ghp_order); return 0; }
 gh_net() {
 	_zm_ghp_load
@@ -1019,7 +1013,7 @@ monitor_snapshot() {
 	if [ -n "$4" ]; then printf ',"zram":[%s,%s,%s,%s]' "$1" "$2" "$3" "$4"; else printf ',"zram":null'; fi
 	printf ',"fan":%s' "${fan:-null}"
 	printf ',"freq":%s,"leases":%s,"temps":[%s],"htop":{"inst":%s,"ttyd":%s,"open":%s},%s}\n' \
-		"$((t / 1000))" "$(cat /tmp/dhcp.leases 2>/dev/null | grep -c .)" "$(_mon_temps)" \
+		"$((t / 1000))" "$(grep -c . /tmp/dhcp.leases 2>/dev/null)" "$(_mon_temps)" \
 		"$([ -x /usr/bin/htop ] && echo true || echo false)" "$([ -x /usr/bin/ttyd ] && echo true || echo false)" \
 		"$([ -s "$JOBS_DIR/htop.pid" ] && kill -0 "$(cat "$JOBS_DIR/htop.pid" 2>/dev/null)" 2>/dev/null && echo true || echo false)" "$(_mon_static)"
 }
@@ -1649,7 +1643,7 @@ _zm_tmo() {
 	  if kill -0 "$p" 2>/dev/null; then kill "$p" 2>/dev/null; sleep 1; kill -9 "$p" 2>/dev/null; fi ) >/dev/null 2>&1 </dev/null &
 	w=$!
 	wait "$p" 2>/dev/null; rc=$?
-	wait "$w" 2>/dev/null
+	kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
 	case "$rc" in 137|143) rc=124 ;; esac
 	return $rc
 }
@@ -11980,7 +11974,7 @@ _zmw_used() {
 	local h
 	h="$(printf '%04X' "$1")"
 	uci -q show uhttpd 2>/dev/null | grep -v '^uhttpd\.zmweb\.' | grep -E "\.listen_https?=" | tr ' ' '\n' | sed "s/'//g" | grep -q ":$1\$" && { echo "его уже слушает веб-сервер LuCI"; return 0; }
-	cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk -v h=":$h" '$4 == "0A" && substr($2, length($2) - 4) == h { f = 1 } END { exit !f }' && { echo "его уже занимает другая программа на роутере"; return 0; }
+	awk -v h=":$h" '$4 == "0A" && substr($2, length($2) - 4) == h { f = 1 } END { exit !f }' /proc/net/tcp /proc/net/tcp6 2>/dev/null && { echo "его уже занимает другая программа на роутере"; return 0; }
 	return 1
 }
 webui() {
@@ -21007,25 +21001,6 @@ _zp_boot_set() {
 	status
 }
 
-_z2_keep_files() { printf '%s\n' /etc/config/zapret2 /opt/zapret2/ipset/zapret_hosts_user_exclude.txt /opt/zapret2/ipset/zapret_hosts_discord.txt /opt/zapret2/init.d/openwrt/custom.d/50-discord_media.sh /opt/zapret2/init.d/openwrt/custom.d/50-wssize.sh; }
-_z2_keep_save() {
-	local k="$ZM_STATE_DIR/z2.keep" f
-	rm -rf "$k"; mkdir -p "$k" || return 1
-	_z2_keep_files | while read -r f; do [ -f "$f" ] && cp -p "$f" "$k/$(echo "$f" | sed 's#/#%#g')"; done
-	return 0
-}
-_z2_keep_restore() {
-	local k="$ZM_STATE_DIR/z2.keep" f b
-	[ -d "$k" ] || return 0
-	_z2_keep_files | while read -r f; do
-		b="$k/$(echo "$f" | sed 's#/#%#g')"
-		[ -f "$b" ] || continue
-		mkdir -p "$(dirname "$f")"
-		cp -p "$b" "$f.zm-keep" && mv -f "$f.zm-keep" "$f"
-	done
-	rm -rf "$k"
-	echo "   · Ваши настройки Zapret2 сохранены без изменений"
-}
 _z2_fetch_missing() {
 	[ -s "$1" ] && return 0
 	_nochange_fetch "$@"
@@ -21081,7 +21056,6 @@ Z2_GH_DL="https://github.com/$Z2_GH_REPO/releases/download"
 Z2_STEP_LOG="${Z2_STEP_LOG:-/tmp/z2-step.log}"
 
 _z2_rel()    { awk -F\' '/DISTRIB_RELEASE/ {print $2}' /etc/openwrt_release 2>/dev/null; }
-_z2_tgt()    { awk -F\' '/DISTRIB_TARGET/ {print $2}' /etc/openwrt_release 2>/dev/null; }
 _z2_branch() { _z2_rel | cut -d. -f1,2; }
 
 _z2_dur() { # секунды → «12 с», «1 мин 05 с»
@@ -22001,11 +21975,6 @@ z2_blob_check_result() {
 	if [ -s "$JOBS_DIR/z2_blobs.json" ]; then cat "$JOBS_DIR/z2_blobs.json"; else echo '{"error":"результат проверки пока не готов"}'; fi
 }
 
-_z2_blob_install() {
-	[ -f "$Z2_CONF" ] || return 0
-	_z2_blob_verify ""
-	return 0
-}
 
 z2_blob_set() {
 	local in="$ZM_STATE_DIR/zapret2.blob.in" names="$ZM_STATE_DIR/zapret2.blob.names" cur="$ZM_STATE_DIR/zapret2.blob.cur" new="$ZM_STATE_DIR/zapret2.blob.new" rc=0
@@ -25038,24 +25007,6 @@ _fs2_last_json() {
 
 # Стоит ли сейчас ровно то, что записала последняя замена: имена секций сверяем с конфигом.
 # 1 — все блоки на месте и включены, 0 — конфиг поменяли в другом месте (или блоки удалили).
-_fs2_cur_live() {
-	local secs
-	secs="$(sed -n 11p "$FS2_DIR/last" 2>/dev/null)"
-	[ -n "$secs" ] || return 1
-	[ -f "$Z2_CONF" ] || return 1
-	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -v S="$secs" '
-		BEGIN { n = split(S, w, " ") }
-		function flush() { if (cur != "" && en) have[cur] = 1; cur = ""; en = 0 }
-		/^config strategy / { flush(); cur = $0; sub(/^config strategy /, "", cur); gsub(/\047/, "", cur); gsub(/"/, "", cur); en = 1; next }
-		/^config / { flush(); next }
-		/^[ \t]*option enabled[ \t]/ { if (cur != "") { q = $0; sub(/^[ \t]*option enabled[ \t]+/, "", q); gsub(/[\047" \t]/, "", q); en = (q == "1") } }
-		END {
-			flush()
-			if (n == 0) { print 0; exit }
-			for (i = 1; i <= n; i++) if (w[i] != "" && !(w[i] in have)) { print 0; exit }
-			print 1
-		}'
-}
 
 # Отпечаток блока стратегий — ровно того, что заменяет _fs2_put. Порты, блобы и списки
 # лежат в других секциях, поэтому их правка отпечаток не сдвигает, а подмена конфига — да.
@@ -25200,11 +25151,6 @@ _fs2_add_list() {
 _fs2_sec_exists() { grep -qxF "config list '$1'" "$Z2_CONF" 2>/dev/null; }
 
 # Заводит секцию списка с указанным путём, если её ещё нет.
-_fs2_ensure_list_sec() {
-	local sec="$1" f="$2"
-	_fs2_sec_exists "$sec" || _fs2_add_list "$sec" "$f" || return 1
-	printf '%s' "$sec"
-}
 
 _fs2_ensure_list() {
 	local role="$1" want_sec want_file cur
@@ -25306,7 +25252,6 @@ _fs2_ports_write() {
 }
 
 # ---------------------------------------------------------------- блобы
-_fs2_hex() { od -An -v -tx1 "$1" 2>/dev/null | tr -d ' \n'; }
 
 # Таблица имён из lua/blobs.lua самого Flowseal (кэш на неделю).
 _fs2_blobmap() {
@@ -33152,7 +33097,7 @@ do_steer_excl() {
 	local rc nd np
 	_st_phase rules
 	rm -f "$ST_STOP_FLAG"
-	nd="$(cat "$ST_DIR/user/exclude.lst" 2>/dev/null | grep -c .)"; np="$(cat "$ST_DIR/user/exclude.pfx" 2>/dev/null | grep -c .)"
+	nd="$(grep -c . "$ST_DIR/user/exclude.lst" 2>/dev/null)"; np="$(grep -c . "$ST_DIR/user/exclude.pfx" 2>/dev/null)"
 	_rb_say "Исключения: доменов $nd, IP и подсетей $np$([ -s "$ST_TCH_XSETS" ] && echo ", готовых списков $(grep -c . "$ST_TCH_XSETS")")"
 	if _st_owns "steer-spec" && _st_work; then
 		if _st_use_vpn; then _st_spec_quick; else _st_spec_quick_warp; fi
@@ -34638,7 +34583,7 @@ $(_rb_svc_row "$id")
 ZM_ROW
 	sets="$(echo $sets | tr ',' ' ')"; pkd="$(echo $pkd | tr ',' ' ')"; pkp="$(echo $pkp | tr ',' ' ')"
 	plus=" $(_st_tch_plus_of "$id") "
-	if [ "$id" = custom ]; then echo "   → «$name»: доменов $(cat "$ST_CUSTOM.lst" 2>/dev/null | grep -c .), подсетей $(cat "$ST_CUSTOM.pfx" 2>/dev/null | grep -c .)" >&2
+	if [ "$id" = custom ]; then echo "   → «$name»: доменов $(grep -c . "$ST_CUSTOM.lst" 2>/dev/null), подсетей $(grep -c . "$ST_CUSTOM.pfx" 2>/dev/null)" >&2
 	else
 		[ -n "$(echo $sets)" ] && say="списки $(echo $sets | sed 's/ /, /g')"
 		[ -n "$(echo $pkd $pkp)" ] && say="$say${say:+ + }$(echo $pkd $pkp | sed 's/ /, /g')"
@@ -36990,14 +36935,24 @@ _st_nodes_kv() { local t; t="$(_st_nodes)" && cut -f1,5 "$t"; }
 _st_key_hidden() { [ -n "$1" ] && _st_nodes_kv | ZM_W="$1" awk -F'\t' '$2 == ENVIRON["ZM_W"]' | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | grep -q .; }
 
 _st_order_head() {
-	local t hid x all g gi="" of
+	local t hid x all g gi="" of kv
 	[ $# -gt 0 ] || set -- "$ST_SUB_ORDER"
-	[ "$(_st_pick)" = ping ] && [ -s "$1" ] && t="$(_st_nodes)" || return 0
+	[ "$(_st_pick)" = ping ] && [ -s "$1" ] && t="${_ST_OH_T:-$(_st_nodes)}" || return 0
 	all="$(grep -c . "$t")"
-	hid="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ' ')"
-	x="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_NOAUTO_MK" "$ST_SUB_NOAUTO" | tr '\n' ' ')"
+	kv="$(cut -f1,5 "$t" 2>/dev/null)"
+	if [ -n "${_ST_OH_HID_SET:-}" ] && [ "$t" = "${_ST_OH_T:-}" ]; then
+		hid="$_ST_OH_HID"
+	else
+		hid="$(printf '%s\n' "$kv" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ' ')"
+	fi
+	x="$(printf '%s\n' "$kv" | _zm_excl_hits "$ST_SUB_NOAUTO_MK" "$ST_SUB_NOAUTO" | tr '\n' ' ')"
+	[ -n "$kv" ] || { hid=""; x=""; }
 	[ "$(echo $hid $x | tr ' ' '\n' | grep . | sort -u | wc -l)" -lt "$all" ] && hid="$hid $x"
-	x="$(_st_stub_ids "$t" | tr '\n' ' ')"
+	if [ -n "${_ST_OH_STUB_SET:-}" ] && [ "$t" = "${_ST_OH_T:-}" ]; then
+		x="$_ST_OH_STUB"
+	else
+		x="$(_st_stub_ids "$t" | tr '\n' ' ')"
+	fi
 	[ "$(echo $hid $x | tr ' ' '\n' | grep . | sort -u | wc -l)" -lt "$all" ] && hid="$hid $x"
 	g="$(_st_grp_cur)"; [ -n "$g" ] && gi=" $(_st_grp_ids "$g" "$t" | tr '\n' ' ') "
 	of="$(printf '%s\t' "$@")"
@@ -37570,20 +37525,6 @@ _st_sub_via_note() {
 
 _st_sub_via_clear() { rm -f "$ST_SUB_VIA_ERR" 2>/dev/null; return 0; }
 
-_st_sub_via_why() {
-	local t r n
-	ST_VIA_WHY=""; ST_VIA_AGE=""
-	[ -s "$ST_SUB_VIA_ERR" ] || return 1
-	t="$(sed -n '1p' "$ST_SUB_VIA_ERR" 2>/dev/null)"
-	r="$(sed -n '2p' "$ST_SUB_VIA_ERR" 2>/dev/null)"
-	r="$(printf '%s' "$r" | tr -d '\r')"
-	case "$t" in ''|*[!0-9]*) return 1 ;; esac
-	[ -n "$r" ] || return 1
-	n=$(( $(date +%s) - t ))
-	[ "$n" -ge 0 ] || n=0
-	ST_VIA_WHY="$r"; ST_VIA_AGE="$n"
-	return 0
-}
 
 _st_sub_host_ips() {
 	local h="$1" srv o ips a res=""
@@ -37674,27 +37615,6 @@ _st_sub_happ_prep() {
 	mkdir -p "$JOBS_DIR"; : > "$JOBS_DIR/jq.try"; _zm_pkg_add jq >/dev/null 2>&1
 }
 
-_st_sub_get_via() {
-	local c dv rc=1 u="$1"
-	ST_SUB_VPN_WHY=""; ST_SUB_RT_WHY=""
-	c="$(_zm_bin curl)" || { _st_sub_via_note "в системе нет curl — качать нечем"; echo "   · Через VPN подписку качать нечем (нет curl) — список не обновлён"; return 1; }
-	_st_sub_vpn_dev || { _st_sub_via_note "$(_st_sub_via_err)"; echo "   ! $(_st_sub_via_err) — подписку не обновили, остаётся прежний список"; return 1; }
-	dv="$ST_SUB_VPN_DEV"
-	_st_sub_route_on "$dv" "$u" || { _st_sub_via_note "$(_st_sub_via_err)"; echo "   ! Не удалось направить запрос подписки в VPN ($(_st_sub_via_err)) — список не обновлён"; return 1; }
-	echo "   · Подписку качаем через VPN ($dv, раздел ${ST_SEC:-main})"
-	if [ -f "$ST_SUB_URL.happ" ]; then
-		_st_sub_happ_prep
-		_st_sub_curl "$c" "$dv" "$@" happ && rc=0
-		[ "$rc" = 0 ] || echo "   · Как для Happ через VPN не вышло${STL_SUB_ERR:+ ($STL_SUB_ERR)} — пробуем обычным клиентом, тоже через VPN"
-	fi
-	if [ "$rc" != 0 ]; then _st_sub_curl "$c" "$dv" "$@" && rc=0; fi
-	_st_sub_route_off
-	if [ "$rc" != 0 ]; then
-		_st_sub_via_note "через VPN подписка не скачалась${STL_SUB_ERR:+ ($STL_SUB_ERR)}"
-		echo "   ! Через VPN подписка не скачалась${STL_SUB_ERR:+ ($STL_SUB_ERR)} — напрямую не качаем, прежний список остаётся"
-	fi
-	return $rc
-}
 
 _st_sub_get() {
 	local c
@@ -38437,7 +38357,7 @@ _st_nodes_json() {
 }
 
 steer_sub_status() {
-	local has=false kind="" url="" title="" ext=false vexit=warp node="" up="" down="" total="" expire="" list=null vpn=null mt=0 hidden="" t stubs="" grps="[]" grp="" nojq=false miss="" oh fh
+	local has=false kind="" url="" title="" ext=false vexit=warp node="" up="" down="" total="" expire="" list=null vpn=null mt=0 hidden="" t stubs="" grps="[]" grp="" nojq=false miss="" oh fh hid_sp st_sp
 	_st_vpn_ok && ext=true
 	vexit="$(_st_exit)"
 	if [ -s "$ST_SUB" ]; then
@@ -38453,8 +38373,12 @@ steer_sub_status() {
 		mt="$(date -r "$ST_SUB" +%s 2>/dev/null)"
 		if [ "$ext" = true ] && t="$(_st_nodes)"; then
 			list="$(_st_nodes_json "$t")"
-			hidden="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ',' | sed 's/,$//')"
-			stubs="$(_st_stub_ids "$t" | tr '\n' ',' | sed 's/,$//')"
+			hid_sp="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ' ')"
+			st_sp="$(_st_stub_ids "$t" | tr '\n' ' ')"
+			_ST_OH_HID="$hid_sp"; _ST_OH_HID_SET=1
+			_ST_OH_STUB="$st_sp"; _ST_OH_STUB_SET=1
+			hidden="$(printf '%s' "$hid_sp" | sed 's/ *$//; s/ /,/g')"
+			stubs="$(printf '%s' "$st_sp" | sed 's/ *$//; s/ /,/g')"
 			grps="$(_st_grps_json "$t")"
 			miss="$(_st_happ_miss "$t")"
 		fi
@@ -38464,6 +38388,7 @@ steer_sub_status() {
 		[ -f "$ST_SUB_GRPS.nojq" ] && ! command -v jq >/dev/null 2>&1 && nojq=true
 	fi
 	_st_use_vpn && _st_owns "steer-spec" && vpn="$(_st_vpn_json)"
+	[ -n "${t:-}" ] && _ST_OH_T="$t"
 	oh="$(_st_heads)"; fh="${oh#*	}"; oh="${oh%%	*}"; fh="${fh%%	*}"
 	printf '{"ext":%s,"has":%s,"kind":"%s","url":"%s","title":"%s","exit":"%s","auto":"%s","node":"%s","quota":{"up":"%s","down":"%s","total":"%s","expire":"%s"},"updated":%s,"list":%s,"vpn":%s,"hidden":[%s],"exclude":"%s","hide_names":[%s],"noauto_mk":"%s","noauto_names":[%s],"fell":"%s","pick":"%s","pick_iv":%s,"pick_tol":%s,"ping_at":%s,"ping":{%s},"order_head":"%s","fast_head":"%s","lat_mode":"%s","ping_blk":[%s],"ping_tcp":[%s],"home":"%s","node_pol":"%s"}\n' \
 		"$ext" "$has" "$kind" "$(esc "$url")" "$(esc "$title")" "$vexit" "$(_st_sub_auto_get)" "$(esc "$node")" \
@@ -38523,18 +38448,22 @@ _st_tcp_one() {
 }
 
 steer_sub_tcp() {
-	local t dir list="" i p f hp retry="" out="" sep="" ms ov
+	local t dir list="" i p f hp retry="" out="" sep="" ms ov ids="" pr=""
 	_zm_has curl || { echo '{"error":"на роутере нет curl"}'; return 1; }
 	[ -s "$ST_SUB" ] && _st_vpn_ok && t="$(_st_nodes)" || { echo '{"error":"подписки нет"}'; return 1; }
 	_st_hp_build
 	ov="$(_st_over_dev)"
 	dir="$ST_RUN/tcp.$$"; mkdir -p "$dir"
-	for i in $(printf '%s' "$1" | tr ',' ' '); do
+	ids="$(printf '%s' "$1" | tr ',' ' ')"
+	printf '%s\n' $ids > "$dir/ids"
+	awk -F'\t' 'NR == FNR { w[$1] = 1; next } ($1 in w) { print $1 "\t" $2 "\t" $4 }' "$dir/ids" "$t" > "$dir/tbl" 2>/dev/null
+	for i in $ids; do
 		case "$i" in ''|*[!0-9]*) continue ;; esac
-		set -- $(awk -F'\t' -v g="$i" '$1 == g { print $2, $4; exit }' "$t")
-		p="$(_stl_mod_of "$1")"; f="$2"
+		pr=""; f=""
+		while IFS='	' read -r g pr f; do [ "$g" = "$i" ] && break; pr=""; f=""; done < "$dir/tbl"
+		p="$(_stl_mod_of "$pr")"
 		hp=""
-		[ -n "$1" ] && [ "$p" != hysteria2 ] && hp="$(awk -F'\t' -v m="$p" -v n="$f" '$1 == m && $2 == n { print $3, $4; exit }' "$ST_SUB_NODES.hp" 2>/dev/null)"
+		[ -n "$pr" ] && [ "$p" != hysteria2 ] && hp="$(awk -F'\t' -v m="$p" -v n="$f" '$1 == m && $2 == n { print $3, $4; exit }' "$ST_SUB_NODES.hp" 2>/dev/null)"
 		if [ -z "$hp" ]; then echo udp > "$dir/$i.k"; list="$list $i"; continue; fi
 		echo "$hp" > "$dir/$i.k"
 		_st_tcp_one "${hp% *}" "${hp#* }" 3 "$dir/$i" "$ov" &
@@ -38913,7 +38842,19 @@ _st_ping_sort() {
 		END {
 			c = 0
 			for (i = 1; i <= NR; i++) if (m[i] > 0) a[++c] = i
-			for (i = 2; i <= c; i++) { x = a[i]; j = i - 1; while (j > 0 && m[a[j]] > m[x]) { a[j + 1] = a[j]; j-- } a[j + 1] = x }
+			for (w = 1; w < c; w *= 2) {
+				for (lo = 1; lo <= c; lo += 2 * w) {
+					mid = lo + w - 1; if (mid > c) mid = c
+					hi = lo + 2 * w - 1; if (hi > c) hi = c
+					i = lo; j = mid + 1; k = 0
+					while (i <= mid && j <= hi) {
+						if (m[a[j]] < m[a[i]]) { t[++k] = a[j]; j++ } else { t[++k] = a[i]; i++ }
+					}
+					while (i <= mid) t[++k] = a[i++]
+					while (j <= hi) t[++k] = a[j++]
+					for (x = 1; x <= k; x++) a[lo + x - 1] = t[x]
+				}
+			}
 			cur = ENVIRON["ZM_CUR"]; h = 0
 			if (c && cur != "") for (i = 1; i <= c; i++) if (n[a[i]] == cur && m[a[i]] <= m[a[1]] + tol) { h = a[i]; break }
 			if (h) print n[h]
@@ -42844,7 +42785,7 @@ _ab_ip_load() {
 		echo "	chain input_bad { type filter hook input priority filter - 5; policy accept; ip saddr @keep4 return; ip saddr @bad4 counter drop; }"
 		echo "	chain output_bad { type filter hook output priority filter - 5; policy accept; ip daddr @keep4 return; ip daddr @bad4 counter drop; }"
 		echo "}"
-		cat $src | awk '!s[$0]++' | awk -v t="$AB_IP_NFT" '{ b = b (n++ ? ", " : "") $0 } n == 2000 { print "add element inet " t " bad4 { " b " }"; b = ""; n = 0 } END { if (n) print "add element inet " t " bad4 { " b " }" }'
+		awk '!s[$0]++' "$src" | awk -v t="$AB_IP_NFT" '{ b = b (n++ ? ", " : "") $0 } n == 2000 { print "add element inet " t " bad4 { " b " }"; b = ""; n = 0 } END { if (n) print "add element inet " t " bad4 { " b " }" }'
 	} > "$f"
 	if nft -f "$f" >/dev/null 2>"$f.err"; then
 		rm -f "$f" "$f.err"
@@ -54516,6 +54457,11 @@ return view.extend({
 		var wfixCard = E('div', { 'class': 'zm-card' }), wfixBusy = false;
 		var subCard = E('div', { 'class': 'zm-card' });
 		var subData = null, subLoading = false, subInput = '', lat = {}, probing = false, probeDone = 0, probeTotal = 0;
+		var subFlushT = 0;
+		function subFlush() {
+			if (subFlushT) return;
+			subFlushT = setTimeout(function() { subFlushT = 0; renderSub(); }, 150);
+		}
 		var tab = 'svc';
 		try { tab = localStorage.getItem('zm.steer.tab') || 'svc'; } catch (e) {}
 		if (tab === 'sub' || tab === 'warp') tab = 'conn';
@@ -57084,7 +57030,7 @@ return view.extend({
 					else if (tcp > 0 && r) lat[i] = { ok: false, blocked: true, tcp: tcp, why: r.why || '' };
 					else if (tcp > 0) lat[i] = { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' + (res && res.error ? ': ' + res.error : '') };
 					else lat[i] = r ? { ok: false, ms: r.ttfb_ms > 0 ? r.ttfb_ms : r.handshake_ms, why: r.why } : { ok: false, why: (res && res.error) || '' };
-				}).catch(function() { if (g === secGen) lat[i] = tcp > 0 ? { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' } : { ok: false }; }).then(function() { if (g !== secGen) return; probeDone++; renderSub(); });
+				}).catch(function() { if (g === secGen) lat[i] = tcp > 0 ? { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' } : { ok: false }; }).then(function() { if (g !== secGen) return; probeDone++; subFlush(); });
 			}
 			function nextChunk() {
 				if (!chunks.length || g !== secGen) return Promise.resolve();
@@ -57101,7 +57047,7 @@ return view.extend({
 					});
 				}).catch(function() { if (g === secGen) part.forEach(function(i) { lat[i] = { ok: false }; probeDone++; }); }).then(function() {
 					if (g !== secGen) return;
-					renderSub();
+					subFlush();
 					return nextChunk();
 				});
 			}
