@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.111
+# Version: 5.110
 ZM_VERSION_EOF
 set -e
 
@@ -1824,6 +1824,23 @@ _zm_kill_tree() {
 _zm_pkg_unlock() {
 	pidof opkg >/dev/null 2>&1 || rm -f /var/lock/opkg.lock 2>/dev/null
 	return 0
+}
+
+# Ждёт, пока чужой opkg отпустит замок. opkg блокирует /var/lock/opkg.lock даже
+# на чтение, поэтому установка, запущенная во время любого другого запроса к opkg
+# (другая вкладка LuCI, cron панели), падает с
+# «opkg_conf_load: Could not lock /var/lock/opkg.lock: Resource temporarily unavailable».
+_zm_pkg_lock_wait() { # сколько секунд ждать
+	local n="${1:-25}" i=0
+	while [ "$i" -lt "$n" ]; do
+		if ! pidof opkg >/dev/null 2>&1; then
+			_zm_pkg_unlock
+			return 0
+		fi
+		sleep 1; i=$((i + 1))
+	done
+	_zm_pkg_unlock
+	return 1
 }
 
 _zm_dots() {
@@ -10054,6 +10071,7 @@ _zm_pkg_add() {
 	local rc names p miss=""
 	names="$(_zm_pkg_names "$@")"
 	echo "   → Устанавливаем: $names"
+	_zm_pkg_lock_wait 20
 	_zm_run 300 $PKG_ADD "$@" > "/tmp/zm-pkg.$$" 2>&1
 	rc=$?
 	_zm_pkg_fmt < "/tmp/zm-pkg.$$"
@@ -21251,11 +21269,28 @@ _z2_one_file() { # каталог префикс расширение
 # Ставит один файл. Если пакет требует то, чего на роутере нет (ncat, kmod-nft-queue,
 # luajit и прочее из его Depends), обычная установка обрывается — повторяем без проверки,
 # иначе Zapret2 не поставить вообще.
+# Отличает «замок занят» от настоящей ошибки установки: второе лечится
+# --force-depends, первое — только ожиданием.
+_z2_pkg_locked() { grep -qiE 'opkg[.]lock|could not lock|resource temporarily unavailable' "$Z2_STEP_LOG" 2>/dev/null; }
+
 _z2_install_pkg() {
-	local f="$1" nm="$2" rc=0
-	_z2_beat 420 "" "Ставим $nm" $INSTALL "$f" || rc=$?
-	if [ "$rc" = 0 ]; then return 0; fi
+	local f="$1" nm="$2" rc=0 try=0
+	_zm_pkg_lock_wait 25
+	while : ; do
+		try=$((try + 1)); rc=0
+		_z2_beat 420 "" "Ставим $nm" $INSTALL "$f" || rc=$?
+		[ "$rc" = 0 ] && return 0
+		_z2_pkg_locked || break
+		if [ "$try" -lt 3 ]; then
+			echo "     · замок opkg занят другим процессом — ждём и повторяем ($((try + 1))/3)"
+			_zm_pkg_lock_wait 30
+			continue
+		fi
+		echo "     ! замок opkg занят и через 30 с — нажмите «Установить» ещё раз"
+		return "$rc"
+	done
 	echo "     · штатная установка не прошла — повторяем без проверки зависимостей"
+	_zm_pkg_lock_wait 10
 	rc=0
 	case "$f" in
 		*.apk) _z2_beat 420 "" "Ставим $nm с --force-broken-world" $INSTALL --force-broken-world "$f" || rc=$? ;;
@@ -21389,17 +21424,21 @@ _do_install_zapret2_core() {
 
 	echo "==> Запускаем Zapret2"
 	if _z2_run; then
-		_z2_beat 90 "" "Перезапускаем службу на новой стратегии" _z2_svc restart || true
+		echo "   → Перезапускаем службу на новой стратегии"
 	else
-		_z2_beat 90 "" "Запускаем службу" _z2_svc start || true
+		echo "   → Запускаем службу"
 	fi
+	# Код возврата init-скрипта тут ничего не значит: штатный restart отдаёт ненулевой
+	# статус, хотя служба поднимается. Реальное состояние проверяет _z2_run ниже.
+	_z2_svc restart >/dev/null 2>&1 || true
 	run=0
 	_z2_wait_up 25 && run=1
 
 	if [ "$run" != 1 ]; then
 		echo "   ! не поднялся с первого раза — проверяем блобы ещё раз и пробуем снова"
 		_z2_blob_verify "$JOBS_DIR/z2_blobs.json"
-		_z2_beat 90 "" "Ещё одна попытка запуска" _z2_svc restart || true
+		echo "   → Ещё одна попытка запуска"
+		_z2_svc restart >/dev/null 2>&1 || true
 		_z2_wait_up 20 && run=1
 	fi
 
