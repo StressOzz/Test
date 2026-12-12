@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.115
+# Version: 5.116
 ZM_VERSION_EOF
 set -e
 
@@ -17446,12 +17446,17 @@ _fk_sbext_report() {
 			done
 		fi
 	done
-	ver="$(_fk_sb_ver)"
-	sz="$(ls -l /usr/bin/sing-box 2> /dev/null | awk '{print $5}')"
-	if [ -n "$ver" ]; then
-		echo "   Сейчас на месте: sing-box $ver, ${sz:-?} байт"
+	if [ -f /usr/bin/sing-box ]; then
+		sz="$(wc -c < /usr/bin/sing-box 2> /dev/null | tr -d ' ')"
+		ver="$(/usr/bin/sing-box version 2> /dev/null | head -n1 | awk '{print $NF}')"
+		if [ -n "$ver" ]; then
+			echo "   Сейчас на месте: sing-box $ver, ${sz:-?} байт"
+		else
+			echo "   Сейчас на месте: файл ${sz:-?} байт, но не запускается — ядро битое"
+		fi
 	else
-		echo "   Сейчас на месте: sing-box не отвечает${sz:+, файл $sz байт}"
+		echo "   Сейчас на месте: /usr/bin/sing-box ОТСУТСТВУЕТ — Forkozz остался без ядра"
+		echo "   Обход: sh /tmp/sb-tool.sh install"
 	fi
 	if [ "$rc" = 139 ]; then
 		echo "   Вывод: падение движка до записи ядра — /usr/bin/sing-box не менялся, Forkozz работает на прежнем"
@@ -17482,6 +17487,100 @@ _fk_sbext_verify() {
 	echo "     Похоже, записалось не всё. Освободите место и повторите установку."
 	return 1
 }
+_fk_sb_arch() {
+	case "$(uname -m)" in
+		aarch64|arm64) echo arm64 ;;
+		armv7l|armv7) echo armv7 ;;
+		armv6l|armv6) echo armv6 ;;
+		x86_64|amd64) echo amd64 ;;
+		mips) echo mips-softfloat ;;
+		mipsel) echo mipsle-softfloat ;;
+		*) echo "" ;;
+	esac
+}
+
+_fk_sb_install_from_archive() {
+	local tgz="" tg tn xd b sz em exp bld rc v dst=/usr/bin/sing-box
+	ZM_SB_ARCH_BUILD=""
+	for tg in /tmp/netshift-sblite.*/sing-box-extended-lite.tar.gz; do
+		[ -f "$tg" ] && tgz="$tg"
+	done
+	[ -n "$tgz" ] || { echo "   ! Скачанного архива не осталось — ставить напрямую не из чего"; return 1; }
+	tn="$(wc -c < "$tgz" 2> /dev/null | tr -d ' ')"
+	echo "   → Ставим ядро сами из скачанного архива ($tn байт), движок не участвует"
+	tar -tzf "$tgz" > /dev/null 2>&1 || { echo "   ✗ Архив повреждён — распаковать нельзя"; return 1; }
+	xd="/tmp/zm-sb-direct.$$"
+	rm -rf "$xd"
+	mkdir -p "$xd" || { echo "   ✗ Не создаётся $xd"; return 1; }
+	if ! tar -xzf "$tgz" -C "$xd" 2> /dev/null; then
+		echo "   ✗ Распаковка не прошла — скорее всего мало места в /tmp"
+		rm -rf "$xd"
+		return 1
+	fi
+	b="$xd/sing-box"
+	[ -f "$b" ] || { echo "   ✗ В архиве нет файла sing-box"; rm -rf "$xd"; return 1; }
+	sz="$(wc -c < "$b" 2> /dev/null | tr -d ' ')"
+	case "$sz" in ''|*[!0-9]*) echo "   ✗ Не удалось определить размер распакованного файла"; rm -rf "$xd"; return 1 ;; esac
+	if [ "$(od -An -tx1 -N4 "$b" 2> /dev/null | tr -d ' \n')" != "7f454c46" ]; then
+		echo "   ✗ Распакованный файл не ELF — архив битый"
+		rm -rf "$xd"
+		return 1
+	fi
+	em="$(od -An -tx1 -j18 -N2 "$b" 2> /dev/null | tr -d ' \n')"
+	exp=""
+	case "$(_fk_sb_arch)" in
+		arm64) exp=b700 ;;
+		amd64) exp=3e00 ;;
+		armv7|armv6) exp=2800 ;;
+		mips*) exp=0800 ;;
+	esac
+	if [ -n "$exp" ] && [ "$em" != "$exp" ]; then
+		echo "   ✗ Архив собран под другую архитектуру: e_machine=$em, нужен $exp"
+		rm -rf "$xd"
+		return 1
+	fi
+	chmod 0755 "$b" 2> /dev/null
+	v="$("$b" version 2>&1)"; rc=$?
+	if [ "$rc" != 0 ]; then
+		echo "   ✗ Скачанное ядро не запускается на этом роутере ($(_fk_sbext_rc_hint "$rc")):"
+		printf '%s\n' "$v" | tail -n 3 | sed 's/^/     /'
+		rm -rf "$xd"
+		return 1
+	fi
+	case "$v" in
+		*-lite*) ;;
+		*) echo "   ✗ В архиве не облегчённая сборка"; rm -rf "$xd"; return 1 ;;
+	esac
+	if [ "$sz" -ge 20000000 ]; then bld=elf; else bld=compressed; fi
+	echo "   ✓ Ядро проверено: $(printf '%s\n' "$v" | head -n1), $sz байт, сборка $bld"
+	if [ -f "$dst" ]; then
+		cp -p "$dst" /tmp/sing-box.before-lite 2> /dev/null && echo "   · Копия прежнего ядра: /tmp/sing-box.before-lite"
+	fi
+	/etc/init.d/netshift stop > /dev/null 2>&1
+	if ! cp -f "$b" "$dst.new.$$" 2> /dev/null; then
+		echo "   ✗ Не удалось записать $dst.new.$$ — мало места на флеше"
+		rm -rf "$xd"
+		rm -f "$dst.new.$$"
+		return 1
+	fi
+	chmod 0755 "$dst.new.$$" 2> /dev/null
+	if ! mv -f "$dst.new.$$" "$dst" 2> /dev/null; then
+		echo "   ✗ Не удалось заменить $dst"
+		rm -rf "$xd"
+		rm -f "$dst.new.$$"
+		return 1
+	fi
+	sync
+	rm -rf "$xd"
+	if [ "$(wc -c < "$dst" 2> /dev/null | tr -d ' ')" != "$sz" ]; then
+		echo "   ✗ После записи размер не совпал — файл обрезан"
+		return 1
+	fi
+	ZM_SB_ARCH_BUILD="$bld"
+	echo "   ✓ Ядро записано в $dst целиком ($sz байт)"
+	return 0
+}
+
 do_fk_singbox() {
 	local want="$1" norestart="$2" free tfree have need tneed out="$JOBS_DIR/forkop-sb.json" old oldvar msg why same=0 verb
 	_fk_installed || { echo "ОШИБКА: Forkozz не установлен"; return 1; }
@@ -17543,6 +17642,12 @@ do_fk_singbox() {
 			_zm_net_prepare api.github.com github.com objects.githubusercontent.com || return 1
 			_fk_say "Скачиваем расширенный облегчённый sing-box с GitHub (github.com/$FK_SBL_REPO) — около 10–17 МБ"
 			_fk_sbext_run "$out" lite
+			if [ "$(jsonfilter -i "$out" -e '@.success' 2>/dev/null)" != true ] || [ "$(_fk_sb_var)" != lite ]; then
+				if _fk_sb_install_from_archive; then
+					echo "{\"success\":true,\"build\":\"${ZM_SB_ARCH_BUILD:-elf}\"}" > "$out"
+					echo "   ✓ Ядро поставлено в обход движка — архив уже был на диске"
+				fi
+			fi
 			if [ "$(jsonfilter -i "$out" -e '@.success' 2>/dev/null)" != true ] || [ "$(_fk_sb_var)" != lite ]; then
 				msg="$(jsonfilter -i "$out" -e '@.message' 2>/dev/null)"
 				echo "ОШИБКА: расширенный облегчённый sing-box не встал${msg:+: $msg}"
