@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.112
+# Version: 5.113
 ZM_VERSION_EOF
 set -e
 
@@ -63366,6 +63366,7 @@ function z2StratCard(view) {
 			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Применить стратегию');
 			var checkB = E('button', { 'class': 'cbi-button', 'click': function() { runCheck(); } }, 'Проверить');
 			var note = E('p', { 'class': 'zm-hint zm-fs2-note', 'style': 'margin:8px 0 0' });
+			var whyEl = E('p', { 'class': 'zm-hint zm-fs2-why', 'style': 'margin:8px 0 0; display:none' });
 			var logEl = E('pre', { 'class': 'zm-log' });
 			var YT = {
 				'ws-disorder': 'включён: disorder (как в Flowseal)',
@@ -63443,11 +63444,31 @@ function z2StratCard(view) {
 					gameSel.value, discSel.value, ytSel.value, ulOn ? 1 : 0].join('\u0001');
 			}
 
+			// Сравнение только с собственным снимком обманывало: после перечитывания снимок
+			// равен полям, и кнопка гасла, даже если в конфиге уже другая стратегия.
+			// Применение меняет конфиг всегда, когда в роутере сейчас не набор Flowseal
+			// (штатный конфиг, правка руками, чужая стратегия) или когда выбран другой файл.
+			function configOther() {
+				var org = String(cur.origin || '');
+				if (!org) return false;
+				if (org !== 'flowseal') return true;
+				return !!(cur.path && fileSel.value && cur.path !== fileSel.value);
+			}
+
 			function refreshB() {
-				var hot = !busy && !!fileSel.value && (!base || snap() !== base);
+				var diff = !!(base && snap() !== base), other = configOther();
+				var hot = !busy && !!fileSel.value && (!base || diff || other);
 				applyB.disabled = !hot;
 				applyB.classList.toggle('zm-fs2-hot', hot);
-				applyB.title = hot ? 'Применить выбранное' : 'Ничего не изменено';
+				applyB.title = !hot ? 'Ничего не изменено — в конфиге уже этот набор'
+					: (other && !diff) ? 'Применить как есть: в конфиге сейчас другая стратегия'
+					: 'Применить выбранное';
+				// Пояснение под кнопкой: поля не трогали, а кнопка живая — почему.
+				var why = !busy && !!fileSel.value && other && !diff;
+				whyEl.style.display = why ? '' : 'none';
+				if (why) whyEl.textContent = cur.origin === 'flowseal'
+					? 'Выбран другой файл — применение заменит текущий набор.'
+					: 'В конфиге сейчас не набор Flowseal — «Применить стратегию» перезапишет его выбранным файлом. Поля менять не нужно.';
 			}
 
 			function lock(on) {
@@ -63589,7 +63610,8 @@ function z2StratCard(view) {
 			}
 
 			// Один запрос при открытии вкладки: список файлов + что стоит сейчас. Дальше — только по «Применить стратегию».
-			function loadFiles() {
+			function loadFiles(keepPick) {
+				var pick = keepPick ? String(fileSel.value || '') : '';
 				if (!fileSel.options.length) say('Спрашиваем список стратегий у GitHub…');
 				return zm.fs2List().then(function(res) {
 					if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
@@ -63603,6 +63625,8 @@ function z2StratCard(view) {
 						fileSel.appendChild(o);
 					});
 					if (last.path && files.some(function(f) { return f.path === last.path; })) fileSel.value = last.path;
+					// обновление по внешнему событию не должно сбрасывать выбор пользователя
+					if (pick && files.some(function(f) { return f.path === pick; })) fileSel.value = pick;
 					if (last.gf) gfSel.value = last.gf;
 					if (last.ytws) ytSel.value = last.ytws;
 					if (last.gf_tcp) gfTcp.value = last.gf_tcp;
@@ -63615,7 +63639,7 @@ function z2StratCard(view) {
 						name: c.name || '', live: !!c.live, first: res.now || '',
 						origin: c.origin || '', fp: c.fp || '', at: c.at || 0, was: c.was || '',
 						gf: c.gf || '', gf_tcp: c.gf_tcp || '', gf_udp: c.gf_udp || '',
-						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', ports_tcp: c.ports_tcp || '', ports_udp: c.ports_udp || '', blocks: c.blocks || ''
+						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', ports_tcp: c.ports_tcp || '', ports_udp: c.ports_udp || '', blocks: c.blocks || '', path: c.path || ''
 					};
 					drawCur();
 					say('');
@@ -63669,6 +63693,7 @@ function z2StratCard(view) {
 				appendLog(lines);
 				cur = {
 					name: nm, live: true, origin: 'flowseal', fp: res.fp || '', at: 0, was: nm, first: '',
+					path: fileSel.value || '',
 					gf: res.gf || gfSel.value, gf_tcp: res.gf_tcp || gfTcp.value, gf_udp: res.gf_udp || gfUdp.value,
 					game: gameSel.value, discord: discSel.value, ytws: res.ytws || ytSel.value,
 					ports_tcp: res.ports_tcp || '', ports_udp: res.ports_udp || '',
@@ -63679,9 +63704,11 @@ function z2StratCard(view) {
 					? 'Стратегия применена. Zapret2 остановлен — включите его кнопкой выше'
 					: 'Стратегия применена, Zapret2 перезапущен', res.running === false ? 'warning' : 'info');
 				zm.changed({ svc: 'zapret2' });
+				// Конфиг сменили: обновляем список стратегий, блобы, сводку на главной и редактор.
 				if (view.z2StratLoad) view.z2StratLoad();
 				if (view.z2BlobLoad) view.z2BlobLoad();
-				if (view.z2InfoRefresh) view.z2InfoRefresh(2500);
+				if (view.z2EditorLoad) view.z2EditorLoad();
+				if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
 			}
 
 			function apply() {
@@ -63747,7 +63774,15 @@ function z2StratCard(view) {
 			lock(false);
 			loadBins().then(function() { return loadFiles(); });
 			// обновление по явному действию: переоткрытие панели. При смене полей ничего не читаем.
-			view.z2Fs2Load = function() { if (!busy) loadFiles(); };
+			// Обновление по внешнему событию (сменили конфиг, перезапустили Zapret2):
+			// выбор в списке файлов не сбрасываем, частые вызовы гасим.
+			var fs2SyncAt = 0;
+			view.z2Fs2Load = function(force) {
+				if (busy) return;
+				if (!force && Date.now() - fs2SyncAt < 2000) return;
+				fs2SyncAt = Date.now();
+				loadFiles(true);
+			};
 
 			return E('div', { 'class': 'zm-card zm-z2-fs2' }, [
 				E('h3', {}, 'Стратегии Flowseal'),
@@ -63767,6 +63802,7 @@ function z2StratCard(view) {
 				]),
 				ulBox,
 				E('div', { 'class': 'zm-actions' }, [ applyB, checkB ]),
+				whyEl,
 				note,
 				logEl
 			]);
@@ -63957,6 +63993,7 @@ function z2StratCard(view) {
 
 		function z2ConfCard(view) {
 			var busy = false, btn = {};
+			var loadedText = '';   // что лежит в textarea по последнему чтению с диска
 			var ta = E('textarea', { 'class': 'zm-config-editor zm-z2-ta', 'spellcheck': 'false' });
 			var note = E('p', { 'class': 'zm-hint', 'style': 'margin:6px 0 0' });
 			var bar = zm.editorBar(ta, {
@@ -63977,6 +64014,8 @@ function z2StratCard(view) {
 					busy = false; sync();
 					if (res.error) { say(res.error, true); zm.toast(res.error, 'error'); return; }
 					bar.reset(res.content || '');
+					loadedText = String(res.content || '');
+					staleEl.style.display = 'none';
 					if (view.z2BlobShowLog) zm.logTail('z2_blobs').then(function(r) { var t = [].concat(r.lines || []).join('\n'); if (t) view.z2BlobShowLog(t); }, function() {});
 					var cc = res.content || '';
 					say('Загружено из /etc/config/zapret2: стратегий ' + (cc.match(/^config strategy /gm) || []).length + ', блобов ' + (cc.match(/^config blob /gm) || []).length + ', строк ' + cc.split('\n').length + '.');
@@ -64033,6 +64072,10 @@ function z2StratCard(view) {
 				a.click();
 				setTimeout(function() { URL.revokeObjectURL(url); if (a.parentNode) a.parentNode.removeChild(a); }, 1000);
 			}
+			var staleEl = E('div', { 'class': 'zm-z2-stale', 'style': 'display:none' }, [
+				E('span', {}, 'Файл на диске изменился — открытый текст устарел.'),
+				E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { load(false); } }, 'Перечитать')
+			]);
 			var fileIn = E('input', { 'type': 'file', 'style': 'display:none', 'change': onFile });
 			btn.reload = E('button', { 'class': 'cbi-button', 'click': function() { guard(function() { return load(false); }); } }, 'Перечитать файл');
 			btn.upload = E('button', { 'class': 'cbi-button', 'click': function() { guard(function() { fileIn.click(); }); } }, 'Загрузить файл');
@@ -64042,10 +64085,20 @@ function z2StratCard(view) {
 				E('h3', {}, 'Редактор конфига Zapret2'),
 				E('p', { 'class': 'zm-hint' }, 'Файл /etc/config/zapret2 целиком. «Сохранить и применить» записывает файл и перезапускает Zapret2.'),
 				E('div', { 'class': 'zm-actions' }, [ btn.reload, btn.upload, btn.save, btn.restore ]),
-				ta, bar, note, fileIn
+				staleEl, ta, bar, note, fileIn
 			]);
 			load(true);
-			view.z2EditorLoad = function() { if (!bar.dirty()) load(true); };
+			// Файл всегда актуален: любое изменение конфига и перезапуск Zapret2 заставляют
+			// редактор перечитать диск. Несохранённые правки не затираем — вместо этого
+			// показываем полосу «файл изменился» с кнопкой «Перечитать».
+			view.z2EditorLoad = function(force) {
+				if (busy) return;
+				if (force || !bar.dirty()) { load(true); return; }
+				zm.z2ConfGet().then(function(res) {
+					if (!res || res.error) return;
+					if (String(res.content || '') !== loadedText) staleEl.style.display = '';
+				}, function() {});
+			};
 			return panel;
 		}
 
@@ -64055,7 +64108,7 @@ function z2StratCard(view) {
 		var z2InfoCache = { at: 0, data: null }, z2InfoBox = null;
 
 		function z2InfoLoad() {
-			if (z2InfoCache.data && Date.now() - z2InfoCache.at < 20000) return Promise.resolve(z2InfoCache.data);
+			if (z2InfoCache.data && Date.now() - z2InfoCache.at < 6000) return Promise.resolve(z2InfoCache.data);
 			function ask(fn) {
 				try {
 					return fn().then(function(r) { return (r && !r.error) ? r : null; }, function() { return null; });
@@ -64076,20 +64129,19 @@ function z2StratCard(view) {
 				return E('span', { 'class': 'zm-badge ' + cls, 'title': title || '' }, [ E('span', { 'class': 'zm-dot' }), text ]);
 			};
 			var part = function(text, title) { return E('span', { 'class': 'zm-zc-part', 'title': title || '' }, text); };
+			// Подписи в одной колонке, значения в другой: строки не разъезжаются по ширине,
+			// длинные наборы плашек переносятся, а не обрезаются по краю карточки.
 			var row = function(label, vals) {
-				return E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, label),
-					E('span', { 'style': 'display:inline-flex; gap:8px; flex-wrap:wrap; align-items:center' }, vals) ]);
+				return E('div', { 'class': 'zm-zc-row zm-z2-irow' }, [ E('span', { 'class': 'zm-zc-label' }, label),
+					E('div', { 'class': 'zm-zc-vals' }, vals) ]);
 			};
 			for (i = 0; i < list.length; i++) if (list[i].on) on.push(face(list[i].name));
-			// Стратегия: подтверждённая Flowseal, штатная из пакета или не подтверждённая
+			// Стратегию называем только если в конфиге лежит набор Flowseal. Штатный конфиг
+			// Zapret2 и правленый вручную на главной карточке стратегией не подписываем.
 			var org = String(cur.origin || ''), name = face(cur.name || cur.was);
-			if (org === 'default') name = 'штатная Zapret2';
-			if (name) {
-				v = [ E('b', {}, name) ];
-				if (org === 'flowseal') v.push(chip('zm-ok', 'применена', 'Конфиг совпадает с набором, записанным при применении'));
-				else if (org === 'default') v.push(chip('zm-sx-info', 'из пакета', 'Стоит штатный конфиг Zapret2 — свой набор не применяли'));
-				else v.push(chip('zm-warn', 'не подтверждена', 'Нет отпечатка: конфиг правили вручную или снаружи'));
-				rows.push(row('Стратегия', v));
+			if (org === 'flowseal' && name) {
+				rows.push(row('Стратегия', [ E('b', {}, name),
+					chip('zm-ok', 'применена', 'Конфиг совпадает с набором, записанным при применении') ]));
 			}
 			// Включённые блоки — секции config strategy с option enabled '1'
 			if (list.length) {
@@ -64118,6 +64170,7 @@ function z2StratCard(view) {
 			box.style.display = rows.length ? '' : 'none';
 		}
 
+
 		function z2InfoRefresh(delay) {
 			z2InfoCache = { at: 0, data: null };
 			if (!z2InfoBox) return;
@@ -64127,6 +64180,18 @@ function z2StratCard(view) {
 			}, delay || 0);
 		}
 		view.z2InfoRefresh = z2InfoRefresh;
+
+		// Одна точка обновления: сводка на главной карточке, панель «Сейчас в конфиге»
+		// в «Стратегиях Flowseal», список стратегий, блобы и редактор конфига.
+		view.z2RefreshAll = function(delay) {
+			z2InfoRefresh(delay);
+			setTimeout(function() {
+				if (view.z2Fs2Load) view.z2Fs2Load();
+				if (view.z2StratLoad) view.z2StratLoad();
+				if (view.z2BlobLoad) view.z2BlobLoad();
+				if (view.z2EditorLoad) view.z2EditorLoad();
+			}, (delay || 0) + 200);
+		};
 
 		function renderCards(d) {
 			cards.innerHTML = '';
@@ -64177,24 +64242,33 @@ function z2StratCard(view) {
 				cards.appendChild(zm.blockCard(E('div', { 'class': 'zm-card' }), 'Zapret2', '', 'Стоит Zapret — он несовместим с Zapret2. Чтобы поставить Zapret2, удалите Zapret.'));
 				return;
 			}
-			var z2Card = E('div', { 'class': 'zm-card' }, [
-				E('h3', {}, 'Zapret2'),
-				E('div', { 'class': 'zm-row' }, [
-					E('span', { 'class': 'zm-label' }, 'Статус'),
-					d.zapret2 === 'installed'
-						? zm.badge(d.zapret2_running === true, 'запущен', 'остановлен')
-						: zm.badge(false, '', 'не установлен')
-				]),
-				E('div', { 'class': 'zm-row zm-z2-ver' }, [
-					E('span', { 'class': 'zm-label' }, 'Версия'),
-					E('span', {}, [
-						String(d.zapret2_ver || '—'),
-						(d.zapret2 === 'installed' && d.zapret2_upd) ? E('span', { 'class': 'zm-badge zm-warn', 'style': 'margin-left:8px', 'title': 'В репозитории есть версия новее' }, [ E('span', { 'class': 'zm-dot' }), 'есть ' + String(d.zapret2_latest || 'новее') ]) : ''
+			var z2Rows = [
+				E('div', { 'class': 'zm-zc-row' }, [
+					E('span', { 'class': 'zm-zc-label' }, 'Статус'),
+					E('div', { 'class': 'zm-zc-vals' }, [
+						d.zapret2 === 'installed'
+							? zm.badge(d.zapret2_running === true, 'запущен', 'остановлен')
+							: zm.badge(false, '', 'не установлен')
 					])
-				]),
-				E('div', { 'class': 'zm-actions' }, z2Actions)
-			]);
-			if (d.zapret2 !== 'installed') z2Card.removeChild(z2Card.querySelector('.zm-z2-ver'));
+				])
+			];
+			if (d.zapret2 === 'installed') {
+				z2Rows.push(E('div', { 'class': 'zm-zc-row' }, [
+					E('span', { 'class': 'zm-zc-label' }, 'Версия'),
+					E('div', { 'class': 'zm-zc-vals' }, [
+						E('span', { 'class': 'zm-z2-ver-v' }, String(d.zapret2_ver || '—')),
+						d.zapret2_upd
+							? E('span', { 'class': 'zm-badge zm-warn', 'title': 'В репозитории есть версия новее' },
+								[ E('span', { 'class': 'zm-dot' }), 'есть ' + String(d.zapret2_latest || 'новее') ])
+							: ''
+					])
+				]));
+			}
+			var z2Card = E('div', { 'class': 'zm-card zm-zc zm-z2-main' },
+				[ E('div', { 'class': 'zm-zc-head' }, [ E('h3', {}, 'Zapret2') ]) ]
+					.concat(z2Rows)
+					.concat([ E('div', { 'class': 'zm-actions' }, z2Actions) ]));
+
 			if (d.zapret2 === 'installed') {
 				var vsOn = d.vpnskip === true;
 				if (typeof d.zapret2_boot === 'boolean') {
@@ -64228,7 +64302,9 @@ function z2StratCard(view) {
 						}).catch(function() { view.vsBusy = false; zm.toast('Роутер не ответил', 'error'); renderCards(d); });
 					}, !!(view.busy2 || view.vsBusy)));
 				// Что применено сейчас: строки заполняются, когда роутер ответит
-				z2InfoBox = E('div', { 'style': 'display:none' });
+				z2InfoCache = { at: 0, data: null };   // после перерисовки сводка читается заново
+				z2Card.appendChild(E('hr', { 'class': 'zm-z2-sep' }));
+				z2InfoBox = E('div', { 'class': 'zm-z2-info', 'style': 'display:none' });
 				z2Card.appendChild(z2InfoBox);
 				(function(box) { z2InfoLoad().then(function(o) { z2InfoFill(box, o); }, function() {}); })(z2InfoBox);
 			}
@@ -64287,6 +64363,7 @@ function z2StratCard(view) {
 				if (d && !d.error) view.renderCards(d);
 				zm.toast(ok ? OK[action] || 'Готово' : (want ? 'Zapret2 не запустился' : 'Zapret2 не остановился — попробуйте ещё раз'), ok ? 'info' : 'error');
 				zm.changed({ svc: 'zapret2' });
+				if (ok && view.z2RefreshAll) view.z2RefreshAll(600);
 			};
 			view.busy2 = true;
 			zm.zapret2Action(action).then(function(res) {
@@ -64384,8 +64461,24 @@ html.zm-theme-dark .zm-card {
 .zm-zc-vals { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
 .zm-zc-acts { margin: 0 !important; justify-content: flex-end; }
 .zm-zc-part { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; max-width: 100%; padding: 4px 10px; border-radius: 9px; border: 1px solid rgba(127,127,127,.25); background: rgba(127,127,127,.07); font-weight: 600; overflow-wrap: anywhere; }
+
+/* Главная карточка Zapret2: та же сетка, что у карточки Zapret — подписи в одну колонку. */
+.zm-z2-main .zm-zc-head { margin-bottom: 2px; }
+.zm-z2-main .zm-zc-head h3 { margin: 0 !important; }
+.zm-z2-main .zm-zc-row { grid-template-columns: 108px minmax(0, 1fr); margin-top: 9px; }
+.zm-z2-main .zm-actions { margin: 14px 0 0 !important; row-gap: 8px; }
+.zm-z2-main .zm-z2-ver-v { font-weight: 600; }
+.zm-z2-main .zm-z2-sep { height: 1px; margin: 14px 0 0; border: 0; background: rgba(127,127,127,.22); }
+.zm-z2-main .zm-z2-info .zm-zc-row { margin-top: 11px; }
+.zm-z2-main .zm-z2-info .zm-zc-part { font-size: 12.5px; }
+/* «Файл на диске изменился» в редакторе конфига */
+.zm-z2-stale { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 10px; padding: 8px 12px; border-radius: 9px; border: 1px solid rgba(196,138,0,.38); background: rgba(226,168,0,.10); font-size: 12.5px; }
+.zm-z2-stale .cbi-button { margin: 0 !important; }
+/* Пояснение, почему «Применить стратегию» активна без правок полей */
+.zm-fs2-why { max-width: 62em; opacity: .85; }
 .zm-zc-part small { font-weight: 400; font-size: 12px; opacity: .7; }
 @media (max-width: 760px) { .zm-zc-row { grid-template-columns: 1fr; gap: 6px; } .zm-zc-label { padding-top: 0; } }
+@media (max-width: 760px) { .zm-z2-main .zm-zc-row { grid-template-columns: minmax(0, 1fr); gap: 5px; } .zm-z2-main .zm-z2-info .zm-zc-row { margin-top: 13px; } }
 .zm-row > span:last-child { overflow-wrap: anywhere; }
 .zm-row.zm-chk { flex-wrap: nowrap; align-items: baseline; }
 .zm-row.zm-chk > .zm-chk-h { flex: 0 0 104px; min-width: 0; }
