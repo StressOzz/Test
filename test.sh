@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.112
+# Version: 5.111
 ZM_VERSION_EOF
 set -e
 
@@ -1515,6 +1515,7 @@ _fk_hdr_patch() { _zmL forkozz && _fk_hdr_patch "$@"; }
 _fk_autogrp_watch() { _zmL forkozz && _fk_autogrp_watch "$@"; }
 _fk_autogrp_sync() { _zmL forkozz && _fk_autogrp_sync "$@"; }
 _fk_listsvia_patch() { _zmL forkozz && _fk_listsvia_patch "$@"; }
+_fk_plainlist_patch() { _zmL forkozz && _fk_plainlist_patch "$@"; }
 _fk_subvia_patch() { _zmL forkozz && _fk_subvia_patch "$@"; }
 _fk_reality_patch() { _zmL forkozz && _fk_reality_patch "$@"; }
 _fk_rsinit_patch() { _zmL forkozz && _fk_rsinit_patch "$@"; }
@@ -9058,7 +9059,7 @@ _zm_plural() {
 FK_ZASH_MARK=".zm-zashboard"
 
 FK_REPO="yandexru45/netshift"
-FK_PIN="0.9.12"
+FK_PIN="0.9.13"
 FK_MARK="/usr/lib/netshift/zm-managed"
 FK_UC="/opt/zapret-manager-luci/netshift.uc"
 ZM_AG_JQ="/opt/zapret-manager-luci/autogrp.jq"
@@ -9076,6 +9077,7 @@ FK_DL_CHAIN="zm_dnsloop"
 FK_FILES="/usr/lib/netshift /usr/lib/netshift.zm-old /etc/netshift /usr/bin/netshift /etc/init.d/netshift /etc/rc.d/*netshift /etc/config/netshift /etc/config/netshift-opkg /etc/config/netshift-070 /etc/config/netshift.apk-new \
 /etc/init.d/netshift-naive /etc/rc.d/*netshift-naive /var/run/netshift* /var/lock/netshift* /tmp/netshift* /tmp/local-ruleset.json /tmp/local-ruleset.srs /tmp/sing-box-config.json /tmp/sing-box/rulesets /tmp/sing-box/subscription* \
 /www/luci-static/resources/view/netshift /usr/share/luci/menu.d/luci-app-netshift.json /usr/share/rpcd/acl.d/luci-app-netshift.json \
+/usr/bin/netshift-read /usr/share/nftables.d/chain-pre/input/90-netshift-tproxy.nft /var/run/netshift-fw4 \
 /tmp/zm-fk-* /tmp/zm-zash /tmp/zm-zash.zip /opt/zapret-manager-luci/fk-rs $FK_DL_NFT"
 
 _fk_say() { echo "==> $*"; }
@@ -9099,6 +9101,10 @@ _fk_sb_newpid() {
 }
 _fk_nft_on() { nft list chain inet "$FK_NFT" mangle >/dev/null 2>&1 || nft list table inet "$FK_NFT" >/dev/null 2>&1; }
 _fk_up() { _fk_sb_alive && _fk_nft_on; }
+# NetShift 0.9.13: режим паники (option panic_mode, `netshift panic on`) — служба намеренно не стартует,
+# весь трафик идёт напрямую. Перезапускать её в этом режиме бессмысленно: только засоряем журнал
+# и мешаем вернуть всё обратно вручную.
+_fk_panic() { [ "$(uci -q get netshift.settings.panic_mode)" = 1 ]; }
 FK_SERIAL_DIR="/var/run/netshift-zm-serial"
 _fk_sb_ver() { command -v sing-box >/dev/null 2>&1 && sing-box version 2>/dev/null | head -n1 | awk '{print $NF}'; }
 _pkgs_installed() {
@@ -9340,6 +9346,7 @@ _fk_wait_up() {
 
 _fk_why() {
 	local l
+	_fk_panic && { echo "включён режим паники NetShift — служба остановлена, весь трафик идёт напрямую"; return 0; }
 	if [ -n "$FK_LOGMARK" ]; then
 		l="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f { print } index($0, m) { f = 1 }' | grep -E 'netshift|sing-box' | grep -E 'fatal|FATAL|Aborted|error|is not started: no section' | tail -n 1)"
 	else
@@ -9435,6 +9442,7 @@ _fk_service0() {
 	_fk_mlkem_patch
 	_fk_serial_patch
 	_fk_listsvia_patch
+	_fk_plainlist_patch
 	_fk_subvia_patch
 	_fk_reality_patch
 	_fk_rsinit_patch
@@ -13920,6 +13928,7 @@ _fk_guard() {
 _fk_watch() {
 	local f="$ZM_STATE_DIR/fk.watch" n=0 last=0 now wait
 	_fk_installed && _fk_enabled || { rm -f "$f"; return 0; }
+	_fk_panic && { rm -f "$f"; return 0; }
 	_fk_engine_busy && return 0
 	if _fk_up; then
 		rm -f "$f"
@@ -15070,14 +15079,21 @@ _fk_autogrp_watch() {
 }
 
 _fk_listsvia_patch() {
-	local f=/usr/bin/netshift tmp
+	local f=/usr/bin/netshift tmp w b
 	[ -f "$f" ] || return 0
-	grep -q '^# ZM_LISTS_FALLBACK 1$' "$f" && return 0
-	[ "$(grep -c '^get_service_proxy_address() {$' "$f")" = 1 ] &&
-		[ "$(grep -c '^            if curl -s -x "http://\$service_proxy_address" -m \$curl_timeout https://github.com > /dev/null; then$' "$f")" = 1 ] || return 0
+	[ "$(grep -c '^        echolog "GitHub is unavailable \[\$i/\$curl_attempts\]' "$f")" = 1 ] || return 0
+	w="$(grep -c '^zm_get_service_proxy_address_raw() {$' "$f")"
+	b="$(grep -c '^        # ZM_LISTS_DIRECT 1$' "$f")"
 	tmp="$f.zm-lists"
-	awk '
-		$0 == "get_service_proxy_address() {" {
+	awk -v w0="$w" -v b0="$b" '
+		BEGIN {
+			w = w0; b = b0
+			old = "            # ZM_LISTS_FALLBACK: the VPN does not answer, GitHub opens directly - lists go directly this time"
+		}
+		skip > 0 { skip--; next }
+		$0 == old { skip = 5; next }
+		$0 == "get_service_proxy_address() {" && w == 0 {
+			w = 1
 			print "# ZM_LISTS_FALLBACK 1"
 			print "# Zapret Manager: when the VPN does not answer, list_update downloads lists directly this time"
 			print "# (ZM_LISTS_DIRECT) instead of leaving every list undownloaded until the next scheduled update."
@@ -15087,20 +15103,126 @@ _fk_listsvia_patch() {
 			print "}"
 			print ""
 			print "zm_get_service_proxy_address_raw() {"
-			r++; next
+			next
 		}
-		$0 == "            if curl -s -x \"http://$service_proxy_address\" -m $curl_timeout https://github.com > /dev/null; then" { a = 1 }
+		/^        echolog "GitHub is unavailable \[/ && b == 0 {
+			b = 1
+			print "        # ZM_LISTS_DIRECT 1"
+			print "        # Zapret Manager: the VPN does not answer, GitHub opens directly - download lists directly this time"
+			print "        if [ -n \"$service_proxy_address\" ] && [ \"$i\" -ge 3 ] && curl -s -m $curl_timeout https://github.com > /dev/null; then"
+			print "            ZM_LISTS_DIRECT=1"
+			print "            echolog \"GitHub is unavailable through the VPN, downloading lists directly this time\" \"warn\""
+			print "            break"
+			print "        fi"
+		}
 		{ print }
-		a && $0 == "            fi" {
-			a = 0; c++
-			print "            # ZM_LISTS_FALLBACK: the VPN does not answer, GitHub opens directly - lists go directly this time"
-			print "            if [ \"$i\" -ge 3 ] && curl -s -m $curl_timeout https://github.com > /dev/null; then"
-			print "                ZM_LISTS_DIRECT=1"
-			print "                echolog \"GitHub is unavailable through the VPN, downloading lists directly this time\" \"warn\""
-			print "                break"
-			print "            fi"
-		}
-		END { exit (r == 1 && c == 1) ? 0 : 1 }' "$f" > "$tmp" || { rm -f "$tmp"; return 0; }
+		END { exit (w && b) ? 0 : 1 }' "$f" > "$tmp" || { rm -f "$tmp"; return 0; }
+	if sh -n "$tmp" && chmod 0755 "$tmp"; then
+		mv -f "$tmp" "$f"
+	fi
+	rm -f "$tmp"
+	return 0
+}
+
+_fk_plainlist_patch() {
+	local f=/usr/bin/netshift lib=/usr/lib/netshift tmp blk n
+	[ -f "$f" ] && [ -f "$lib/rulesets.sh" ] || return 0
+	grep -q '^# ZM_PLAINLIST 1$' "$f" && return 0
+	for n in import_domains_from_remote_domain_lists import_domains_from_remote_domain_list_handler \
+		import_subnets_from_remote_subnet_lists import_subnets_from_remote_subnet_list_handler \
+		section_is_dns_rule nft_select_subnet_target; do
+		grep -q "^$n() {" "$f" || return 0
+	done
+	for n in get_ruleset_tag create_source_rule_set; do
+		grep -q "^$n() {" "$lib/rulesets.sh" || return 0
+	done
+	grep -q '^case "\$1" in$' "$f" || return 0
+	blk="$f.zm-plainlist.block"
+	cat > "$blk" <<'ZM_FK_PLAINLIST_EOF'
+# ZM_PLAINLIST 1
+# Zapret Manager: a plain-text URL list removed from a section stops routing at the
+# next list update. Upstream only APPENDS to the section's shared rule set
+# ("<section>-remote-domains-ruleset" / "<section>-remote-subnets-ruleset"), and only
+# a full restart wipes TMP_RULESET_FOLDER, so entries of a removed list kept working
+# until then. These overrides rebuild the file from scratch and keep the previous
+# content when a download of the section failed.
+ZM_PL_FILE=
+ZM_PL_BAK=
+ZM_PL_FAILED=0
+
+zm_pl_begin() {
+    local section="$1"
+    local type="$2"
+
+    ZM_PL_FAILED=0
+    ZM_PL_FILE="$TMP_RULESET_FOLDER/$(get_ruleset_tag "$section" "remote" "$type").json"
+    ZM_PL_BAK="$ZM_PL_FILE.zm-old"
+    rm -f "$ZM_PL_BAK"
+    [ -f "$ZM_PL_FILE" ] && mv -f "$ZM_PL_FILE" "$ZM_PL_BAK" 2> /dev/null
+    create_source_rule_set "$ZM_PL_FILE"
+}
+
+zm_pl_commit() {
+    [ -n "$ZM_PL_FILE" ] || return 0
+    if [ "$ZM_PL_FAILED" -eq 1 ]; then
+        rm -f "$ZM_PL_FILE"
+        if [ -f "$ZM_PL_BAK" ]; then
+            mv -f "$ZM_PL_BAK" "$ZM_PL_FILE" 2> /dev/null
+        else
+            create_source_rule_set "$ZM_PL_FILE"
+        fi
+        log "A plain-text list could not be downloaded; the rule set of the section keeps its previous content" "warn"
+    else
+        rm -f "$ZM_PL_BAK"
+    fi
+    ZM_PL_FILE=
+    ZM_PL_BAK=
+}
+
+zm_pl_domains_one() {
+    import_domains_from_remote_domain_list_handler "$1" "$2" || ZM_PL_FAILED=1
+}
+
+zm_pl_subnets_one() {
+    import_subnets_from_remote_subnet_list_handler "$1" "$2" || ZM_PL_FAILED=1
+}
+
+import_domains_from_remote_domain_lists() {
+    local section="$1"
+    local remote_domain_lists
+
+    config_get remote_domain_lists "$section" "remote_domain_lists"
+    if [ -n "$remote_domain_lists" ]; then
+        log "Importing domains from remote domain lists for '$section' section"
+        zm_pl_begin "$section" "domains"
+        config_list_foreach "$section" "remote_domain_lists" zm_pl_domains_one "$section"
+        zm_pl_commit
+    fi
+}
+
+import_subnets_from_remote_subnet_lists() {
+    local section="$1"
+    local remote_subnet_lists
+
+    section_is_dns_rule "$section" && return 0
+    nft_select_subnet_target "$section"
+    config_get remote_subnet_lists "$section" "remote_subnet_lists"
+    if [ -n "$remote_subnet_lists" ]; then
+        log "Importing subnets from remote subnet lists for '$section' section"
+        zm_pl_begin "$section" "subnets"
+        config_list_foreach "$section" "remote_subnet_lists" zm_pl_subnets_one "$section"
+        zm_pl_commit
+    fi
+}
+ZM_FK_PLAINLIST_EOF
+	[ -s "$blk" ] || { rm -f "$blk"; return 0; }
+	tmp="$f.zm-plainlist"
+	awk -v blkfile="$blk" '
+		BEGIN { while ((getline line < blkfile) > 0) { n++; b[n] = line } }
+		/^case "\$1" in$/ && !done { for (i = 1; i <= n; i++) print b[i]; print ""; done = 1 }
+		{ print }
+		END { exit done ? 0 : 1 }' "$f" > "$tmp" || { rm -f "$tmp" "$blk"; return 0; }
+	rm -f "$blk"
 	if sh -n "$tmp" && chmod 0755 "$tmp"; then
 		mv -f "$tmp" "$f"
 	fi
@@ -15919,31 +16041,22 @@ _fk_mlkem_patch() {
 	local f=/usr/lib/netshift/sing_box_config_facade.sh tmp
 	[ -f "$f" ] || return 0
 	grep -q '^        # ZM_REALITY_MLKEM 1$' "$f" && return 0
-	grep -q '^_add_outbound_security() {$' "$f" && grep -q '^        local reality_mlkem=""$' "$f" || return 0
+	grep -q '^_add_outbound_security() {$' "$f" && grep -q '^        local reality_mlkem=""' "$f" || return 0
 	grep -q '^is_sing_box_extended_at_least() {' /usr/lib/netshift/helpers.sh 2>/dev/null || return 0
 	grep -q '^SB_EXTENDED_REALITY_MLKEM_MIN=' /usr/lib/netshift/constants.sh 2>/dev/null || return 0
 	[ "$(awk '/^_add_outbound_security\(\) \{$/ { f = 1 } f && /^}$/ { f = 0 } f && $0 == "        config=$(" { n++ } END { print n + 0 }' "$f")" = 1 ] || return 0
 	tmp="$f.zm-mlkem"
 	cat > "$tmp.blk" << 'ZM_FK_MLKEM_EOF'
         # ZM_REALITY_MLKEM 1
-        if [ "$security" = "reality" ] && [ -z "$reality_mlkem" ]; then
-            case "$(url_get_query_param "$url" "support-x25519mlkem768")" in
-            true | 1)
-                case "$outbound_tag" in
-                *-fb[0-9]*-out)
-                    fingerprint="chrome"
-                    reality_mlkem="true"
-                    ;;
-                *)
-                    if is_sing_box_extended_at_least "$SB_EXTENDED_REALITY_MLKEM_MIN"; then
-                        [ "$fingerprint" = "chrome" ] || log "Link for '$outbound_tag' has support-x25519mlkem768: using fingerprint chrome instead of '${fingerprint:-none}', only it sends the X25519MLKEM768 key share" "info"
-                        fingerprint="chrome"
-                        reality_mlkem="true"
-                    else
-                        log "Link for '$outbound_tag' has support-x25519mlkem768: the X25519MLKEM768 key share requires sing-box-extended $SB_EXTENDED_REALITY_MLKEM_MIN or newer, the server will reject this connection" "warn"
-                    fi
-                    ;;
-                esac
+        # Zapret Manager: the X25519MLKEM768 key share is sent by the chrome, firefox and safari
+        # fingerprints only. When the link asks for it (support-x25519mlkem768=true; the server is on
+        # Xray-core 26.9.8 or newer) and the core writes the field, a fingerprint that cannot send the
+        # share is switched to chrome — otherwise the REALITY server refuses the handshake.
+        if [ "$security" = "reality" ] && [ "$want_mlkem" = "1" ]; then
+            case "$fingerprint" in
+            edge | ios | android | 360 | qq | random | randomized)
+                log "Link for '$outbound_tag' asks for the X25519MLKEM768 key share, but the fingerprint '$fingerprint' cannot send it: using chrome" "info"
+                fingerprint="chrome"
                 ;;
             esac
         fi
@@ -15959,23 +16072,10 @@ ZM_FK_MLKEM_EOF
 		f && !done && $0 == "        config=$(" { while ((getline l < bf) > 0) print l; done = 1 }
 		{ print }
 		END { exit done ? 0 : 1 }' "$f" > "$tmp" || { rm -f "$tmp" "$tmp.blk"; return 0; }
-	if [ "$(grep -c -- '^        --argjson reality_mlkem "$reality_mlkem" \\$' "$tmp")" = 1 ] &&
-	   [ "$(grep -c '^                      then (if \$reality_mlkem$' "$tmp")" = 1 ]; then
-		awk '
-			$0 == "        --argjson reality_mlkem \"$reality_mlkem\" \\" {
-				print
-				print "        --argjson zm_mlkem \"$(is_sing_box_extended_at_least \"$SB_EXTENDED_REALITY_MLKEM_MIN\" && echo true || echo false)\" \\"
-				next
-			}
-			$0 == "                      then (if $reality_mlkem" {
-				print "                      # ZM_REALITY_MLKEM_SUB: ключ и у узлов, чья ссылка его просила (support-x25519mlkem768)"
-				print "                      then (if ($reality_mlkem or ($zm_mlkem and ((.tls.reality.support_x25519mlkem768 // false) == true)))"
-				next
-			}
-			{ print }' "$tmp" > "$tmp.2" && mv -f "$tmp.2" "$tmp"
+	if sh -n "$tmp" && chmod 0644 "$tmp"; then
+		mv -f "$tmp" "$f"
 	fi
-	sh -n "$tmp" && cat "$tmp" > "$f"
-	rm -f "$tmp" "$tmp.2" "$tmp.blk"
+	rm -f "$tmp" "$tmp.blk"
 	return 0
 }
 
@@ -16508,6 +16608,7 @@ do_fk_install() {
 	_fk_mlkem_patch
 	_fk_serial_patch
 	_fk_listsvia_patch
+	_fk_plainlist_patch
 	_fk_subvia_patch
 	_fk_reality_patch
 	_fk_rsinit_patch
@@ -16882,6 +16983,7 @@ do_fk_lists() {
 	_fk_mlkem_patch
 	_fk_serial_patch
 	_fk_listsvia_patch
+	_fk_plainlist_patch
 	_fk_subvia_patch
 	_fk_reality_patch
 	_fk_rsinit_patch
@@ -17097,6 +17199,7 @@ do_fk_subs() {
 	_fk_mlkem_patch
 	_fk_serial_patch
 	_fk_listsvia_patch
+	_fk_plainlist_patch
 	_fk_subvia_patch
 	_fk_reality_patch
 	_fk_rsinit_patch
@@ -18010,6 +18113,7 @@ zm_watch() {
 		_fk_mlkem_patch
 		_fk_serial_patch
 		_fk_listsvia_patch
+	_fk_plainlist_patch
 		_fk_subvia_patch
 		_fk_reality_patch
 		_fk_rsinit_patch
@@ -21604,13 +21708,16 @@ _z2c_put() {
 	cp "$Z2_CONF" "$prev" 2>/dev/null || { echo '{"error":"не удалось сохранить резервную копию"}'; return 1; }
 	cp "$src" "$Z2_CONF.zm-new" && mv -f "$Z2_CONF.zm-new" "$Z2_CONF" || { rm -f "$Z2_CONF.zm-new"; echo '{"error":"не удалось записать /etc/config/zapret2"}'; return 1; }
 	mkdir -p "$JOBS_DIR"; rm -f "$JOBS_DIR/z2_blobs.json"; _z2_blob_verify "$JOBS_DIR/z2_blobs.json" >"$JOBS_DIR/z2_blobs.log" 2>&1
+	# Zapret Manager: custom.d/50-wssize.sh is put in place (or taken away) BEFORE the restart,
+	# otherwise the new strategy starts with the script left over from the previous one.
+	_ws_nft_sync "$Z2_CONF" >/dev/null 2>&1 || true
 	if [ "$run" = true ] && ! _z2c_apply; then
 		cat "$prev" > "$Z2_CONF"
+		_ws_nft_sync "$Z2_CONF" >/dev/null 2>&1 || true
 		_z2c_apply >/dev/null 2>&1
 		echo '{"error":"Zapret2 не запустился с новым файлом — вернул предыдущую версию"}'
 		return 1
 	fi
-	_ws_nft_sync "$Z2_CONF" >/dev/null 2>&1 || true
 	printf '{"ok":true,"running":%s,"blobs":%s}\n' "$run" "$(cat "$JOBS_DIR/z2_blobs.json" 2>/dev/null || echo '{}')"
 }
 
@@ -24591,10 +24698,33 @@ _ws_nft_install() {
 	return 0
 }
 
+_ws_nft_flush() {
+	local tmp t c
+	command -v nft >/dev/null 2>&1 || return 0
+	tmp="$(mktemp /tmp/z2-wssize-flush.XXXXXX 2>/dev/null)"
+	if [ -n "$tmp" ]; then
+		for t in $(nft list tables 2>/dev/null | awk '$1 == "table" && $2 == "inet" { print $3 }'); do
+			for c in postnat flow_offload_zapret; do
+				nft -a list chain inet "$t" "$c" 2>/dev/null | awk -v T="$t" -v C="$c" \
+					'/comment "wssize-selective:/ && /# handle [0-9]+$/ { print "delete rule inet " T " " C " handle " $NF }'
+			done
+		done > "$tmp" 2>/dev/null
+		[ -s "$tmp" ] && nft -f "$tmp" 2>/dev/null
+		rm -f "$tmp" 2>/dev/null
+	fi
+	nft delete table inet z2_wssize_selective 2>/dev/null
+	return 0
+}
+
 _ws_nft_remove() {
 	local f="$WS_NFT"
+	if [ -f "$f" ] && _nochange_in "$f"; then
+		echo "   · $(basename "$f"): помечен #nochange — оставлен ваш вариант" >&2
+		return 0
+	fi
+	_ws_nft_flush
 	[ -f "$f" ] || return 0
-	rm -f "$f" && echo "   · $(basename "$f"): убран — WS-стратегия выключена" >&2
+	rm -f "$f" && echo "   · $(basename "$f"): убран — WS-стратегия выключена или её профиля больше нет" >&2
 	return 0
 }
 
@@ -24612,8 +24742,11 @@ _ws_enabled() {
 
 _ws_nft_sync() {
 	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
-	_ws_present "$f" || return 0
-	if _ws_enabled "$f"; then _ws_nft_install; else _ws_nft_remove; fi
+	if [ -f "$f" ] && _ws_present "$f" && _ws_enabled "$f"; then
+		_ws_nft_install
+	else
+		_ws_nft_remove
+	fi
 }
 
 _ws_off() { [ -e "$WS_OFF_FLAG" ]; }
@@ -24707,6 +24840,10 @@ ws_toggle() {
 			return 1
 		fi
 	fi
+
+	# Zapret Manager: switching WS off must also take 50-wssize.sh out of custom.d,
+	# otherwise its queue rules stay in the firewall until a manual restart.
+	_ws_nft_sync "$conf" >/dev/null 2>&1 || true
 
 	pidof nfqws2 >/dev/null 2>&1 && was=1
 	[ -x /etc/init.d/zapret2 ] && /etc/init.d/zapret2 restart >/dev/null 2>&1
@@ -63374,9 +63511,9 @@ function z2StratCard(view) {
 			var whyEl = E('p', { 'class': 'zm-hint zm-fs2-why', 'style': 'margin:8px 0 0; display:none' });
 			var logEl = E('pre', { 'class': 'zm-log' });
 			var YT = {
-				'ws-disorder': 'включён: disorder (как в Flowseal)',
-				'ws-disorder2': 'включён: disorder 2',
-				'ws-fake': 'включён: fake (на роутере не заводится)',
+				'ws-disorder': 'disorder',
+				'ws-disorder2': 'disorder 2',
+				'ws-fake': 'fake (на роутере может не работать)',
 				'disabled': 'выключен'
 			};
 			var GF = { 'disabled': 'выключен', 'tcp': 'TCP', 'udp': 'UDP', 'all': 'TCP и UDP' };
