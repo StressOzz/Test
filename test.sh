@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.116
+# Version: 5.115
 ZM_VERSION_EOF
 set -e
 
@@ -17403,6 +17403,7 @@ _fk_sbext_run() {
 
 _fk_sbext_rc_hint() {
 	case "$1" in
+		2) echo "rc=2 — файл не запустился как ELF, шелл попытался прочитать его как скрипт" ;;
 		126) echo "rc=126 — файл не исполняемый" ;;
 		127) echo "rc=127 — не найдена команда или загрузчик: сборка не статическая либо обрезана" ;;
 		132) echo "rc=132 — SIGILL, инструкции не поддерживаются этим процессором (сборка под другую ARM)" ;;
@@ -17458,9 +17459,12 @@ _fk_sbext_report() {
 		echo "   Сейчас на месте: /usr/bin/sing-box ОТСУТСТВУЕТ — Forkozz остался без ядра"
 		echo "   Обход: sh /tmp/sb-tool.sh install"
 	fi
-	if [ "$rc" = 139 ]; then
+	if [ "$rc" = 139 ] && [ -f /usr/bin/sing-box ]; then
 		echo "   Вывод: падение движка до записи ядра — /usr/bin/sing-box не менялся, Forkozz работает на прежнем"
 		echo "   Это дефект Forkozz, не сети и не сборки. Обход: поставить ядро вручную из релиза"
+	elif [ "$rc" = 139 ]; then
+		echo "   Вывод: движок упал УЖЕ УДАЛИВ прежнее ядро — /usr/bin/sing-box пуст, Forkozz не поднимется"
+		echo "   Это дефект порядка операций в движке Forkozz. Ядро надо вернуть из архива вручную"
 	else
 		df -k /overlay 2> /dev/null | awk 'NR==2 {print "   Место на /overlay: свободно " int($4/1024) " МБ"}'
 	fi
@@ -17499,6 +17503,25 @@ _fk_sb_arch() {
 	esac
 }
 
+_fk_hex_at() {
+	local f="$1" n="$2" off="$3" x=""
+	if command -v od > /dev/null 2>&1; then
+		x="$(od -An -tx1 -j "$off" -N "$n" "$f" 2> /dev/null | tr -d ' \n' | tr -cd '0-9a-f')"
+	fi
+	if [ -z "$x" ] && command -v hexdump > /dev/null 2>&1; then
+		x="$(hexdump -v -s "$off" -n "$n" -e '1/1 "%02x"' "$f" 2> /dev/null)"
+	fi
+	if [ -z "$x" ] && command -v dd > /dev/null 2>&1; then
+		if command -v hexdump > /dev/null 2>&1; then
+			x="$(dd if="$f" bs=1 skip="$off" count="$n" 2> /dev/null | hexdump -v -e '1/1 "%02x"' 2> /dev/null)"
+		fi
+	fi
+	if [ -z "$x" ]; then
+		x=""
+	fi
+	printf '%s' "$x"
+}
+
 _fk_sb_install_from_archive() {
 	local tgz="" tg tn xd b sz em exp bld rc v dst=/usr/bin/sing-box
 	ZM_SB_ARCH_BUILD=""
@@ -17514,6 +17537,11 @@ _fk_sb_install_from_archive() {
 	mkdir -p "$xd" || { echo "   ✗ Не создаётся $xd"; return 1; }
 	if ! tar -xzf "$tgz" -C "$xd" 2> /dev/null; then
 		echo "   ✗ Распаковка не прошла — скорее всего мало места в /tmp"
+		echo "   Что успело распаковаться:"
+		ls -l "$xd" 2> /dev/null | tail -n +2 | sed 's/^/     /'
+		if command -v df > /dev/null 2>&1; then
+			df -k /tmp 2> /dev/null | awk 'NR==2 {print "   Свободно в /tmp: " int($4/1024) " МБ"}'
+		fi
 		rm -rf "$xd"
 		return 1
 	fi
@@ -17521,12 +17549,12 @@ _fk_sb_install_from_archive() {
 	[ -f "$b" ] || { echo "   ✗ В архиве нет файла sing-box"; rm -rf "$xd"; return 1; }
 	sz="$(wc -c < "$b" 2> /dev/null | tr -d ' ')"
 	case "$sz" in ''|*[!0-9]*) echo "   ✗ Не удалось определить размер распакованного файла"; rm -rf "$xd"; return 1 ;; esac
-	if [ "$(od -An -tx1 -N4 "$b" 2> /dev/null | tr -d ' \n')" != "7f454c46" ]; then
-		echo "   ✗ Распакованный файл не ELF — архив битый"
+	mag="$(_fk_hex_at "$b" 4 0)"
+	if [ -n "$mag" ] && [ "$mag" != "7f454c46" ]; then
+		echo "   ✗ Распакованный файл не ELF (начало: $mag) — архив битый"
 		rm -rf "$xd"
 		return 1
 	fi
-	em="$(od -An -tx1 -j18 -N2 "$b" 2> /dev/null | tr -d ' \n')"
 	exp=""
 	case "$(_fk_sb_arch)" in
 		arm64) exp=b700 ;;
@@ -17534,16 +17562,27 @@ _fk_sb_install_from_archive() {
 		armv7|armv6) exp=2800 ;;
 		mips*) exp=0800 ;;
 	esac
-	if [ -n "$exp" ] && [ "$em" != "$exp" ]; then
-		echo "   ✗ Архив собран под другую архитектуру: e_machine=$em, нужен $exp"
-		rm -rf "$xd"
-		return 1
+	if [ -n "$mag" ] && [ -n "$exp" ]; then
+		em="$(_fk_hex_at "$b" 2 18)"
+		if [ -z "$em" ]; then
+			echo "   · e_machine прочитать не удалось — решает пробный запуск"
+		elif [ "$em" != "$exp" ]; then
+			echo "   ✗ Архив собран под другую архитектуру: e_machine=$em, нужен $exp"
+			rm -rf "$xd"
+			return 1
+		fi
 	fi
 	chmod 0755 "$b" 2> /dev/null
 	v="$("$b" version 2>&1)"; rc=$?
 	if [ "$rc" != 0 ]; then
 		echo "   ✗ Скачанное ядро не запускается на этом роутере ($(_fk_sbext_rc_hint "$rc")):"
-		printf '%s\n' "$v" | tail -n 3 | sed 's/^/     /'
+		case "$v" in
+			*"syntax error"*|*"not found"*)
+				echo "     Ядро не распознано как исполняемый файл — система пыталась прочитать его как скрипт."
+				echo "     Это признак сборки под другую архитектуру или обрезанного файла."
+				;;
+			*) printf '%s\n' "$v" | tail -n 3 | sed 's/^/     /' ;;
+		esac
 		rm -rf "$xd"
 		return 1
 	fi
