@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.115
+# Version: 5.116
 ZM_VERSION_EOF
 set -e
 
@@ -1276,6 +1276,10 @@ mixomo_subscription_set() { _zmL mixomo && mixomo_subscription_set "$@"; }
 mixomo_magitrickle_list_set() { _zmL mixomo && mixomo_magitrickle_list_set "$@"; }
 mixomo_autorestart_set() { _zmL mixomo && mixomo_autorestart_set "$@"; }
 mixomo_ui_action() { _zmL mixomo && mixomo_ui_action "$@"; }
+	podkopexp_status() { _zmL podkopexp && podkopexp_status "$@"; }
+	podkopexp_action() { _zmL podkopexp && podkopexp_action "$@"; }
+	podkopexp_set() { _zmL podkopexp && podkopexp_set "$@"; }
+	podkopexp_logs() { _zmL podkopexp && podkopexp_logs "$@"; }
 mixomo_warp_status() { _zmL mixomo && mixomo_warp_status "$@"; }
 mixomo_warp_config_set() { _zmL mixomo && mixomo_warp_config_set "$@"; }
 mixomo_warp_action() { _zmL mixomo && mixomo_warp_action "$@"; }
@@ -9930,6 +9934,10 @@ case "$cmd" in
 	mixomo_warp_action)                   mixomo_warp_action "$1" ;;
 	mixomo_warp_integrate_action)         mixomo_warp_integrate_action ;;
 	mixomo_warp_config_set)               mixomo_warp_config_set "$1" ;;
+	podkopexp_status)                     podkopexp_status ;;
+	podkopexp_action)                     podkopexp_action "$1" ;;
+	podkopexp_set)                        podkopexp_set "$1" "$2" ;;
+	podkopexp_logs)                       podkopexp_logs ;;
 	bytetube_installed)                   bytetube_installed ;;
 	health)                               health ;;
 	versions)                             versions_status "$1" ;;
@@ -28418,6 +28426,232 @@ autoupd_status() {
 		{ l[NR] = "{\"ts\":\"" jesc($2) "\",\"name\":\"" jesc($3) "\",\"from\":\"" jesc($4) "\",\"to\":\"" jesc($5) "\",\"res\":\"" jesc($6) "\",\"note\":\"" jesc($7) "\"}" }
 		END { for (i = NR; i >= 1; i--) printf "%s%s", (i < NR ? "," : ""), l[i] }' "$AU_LOG"
 	printf ']}\n'
+}
+ZM_INSTALLER_EOF
+cat > "$_zmi_st/mod/podkopexp.sh" << 'ZM_INSTALLER_EOF'
+# Podkop Exp — podkop-net/podkop-experimental: установка и настройка.
+PKX_REPO=podkop-net/podkop-experimental
+PKX_BIN=/usr/bin/podkop
+PKX_CONF=/etc/config/podkop
+PKX_SVC=/etc/init.d/podkop
+PKX_EARLY=/etc/init.d/podkop-early
+PKX_PAGE=/www/luci-static/resources/view/podkop
+
+_pkx_say() { echo "==> $*"; }
+_pkx_step() { echo "   → $*"; }
+_pkx_ok() { echo "   ✓ $*"; }
+_pkx_warn() { echo "   ! $*"; }
+_pkx_err() { echo "   ✗ $*"; }
+
+_pkx_jesc() { printf '%s' "$1" | tr '\n\t' '  ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+
+_pkx_pm() {
+	if [ -f /etc/apk/repositories ] && command -v apk > /dev/null 2>&1; then echo apk; else echo opkg; fi
+}
+
+_pkx_ver() {
+	local v=""
+	[ -f /usr/lib/opkg/status ] && v="$(sed -n '/^Package: podkop-exp$/,/^$/p' /usr/lib/opkg/status 2> /dev/null | sed -n 's/^Version: //p' | head -n1)"
+	[ -n "$v" ] || v="$(apk info -v podkop-exp 2> /dev/null | head -n1 | sed 's/^podkop-exp-//')"
+	v="$(printf '%s' "$v" | sed 's/-r[0-9][0-9]*$//')"
+	printf '%s' "$v"
+}
+
+_pkx_running() { pidof podkop > /dev/null 2>&1; }
+
+_pkx_auto() { ls /etc/rc.d/S*podkop > /dev/null 2>&1 && echo 1 || echo 0; }
+
+_pkx_installed() { [ -x "$PKX_BIN" ] || [ -n "$(_pkx_ver)" ]; }
+
+_pkx_latest() {
+	local c="$ZM_STATE_DIR/latest.podkopexp" t="" n=0
+	if [ -s "$c" ] && [ -n "$(find "$c" -mmin -360 2> /dev/null)" ]; then cat "$c"; return; fi
+	while [ "$n" -lt 2 ]; do
+		t="$(curl -Ls --connect-timeout 6 --max-time 15 -o /dev/null -w '%{url_effective}' "https://github.com/$PKX_REPO/releases/latest" 2> /dev/null | sed -n 's#.*/tag/##p')"
+		[ -n "$t" ] && break
+		n=$((n + 1))
+		sleep 2
+	done
+	[ -n "$t" ] || { cat "$c" 2> /dev/null; return; }
+	printf '%s' "$t" | sed 's/^v//' > "$c" 2> /dev/null
+	printf '%s' "$t" | sed 's/^v//'
+}
+
+_pkx_uget() { uci -q get "podkop.$1" 2> /dev/null; }
+
+_pkx_conflicts() {
+	local out=""
+	[ -f /usr/lib/opkg/status ] && out="$(sed -n 's/^Package: \(sing-box[^ ]*\|xray[^ ]*\|podkop\)$/\1/p' /usr/lib/opkg/status 2> /dev/null | grep -v '^podkop-exp$' | head -n5 | tr '\n' ' ')"
+	[ -n "$out" ] || out="$(apk info -e sing-box sing-box-tiny xray-core 2> /dev/null | tr '\n' ' ')"
+	printf '%s' "$out" | sed 's/ *$//'
+}
+
+podkopexp_status() {
+	local inst=false ver latest running=false auto=0 cfg=false page=false
+	local mode="" ptype="" pstring="" srcs="" lists="" rules=0 dtype="" dserver=""
+	local free="" ram="" conflict=""
+
+	_pkx_installed && inst=true
+	[ -f "$PKX_CONF" ] && cfg=true
+	[ -d "$PKX_PAGE" ] && page=true
+	ver="$(_pkx_ver)"
+	latest="$(_pkx_latest)"
+	_pkx_running && running=true
+	auto="$(_pkx_auto)"
+	conflict="$(_pkx_conflicts)"
+	mode="$(_pkx_uget main.connection_type)"
+	ptype="$(_pkx_uget main.proxy_config_type)"
+	pstring="$(_pkx_uget main.proxy_string)"
+	srcs="$(_pkx_uget settings.source_network_interfaces)"
+	lists="$(_pkx_uget main.community_lists)"
+	dtype="$(_pkx_uget settings.dns_type)"
+	dserver="$(_pkx_uget settings.dns_server)"
+	rules="$(uci -q show podkop 2> /dev/null | grep -c '=section$')"
+	free="$(df -k /overlay 2> /dev/null | awk 'NR == 2 { print $4 }')"
+	[ -n "$free" ] || free="$(df -k / 2> /dev/null | awk 'NR == 2 { print $4 }')"
+	ram="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2> /dev/null)"
+
+	printf '{"installed":%s,"version":"%s","latest":"%s","running":%s,"autostart":%s,' \
+		"$inst" "$(_pkx_jesc "$ver")" "$(_pkx_jesc "$latest")" "$running" "$auto"
+	printf '"mode":"%s","proxy_type":"%s","proxy_string":"%s","sources":"%s","lists":"%s",' \
+		"$(_pkx_jesc "$mode")" "$(_pkx_jesc "$ptype")" "$(_pkx_jesc "$pstring")" "$(_pkx_jesc "$srcs")" "$(_pkx_jesc "$lists")"
+	printf '"rules":%s,"dns_type":"%s","dns_server":"%s","config":%s,"page":%s,' \
+		"${rules:-0}" "$(_pkx_jesc "$dtype")" "$(_pkx_jesc "$dserver")" "$cfg" "$page"
+	printf '"conflict":"%s","free_kb":%s,"ram_mb":%s,"pm":"%s"}' \
+		"$(_pkx_jesc "$conflict")" "${free:-0}" "${ram:-0}" "$(_pkx_pm)"
+}
+
+_pkx_do_install() {
+	_pkx_say "Устанавливаем Podkop Exp"
+	local url="https://raw.githubusercontent.com/$PKX_REPO/main/install.sh" f=/tmp/podkop-exp-install.sh rc=0
+	if [ -n "$(_pkx_conflicts)" ]; then
+		_pkx_warn "Найдены пакеты, которые установщик может удалить: $(_pkx_conflicts)"
+		_pkx_warn "Установщик идёт с ответом «да», иначе поставить без вопросов нельзя"
+	fi
+	_pkx_step "Скачиваем установщик с GitHub"
+	if command -v curl > /dev/null 2>&1; then
+		curl -fsSL --connect-timeout 15 --max-time 180 "$url" -o "$f" 2> /dev/null
+	else
+		wget -q -O "$f" "$url" 2> /dev/null
+	fi
+	if [ ! -s "$f" ]; then
+		_pkx_err "Не удалось скачать установщик — GitHub недоступен"
+		_pkx_warn "Проверьте интернет на роутере или включите прокси"
+		return 1
+	fi
+	_pkx_ok "Установщик получен ($(wc -c < "$f" | tr -d ' ') байт)"
+	_pkx_step "Ставим podkop-exp — это занимает несколько минут"
+	sh "$f" -y --no-ru
+	rc=$?
+	rm -f "$f" 2> /dev/null
+	if [ "$rc" = 0 ] && _pkx_installed; then
+		_pkx_ok "Podkop Exp установлен: $(_pkx_ver)"
+		_pkx_warn "Настройка серверов и правил — на странице Podkop ниже"
+	else
+		_pkx_err "Установка не завершилась (код $rc)"
+		return 1
+	fi
+	return 0
+}
+
+_pkx_do_remove() {
+	_pkx_say "Удаляем Podkop Exp"
+	[ -x "$PKX_SVC" ] && "$PKX_SVC" stop > /dev/null 2>&1
+	[ -x "$PKX_SVC" ] && "$PKX_SVC" disable > /dev/null 2>&1
+	[ -x "$PKX_EARLY" ] && "$PKX_EARLY" disable > /dev/null 2>&1
+	_pkx_step "Убираем пакеты"
+	if [ "$(_pkx_pm)" = apk ]; then
+		apk del podkop-exp luci-app-podkop-exp luci-i18n-podkop-exp-ru > /dev/null 2>&1
+	else
+		opkg remove podkop-exp luci-app-podkop-exp luci-i18n-podkop-exp-ru > /dev/null 2>&1
+	fi
+	if _pkx_installed; then
+		_pkx_err "Пакет остался на месте"
+		return 1
+	fi
+	_pkx_ok "Podkop Exp удалён"
+	if [ -f "$PKX_CONF" ]; then
+		_pkx_warn "Настройки сохранены в $PKX_CONF — пригодятся при повторной установке"
+	fi
+	return 0
+}
+
+podkopexp_action() {
+	local a="$1"
+	case "$a" in
+		install)
+			job_start podkopexp_install _pkx_do_install
+			;;
+		update)
+			job_start podkopexp_install _pkx_do_install
+			;;
+		remove)
+			job_start podkopexp_remove _pkx_do_remove
+			;;
+		start|stop|restart)
+			[ -x "$PKX_SVC" ] || { echo "{\"ok\":false,\"message\":\"Podkop Exp не установлен\"}"; return 1; }
+			"$PKX_SVC" "$a" > /dev/null 2>&1
+			if [ "$a" = stop ]; then
+				echo "{\"ok\":true,\"message\":\"Остановлен\"}"
+			elif _pkx_running; then
+				echo "{\"ok\":true,\"message\":\"Работает\"}"
+			else
+				echo "{\"ok\":true,\"message\":\"Запущен\"}"
+			fi
+			;;
+		enable|disable)
+			[ -x "$PKX_SVC" ] || { echo "{\"ok\":false,\"message\":\"Podkop Exp не установлен\"}"; return 1; }
+			"$PKX_SVC" "$a" > /dev/null 2>&1
+			[ -x "$PKX_EARLY" ] && "$PKX_EARLY" "$a" > /dev/null 2>&1
+			echo "{\"ok\":true,\"message\":\"Автозапуск $([ "$a" = enable ] && echo включён || echo выключен)\"}"
+			;;
+		*)
+			echo "{\"ok\":false,\"message\":\"Неизвестное действие\"}"
+			return 1
+			;;
+	esac
+}
+
+_pkx_set_list() {
+	local opt="$1" val="$2" item first=1
+	uci -q delete "podkop.$opt" 2> /dev/null
+	for item in $(printf '%s' "$val" | tr ',' ' '); do
+		[ -n "$item" ] || continue
+		if [ "$first" = 1 ]; then
+			uci -q set "podkop.$opt=$item" 2> /dev/null && first=0
+		else
+			uci -q add_list "podkop.$opt=$item" 2> /dev/null
+		fi
+	done
+	return 0
+}
+
+podkopexp_set() {
+	local key="$1" val="$2" err=""
+	[ -f "$PKX_CONF" ] || { echo "{\"ok\":false,\"message\":\"Настроек podkop ещё нет — сначала установите\"}"; return 1; }
+	case "$key" in
+		sources) _pkx_set_list settings.source_network_interfaces "$val" ;;
+		lists) _pkx_set_list main.community_lists "$val" ;;
+		mode) uci -q set "podkop.main.connection_type=$val" 2> /dev/null || err=1 ;;
+		proxy_type) uci -q set "podkop.main.proxy_config_type=$val" 2> /dev/null || err=1 ;;
+		proxy_string) uci -q set "podkop.main.proxy_string=$val" 2> /dev/null || err=1 ;;
+		dns_type) uci -q set "podkop.settings.dns_type=$val" 2> /dev/null || err=1 ;;
+		dns_server) uci -q set "podkop.settings.dns_server=$val" 2> /dev/null || err=1 ;;
+		*) echo "{\"ok\":false,\"message\":\"Неизвестная настройка\"}"; return 1 ;;
+	esac
+	uci -q commit podkop 2> /dev/null
+	if [ -x "$PKX_SVC" ] && _pkx_running; then
+		"$PKX_SVC" reload > /dev/null 2>&1 || "$PKX_SVC" restart > /dev/null 2>&1
+	fi
+	[ -n "$err" ] && { echo "{\"ok\":false,\"message\":\"Не удалось записать настройку\"}"; return 1; }
+	echo "{\"ok\":true,\"message\":\"Сохранено\"}"
+}
+
+podkopexp_logs() {
+	local lines=""
+	lines="$(logread 2> /dev/null | grep -iE 'podkop' | tail -n 200)"
+	[ -n "$lines" ] || lines="$(tail -n 200 /var/log/podkop.log 2> /dev/null)"
+	printf '{"lines":"%s"}\n' "$(_pkx_jesc "$lines")"
 }
 ZM_INSTALLER_EOF
 cat > "$_zmi_st/mod/mixomo.sh" << 'ZM_INSTALLER_EOF'
@@ -48085,6 +48319,10 @@ list_methods() {
 	json_add_object "mixomo_warp_action";      json_add_string "endpoint_mode" "string"; json_close_object
 	json_add_object "mixomo_warp_integrate_action"; json_close_object
 	json_add_object "mixomo_warp_config_set"; json_add_string "content" "string"; json_close_object
+	json_add_object "podkopexp_status";       json_close_object
+	json_add_object "podkopexp_action";       json_add_string "action" "string"; json_close_object
+	json_add_object "podkopexp_set";          json_add_string "key" "string"; json_add_string "value" "string"; json_close_object
+	json_add_object "podkopexp_logs";         json_close_object
 	json_add_object "bytetube_installed";     json_close_object
 	json_add_object "health";                 json_close_object
 	json_add_object "system_reboot";          json_close_object
@@ -48300,6 +48538,10 @@ call_method() {
 		mixomo_warp_action)      json_get_var endpoint_mode endpoint_mode; "$BACKEND" mixomo_warp_action "$endpoint_mode" ;;
 		mixomo_warp_integrate_action) "$BACKEND" mixomo_warp_integrate_action ;;
 		mixomo_warp_config_set) json_get_var content content; printf '%s' "$content" | "$BACKEND" mixomo_warp_config_set @stdin ;;
+		podkopexp_status)        "$BACKEND" podkopexp_status ;;
+		podkopexp_action)        json_get_var action action; "$BACKEND" podkopexp_action "$action" ;;
+		podkopexp_set)           json_get_var key key; json_get_var value value; "$BACKEND" podkopexp_set "$key" "$value" ;;
+		podkopexp_logs)          "$BACKEND" podkopexp_logs ;;
 		bytetube_installed)      "$BACKEND" bytetube_installed ;;
 		health)                  "$BACKEND" health ;;
 		system_reboot)           "$BACKEND" system_reboot ;;
@@ -48383,6 +48625,8 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 			"ubus": {
 				"zapret-manager": [
 					"status",
+					"podkopexp_status",
+					"podkopexp_logs",
 					"multi",
 					"job_status",
 					"z2_blob_check_result",
@@ -48547,6 +48791,8 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"mixomo_warp_action",
 					"mixomo_warp_integrate_action",
 					"mixomo_warp_config_set",
+					"podkopexp_action",
+					"podkopexp_set",
 					"bytetube_action",
 					"awg_action",
 					"monitor_action",
@@ -48619,6 +48865,11 @@ cat > '/usr/share/luci/menu.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF
 		"title": "Forkozz",
 		"order": 27,
 		"action": { "type": "view", "path": "zapret-manager/forkozz" }
+	},
+	"admin/services/zapret-manager/podkopex": {
+		"title": "Podkop Exp",
+		"order": 28,
+		"action": { "type": "view", "path": "zapret-manager/podkopex" }
 	},
 	"admin/services/zapret-manager/zapret2": {
 		"title": "Zapret2",
@@ -48938,6 +49189,10 @@ function zmUpdateFromVersions(d) {
 	return { current: it.installed, latest: it.latest || it.installed, newer: !!it.latest && it.latest !== it.installed };
 }
 var callMixomoStatus = zmDeclare({ object: 'zapret-manager', method: 'mixomo_status', expect: {} });
+var callPodkopExpStatus = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_status', expect: {} });
+var callPodkopExpAction = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_action', params: ['action'], expect: {} });
+var callPodkopExpSet = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_set', params: ['key', 'value'], expect: {} });
+var callPodkopExpLogs = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_logs', expect: {} });
 var callMixomoAction = zmDeclare({ object: 'zapret-manager', method: 'mixomo_action', params: ['action'], expect: {} });
 var callMixomoConfigGet = zmDeclare({ object: 'zapret-manager', method: 'mixomo_config_get', expect: {} });
 var callMixomoConfigSet = zmDeclare({ object: 'zapret-manager', method: 'mixomo_config_set', params: ['content'], expect: {} });
@@ -51862,6 +52117,10 @@ return baseclass.extend({
 	zmUpdateNotify: zmUpdateNotify,
 	zmUpdateFromVersions: zmUpdateFromVersions,
 	mixomoStatus: callMixomoStatus,
+	podkopExpStatus: callPodkopExpStatus,
+	podkopExpAction: callPodkopExpAction,
+	podkopExpSet: callPodkopExpSet,
+	podkopExpLogs: callPodkopExpLogs,
 	mixomoAction: callMixomoAction,
 	mixomoConfigGet: callMixomoConfigGet,
 	mixomoConfigSet: bigText(callMixomoConfigSet),
@@ -60021,6 +60280,297 @@ return view.extend({
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/adblock.js'
 
+cat > '/www/luci-static/resources/view/zapret-manager/podkopex.js' << 'ZM_INSTALLER_EOF'
+'use strict';
+'require view';
+'require zapret-manager.common as zm';
+
+var E = (function (raw) {
+	return function () {
+		var a = Array.prototype.slice.call(arguments), i = a.length - 1;
+		if (i >= 1 && (typeof a[i] === 'string' || typeof a[i] === 'number')) a[i] = [ String(a[i]) ];
+		return raw.apply(null, a);
+	};
+})(window.E);
+
+var TABS = [
+	{ id: 'main', label: 'Podkop Exp' },
+	{ id: 'settings', label: 'Настройки' },
+	{ id: 'logs', label: 'Логи' }
+];
+
+var MODES = [
+	{ id: 'proxy', label: 'Прокси или VPN-ссылка' },
+	{ id: 'vpn', label: 'VPN (интерфейс роутера)' },
+	{ id: 'outbound', label: 'Готовый outbound JSON' }
+];
+
+var LISTS = [
+	{ id: 'russia_inside', label: 'Российские сайты внутри' },
+	{ id: 'russia_outside', label: 'Российские сайты снаружи' },
+	{ id: 'ukraine_inside', label: 'Украина внутри' },
+	{ id: 'geoblock', label: 'Заблокированные в РФ' },
+	{ id: 'block', label: 'Реклама и трекеры' }
+];
+
+return view.extend({
+	load: function () {
+		zm.injectCss();
+		return zm.podkopExpStatus();
+	},
+
+	render: function (d) {
+		var wrap = E('div', { 'class': 'zm-wrap' });
+		var busy = false;
+		var activeTab = 'main';
+		var logEl = E('pre', { 'class': 'zm-log' }, 'Здесь появится ход установки.');
+		var statusCard = E('div', { 'class': 'zm-card' });
+		var warnCard = E('div', { 'class': 'zm-card' });
+		var tabsEl = E('div', { 'class': 'zm-actions', 'style': 'margin-bottom:14px' });
+		var panels = {};
+		var settingsCard = E('div', { 'class': 'zm-card' });
+		var logsCard = E('div', { 'class': 'zm-card' });
+
+		TABS.forEach(function (t) {
+			panels[t.id] = E('div', { 'style': t.id === activeTab ? '' : 'display:none' });
+		});
+
+		function row(label, value, tone) {
+			return E('div', { 'class': 'zm-row' }, [
+				E('span', { 'class': 'zm-label' }, label),
+				E('span', { 'style': tone ? 'color:' + tone : '' }, value)
+			]);
+		}
+
+		function btn(label, cls, fn, disabled) {
+			return E('button', {
+				'class': 'cbi-button ' + (cls || ''),
+				'disabled': (disabled || busy) ? '' : null,
+				'click': function (ev) {
+					if (disabled || busy) return;
+					ev.preventDefault();
+					fn();
+				}
+			}, label);
+		}
+
+		function renderTabs() {
+			tabsEl.innerHTML = '';
+			TABS.forEach(function (t) {
+				tabsEl.appendChild(E('button', {
+					'class': 'cbi-button' + (t.id === activeTab ? ' cbi-button-positive' : ''),
+					'click': function () {
+						activeTab = t.id;
+						TABS.forEach(function (t2) { panels[t2.id].style.display = t2.id === activeTab ? '' : 'none'; });
+						renderTabs();
+						if (t.id === 'logs') loadLogs();
+					}
+				}, t.label));
+			});
+		}
+
+		function setBusy(v) {
+			busy = v;
+			renderStatus(d);
+			renderSettings();
+		}
+
+		function runJob(action, label) {
+			setBusy(true);
+			activeTab = 'main';
+			TABS.forEach(function (t2) { panels[t2.id].style.display = t2.id === activeTab ? '' : 'none'; });
+			renderTabs();
+			logEl.textContent = '> ' + label + '\n';
+			zm.podkopExpAction(action).then(function () {
+				setTimeout(function () {
+					zm.pollJob('podkopexp_' + (action === 'remove' ? 'remove' : 'install'), logEl, function (ok) {
+						setBusy(false);
+						zm.toast(ok ? label + ': готово' : label + ': не удалось');
+						zm.podkopExpStatus().then(function (nd) {
+							d = nd;
+							renderStatus(d);
+							renderSettings();
+						});
+					});
+				}, 600);
+			}).catch(function (e) {
+				setBusy(false);
+				logEl.textContent += '\nОШИБКА: ' + (e && e.message ? e.message : e);
+			});
+		}
+
+		function simpleAction(action, label) {
+			setBusy(true);
+			zm.podkopExpAction(action).then(function (r) {
+				zm.toast(r && r.message ? r.message : label);
+				return zm.podkopExpStatus();
+			}).then(function (nd) {
+				d = nd;
+				setBusy(false);
+			}).catch(function () {
+				setBusy(false);
+			});
+		}
+
+		function renderStatus(dd) {
+			statusCard.innerHTML = '';
+			var inst = dd.installed === true;
+			var run = dd.running === true;
+			statusCard.appendChild(E('h3', {}, 'Podkop Exp'));
+			statusCard.appendChild(E('div', { 'class': 'zm-row' }, [
+				E('span', { 'class': 'zm-label' }, 'Состояние'),
+				E('span', { 'style': 'color:' + (inst ? (run ? '#16a34a' : '#d97706') : '#6b7280') },
+					inst ? (run ? 'установлен, работает' : 'установлен, остановлен') : 'не установлен')
+			]));
+			if (inst) {
+				var vt = dd.version || '—';
+				if (dd.latest && dd.version && dd.latest !== dd.version) vt += ' (доступна ' + dd.latest + ')';
+				statusCard.appendChild(row('Версия', vt));
+				statusCard.appendChild(row('Автозапуск', dd.autostart === 1 || dd.autostart === '1' ? 'включён' : 'выключен'));
+				if (dd.mode) statusCard.appendChild(row('Режим', dd.mode));
+				if (dd.dns_type) statusCard.appendChild(row('DNS', dd.dns_type + (dd.dns_server ? ' · ' + dd.dns_server : '')));
+				statusCard.appendChild(row('Правил', String(dd.rules || 0)));
+				statusCard.appendChild(row('Страница Podkop', dd.page ? 'на месте' : 'нет'));
+			} else {
+				statusCard.appendChild(row('Пакеты', dd.pm === 'apk' ? 'apk' : 'opkg'));
+				statusCard.appendChild(row('Свободно на флеше', (dd.free_kb ? Math.round(dd.free_kb / 1024) + ' МБ' : '—')));
+				statusCard.appendChild(row('Свободно памяти', (dd.ram_mb ? dd.ram_mb + ' МБ' : '—')));
+			}
+
+			var acts = E('div', { 'class': 'zm-actions', 'style': 'margin-top:12px' });
+			if (!inst) {
+				acts.appendChild(btn('Установить', 'cbi-button-positive', function () { runJob('install', 'Установка'); }));
+			} else {
+				if (dd.latest && dd.version && dd.latest !== dd.version)
+					acts.appendChild(btn('Обновить до ' + dd.latest, 'cbi-button-positive', function () { runJob('update', 'Обновление'); }));
+				if (run) acts.appendChild(btn('Остановить', '', function () { simpleAction('stop', 'Остановлено'); }));
+				else acts.appendChild(btn('Запустить', 'cbi-button-positive', function () { simpleAction('start', 'Запущено'); }));
+				acts.appendChild(btn('Перезапустить', '', function () { simpleAction('restart', 'Перезапущено'); }));
+				acts.appendChild(btn(dd.autostart === 1 || dd.autostart === '1' ? 'Убрать автозапуск' : 'Автозапуск',
+					'', function () {
+						simpleAction(dd.autostart === 1 || dd.autostart === '1' ? 'disable' : 'enable', 'Готово');
+					}));
+				acts.appendChild(btn('Удалить', 'cbi-button-negative', function () { runJob('remove', 'Удаление'); }));
+			}
+			statusCard.appendChild(acts);
+
+			warnCard.innerHTML = '';
+			var warn = [];
+			if (dd.conflict) warn.push('На роутере есть пакеты, с которыми Podkop Exp не уживается: ' + dd.conflict + '. Установщик может их удалить.');
+			if (inst && dd.running) warn.push('Podkop Exp забирает DNS и часть трафика себе. Если рядом работает Forkozz или Steer, обход может пойти дважды — держите включённым что-то одно.');
+			if (warn.length) {
+				warn.forEach(function (w) {
+					warnCard.appendChild(E('div', { 'class': 'zm-row' }, [ E('span', {}, '⚠ ' + w) ]));
+				});
+			}
+		}
+
+		function renderSettings() {
+			settingsCard.innerHTML = '';
+			settingsCard.appendChild(E('h3', {}, 'Настройки Podkop Exp'));
+			if (d.installed !== true || d.config !== true) {
+				settingsCard.appendChild(E('div', { 'class': 'zm-row' }, [
+					E('span', {}, 'Сначала установите Podkop Exp — настройки появятся после установки.')
+				]));
+				settingsCard.appendChild(E('div', { 'class': 'zm-actions', 'style': 'margin-top:12px' }, [
+					linkBtn('Страница Podkop', '/cgi-bin/luci/admin/services/podkop')
+				]));
+				return;
+			}
+
+			var modeSel = E('select', { 'class': 'cbi-input-select' });
+			MODES.forEach(function (m) {
+				modeSel.appendChild(E('option', { 'value': m.id, 'selected': d.mode === m.id ? '' : null }, m.label));
+			});
+			var proxyIn = E('input', { 'class': 'cbi-input-text', 'style': 'width:100%', 'value': d.proxy_string || '', 'placeholder': 'vless://… или https://…' });
+			var srcIn = E('input', { 'class': 'cbi-input-text', 'style': 'width:100%', 'value': (d.sources || '').replace(/ /g, ', '), 'placeholder': 'br-lan, eth0' });
+			var dnsType = E('input', { 'class': 'cbi-input-text', 'value': d.dns_type || '', 'placeholder': 'udp' });
+			var dnsSrv = E('input', { 'class': 'cbi-input-text', 'value': d.dns_server || '', 'placeholder': '77.88.8.8' });
+
+			var cur = (d.lists || '').split(/[ ,]+/);
+			var boxes = {};
+			var listBox = E('div');
+			LISTS.forEach(function (l) {
+				boxes[l.id] = E('input', { 'type': 'checkbox', 'checked': cur.indexOf(l.id) >= 0 ? '' : null, 'value': l.id });
+				listBox.appendChild(E('label', { 'style': 'display:block;margin:4px 0' }, [ boxes[l.id], ' ' + l.label ]));
+			});
+
+			function field(label, node) {
+				return E('div', { 'style': 'margin:10px 0' }, [ E('div', { 'class': 'zm-label' }, label), node ]);
+			}
+
+			settingsCard.appendChild(field('Режим главного правила', modeSel));
+			settingsCard.appendChild(field('Ссылка или JSON подключения', proxyIn));
+			settingsCard.appendChild(field('Интерфейсы-источники (через запятую)', srcIn));
+			settingsCard.appendChild(field('Списки сайтов', listBox));
+			settingsCard.appendChild(E('div', { 'style': 'display:flex;gap:12px;flex-wrap:wrap' }, [
+				field('DNS', dnsType),
+				field('Сервер DNS', dnsSrv)
+			]));
+
+			function save(key, value) {
+				return zm.podkopExpSet(key, value);
+			}
+
+			settingsCard.appendChild(E('div', { 'class': 'zm-actions', 'style': 'margin-top:14px' }, [
+				btn('Сохранить', 'cbi-button-positive', function () {
+					setBusy(true);
+					var picked = [];
+					LISTS.forEach(function (l) { if (boxes[l.id].checked) picked.push(l.id); });
+					Promise.resolve()
+						.then(function () { return save('mode', modeSel.value); })
+						.then(function () { return save('proxy_string', proxyIn.value); })
+						.then(function () { return save('sources', srcIn.value.replace(/,/g, ' ')); })
+						.then(function () { return save('lists', picked.join(' ')); })
+						.then(function () { return save('dns_type', dnsType.value); })
+						.then(function () { return save('dns_server', dnsSrv.value); })
+						.then(function () { return zm.podkopExpStatus(); })
+						.then(function (nd) { d = nd; setBusy(false); zm.toast('Сохранено'); })
+						.catch(function (e) { setBusy(false); zm.toast('Не сохранилось: ' + (e && e.message ? e.message : e)); });
+				}),
+				linkBtn('Страница Podkop', '/cgi-bin/luci/admin/services/podkop')
+			]));
+			settingsCard.appendChild(E('div', { 'style': 'margin-top:12px;opacity:.75;font-size:90%' },
+				'Здесь основные настройки. Серверы, подписки и правила удобнее вести на родной странице Podkop — кнопка выше.'));
+		}
+
+		function linkBtn(label, href) {
+			return E('button', {
+				'class': 'cbi-button',
+				'click': function (ev) { ev.preventDefault(); window.location.href = href; }
+			}, label);
+		}
+
+		function loadLogs() {
+			logsCard.innerHTML = '';
+			logsCard.appendChild(E('h3', {}, 'Логи Podkop'));
+			var pre = E('pre', { 'class': 'zm-log' }, 'Загружаем…');
+			logsCard.appendChild(pre);
+			logsCard.appendChild(E('div', { 'class': 'zm-actions', 'style': 'margin-top:10px' }, [
+				btn('Обновить', '', function () { loadLogs(); })
+			]));
+			zm.podkopExpLogs().then(function (r) {
+				pre.textContent = (r && r.lines) ? r.lines : 'Записей нет.';
+			}).catch(function () { pre.textContent = 'Не удалось прочитать логи.'; });
+		}
+
+		renderTabs();
+		renderStatus(d);
+		renderSettings();
+		loadLogs();
+
+		panels.main.appendChild(statusCard);
+		panels.main.appendChild(warnCard);
+		panels.main.appendChild(E('div', { 'class': 'zm-card' }, [ E('h3', {}, 'Ход установки'), logEl ]));
+		panels.settings.appendChild(settingsCard);
+		panels.logs.appendChild(logsCard);
+
+		wrap.appendChild(tabsEl);
+		TABS.forEach(function (t) { wrap.appendChild(panels[t.id]); });
+		return wrap;
+	}
+});
+ZM_INSTALLER_EOF
 cat > '/www/luci-static/resources/view/zapret-manager/mixomo.js' << 'ZM_INSTALLER_EOF'
 'use strict';
 'require view';
@@ -60786,6 +61336,7 @@ return view.extend({
 	}
 });
 ZM_INSTALLER_EOF
+chmod 0644 '/www/luci-static/resources/view/zapret-manager/podkopex.js'
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/mixomo.js'
 
 cat > '/www/luci-static/resources/view/zapret-manager/strategy.js' << 'ZM_INSTALLER_EOF'
@@ -80543,6 +81094,7 @@ var ROUTES = [
 	{ id: 'zapret2', title: 'Zapret2', sub: 'Установка и управление', icon: 'bolt', group: 'Обход блокировок', dot: 'zapret2' },
 	{ id: 'steer', title: 'Steer', sub: 'Сервисы через WARP или VPN', icon: 'route', group: 'Обход блокировок', dot: 'steer' },
 	{ id: 'forkozz', title: 'Forkozz', sub: 'Сервисы через ваш VPN-сервер', icon: 'fork', group: 'Обход блокировок', dot: 'forkop' },
+	{ id: 'podkopex', title: 'Podkop Exp', sub: 'Установка и настройка podkop-exp', icon: 'layers', group: 'Обход блокировок' },
 	{ id: 'bytetube', title: 'ByeTube', sub: 'YouTube через ByeDPI', icon: 'play', group: 'Обход блокировок', dot: 'bytetube' },
 	{ id: 'tgproxy', title: 'TG WS Proxy', sub: 'Прокси для Telegram', icon: 'send', group: 'Обход блокировок', dot: 'tg' },
 	{ id: 'mixomo', title: 'Mixomo', sub: 'Mihomo, MagiTrickle и WARP', icon: 'layers', group: 'Обход блокировок', dot: 'mixomo' },
