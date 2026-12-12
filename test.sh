@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.114
+# Version: 5.115
 ZM_VERSION_EOF
 set -e
 
@@ -6464,6 +6464,7 @@ STL_INIT="${STL_INIT:-/etc/init.d/steer}"
 STL_SBIN="${STL_SBIN:-/usr/sbin}"
 STL_STATE="${STL_STATE:-/var/lib/steer}"
 STL_PLUG="${STL_PLUG:-/usr/lib/steer/plugins}"
+STL_PLUG_RETRY="$ST_DIR/plug.retry"
 STL_SEED_SPEC='{"version":2,"outputs":{"direct":{"kind":"direct"}}}'
 STL_MIN="2.0.0"
 STL_LEGACY="2.0.5"
@@ -17310,59 +17311,177 @@ _fk_sbext_say() {
 		*"Installed sing-box-extended"*) ;;
 		*"[error]"*|*"[fatal]"*) echo "   ✗ ${m#*Updater: }" ;;
 		*"[warn]"*) echo "   ! ${m#*Updater: }" ;;
+		*"Updater: "*) echo "   · ${m#*Updater: }" ;;
 	esac
 }
 
 _fk_sbext_run() {
-	local out="$1" p seen="$JOBS_DIR/fk-sbx.seen" new="$JOBS_DIR/fk-sbx.new" t=0 a sz=0 last=0 still=0 unp=0 dl=0 nolog=0 rs=0 l
+	local out="$1" p seen="$JOBS_DIR/fk-sbx.seen" new="$JOBS_DIR/fk-sbx.new" errf="$JOBS_DIR/fk-sbx.err" t=0 a sz=0 last=0 still=0 unp=0 dl=0 nolog=0 rs=0 l rc=0 killed=0
 	local act=install_extended tg="/tmp/netshift-sbext.*/sing-box-extended.tar.gz" td="/tmp/netshift-sbext.*" nm=sing-box-extended
-	[ "$2" = lite ] && { act=install_extended_lite; tg="/tmp/netshift-sblite.*/sing-box-extended-lite.tar.gz"; td="/tmp/netshift-sblite.*"; nm=sing-box-extended-lite; }
+	if [ "$2" = lite ]; then
+		act=install_extended_lite
+		tg="/tmp/netshift-sblite.*/sing-box-extended-lite.tar.gz"
+		td="/tmp/netshift-sblite.*"
+		nm=sing-box-extended-lite
+	fi
 	ZM_SBX_RESTORE=""
 	_fk_updl_patch
-	logread 2>/dev/null | grep 'Updater: ' > "$seen"
-	/usr/bin/netshift component_action sing_box "$act" > "$out" 2>/dev/null &
+	logread 2> /dev/null | grep 'Updater: ' > "$seen" || true
+	: > "$errf"
+	/usr/bin/netshift component_action sing_box "$act" > "$out" 2> "$errf" &
 	p=$!
-	while kill -0 "$p" 2>/dev/null; do
-		sleep 2; t=$((t + 2))
+	while kill -0 "$p" 2> /dev/null; do
+		sleep 2
+		t=$((t + 2))
 		if [ "$t" -ge 900 ]; then
 			_zm_kill_tree "$p"
+			killed=1
 			echo "!! Движок не закончил установку за 15 минут — прерываем"
 			break
 		fi
-		logread 2>/dev/null | grep 'Updater: ' | grep -vxF -f "$seen" > "$new"
+		logread 2> /dev/null | grep 'Updater: ' | grep -vxF -f "$seen" > "$new" || true
 		if [ -s "$new" ]; then
 			while IFS= read -r l; do
 				case "$l" in
 					*"Downloading sing-box-extended"*|*"Downloading sing-box extended lite"*) dl=1 ;;
-					*"Restarting netshift"*) unp=1; [ "$rs" = 1 ] && continue; rs=1; [ -n "$ZM_FK_SB_FRESH" ] && continue ;;
+					*"Restarting netshift"*)
+						unp=1
+						if [ "$rs" = 1 ]; then continue; fi
+						rs=1
+						if [ -n "$ZM_FK_SB_FRESH" ]; then continue; fi ;;
 				esac
 				_fk_sbext_say "$l"
 			done < "$new"
 			cat "$new" >> "$seen"
 		fi
-		a="$(ls -l $tg 2>/dev/null | awk '{ print int($5 / 1048576); exit }')"
+		a="$(ls -l $tg 2> /dev/null | awk '{ print int($5 / 1048576); exit }')"
 		if [ -n "$a" ] && [ "$dl" = 0 ]; then
 			nolog=$((nolog + 1))
-			if [ "$nolog" -ge 2 ]; then dl=1; echo "   → Скачиваем $nm"; else a=""; fi
+			if [ "$nolog" -ge 2 ]; then
+				dl=1
+				echo "   → Скачиваем $nm"
+			else
+				a=""
+			fi
 		fi
 		if [ -n "$a" ]; then
 			if [ "$a" -gt "$sz" ]; then
-				sz="$a"; still=0
-				[ "$((sz - last))" -ge 5 ] && { last="$sz"; echo "   · Скачано $sz МБ"; }
+				sz="$a"
+				still=0
+				if [ "$((sz - last))" -ge 5 ]; then
+					last="$sz"
+					echo "   · Скачано $sz МБ"
+				fi
 			elif [ "$dl" = 1 ] && [ "$unp" = 0 ] && [ "$sz" -gt 0 ]; then
 				still=$((still + 1))
-				[ "$still" = 2 ] && { unp=1; echo "   ✓ Архив скачан ($sz МБ) — распаковываем и проверяем новое ядро"; }
+				if [ "$still" = 2 ]; then
+					unp=1
+					echo "   ✓ Архив скачан ($sz МБ) — распаковываем и проверяем новое ядро"
+				fi
 			fi
 		fi
-		if [ "$unp" = 1 ] && [ "$rs" = 0 ] && ! ls -d $td >/dev/null 2>&1; then
-			rs=1; [ -n "$ZM_FK_SB_FRESH" ] || echo "   → Новое ядро на месте — движок перезапускает Forkozz на нём"
+		if [ "$unp" = 1 ] && [ "$rs" = 0 ] && ! ls -d $td > /dev/null 2>&1; then
+			rs=1
+			if [ -z "$ZM_FK_SB_FRESH" ]; then
+				echo "   → Новое ядро на месте — движок перезапускает Forkozz на нём"
+			fi
 		fi
 	done
-	wait "$p" 2>/dev/null
-	logread 2>/dev/null | grep 'Updater: ' | grep -vxF -f "$seen" | while IFS= read -r l; do _fk_sbext_say "$l"; done
+	wait "$p" 2> /dev/null || rc=$?
+	logread 2> /dev/null | grep 'Updater: ' | grep -vxF -f "$seen" | while IFS= read -r l; do _fk_sbext_say "$l"; done || true
 	rm -f "$seen" "$new"
+	if [ "$rc" != 0 ]; then
+		if [ "$killed" = 1 ]; then
+			echo "   ✗ Установка прервана по таймауту"
+		else
+			echo "   ✗ Движок завершился с ошибкой: $(_fk_sbext_rc_hint "$rc")"
+		fi
+		_fk_sbext_report "$rc" "$out" "$errf" "$td"
+	fi
+	return 0
 }
 
+_fk_sbext_rc_hint() {
+	case "$1" in
+		126) echo "rc=126 — файл не исполняемый" ;;
+		127) echo "rc=127 — не найдена команда или загрузчик: сборка не статическая либо обрезана" ;;
+		132) echo "rc=132 — SIGILL, инструкции не поддерживаются этим процессором (сборка под другую ARM)" ;;
+		137) echo "rc=137 — SIGKILL, процесс убит из-за нехватки памяти" ;;
+		139) echo "rc=139 — SIGSEGV, движок упал на этом роутере" ;;
+		143) echo "rc=143 — SIGTERM, установка прервана" ;;
+		*) echo "rc=$1" ;;
+	esac
+	return 0
+}
+
+_fk_sbext_report() {
+	local rc="$1" of="$2" ef="$3" td="$4" d f n ver sz note
+	echo "   ─── разбор неудачи ───"
+	echo "   Код возврата: $(_fk_sbext_rc_hint "$rc")"
+	if [ -s "$of" ]; then
+		echo "   Ответ движка:"
+		tail -n 3 "$of" 2> /dev/null | cut -c1-400 | sed 's/^/     /'
+	fi
+	if [ -s "$ef" ]; then
+		echo "   stderr движка:"
+		tail -n 5 "$ef" 2> /dev/null | cut -c1-400 | sed 's/^/     /'
+	else
+		echo "   stderr пуст — движок упал молча"
+	fi
+	for d in $td; do
+		if [ -d "$d" ]; then
+			echo "   Остался каталог загрузки: $d"
+			for f in "$d"/*; do
+				if [ -f "$f" ]; then
+					n="$(wc -c < "$f" 2> /dev/null | tr -d ' ')"
+					note=""
+					case "$n" in
+						15943867) note=" — архив обычной сборки, целый" ;;
+						10343560) note=" — архив сжатой сборки, целый" ;;
+						47644798) note=" — распакованное ядро, целое" ;;
+						10342708) note=" — распакованное ядро UPX, целое" ;;
+					esac
+					echo "     ${n:-?} байт — ${f##*/}$note"
+				fi
+			done
+		fi
+	done
+	ver="$(_fk_sb_ver)"
+	sz="$(ls -l /usr/bin/sing-box 2> /dev/null | awk '{print $5}')"
+	if [ -n "$ver" ]; then
+		echo "   Сейчас на месте: sing-box $ver, ${sz:-?} байт"
+	else
+		echo "   Сейчас на месте: sing-box не отвечает${sz:+, файл $sz байт}"
+	fi
+	if [ "$rc" = 139 ]; then
+		echo "   Вывод: падение движка до записи ядра — /usr/bin/sing-box не менялся, Forkozz работает на прежнем"
+		echo "   Это дефект Forkozz, не сети и не сборки. Обход: поставить ядро вручную из релиза"
+	else
+		df -k /overlay 2> /dev/null | awk 'NR==2 {print "   Место на /overlay: свободно " int($4/1024) " МБ"}'
+	fi
+	return 0
+}
+
+_fk_sbext_verify() {
+	local sz ver rc sb
+	sb=/usr/bin/sing-box
+	[ -x "$sb" ] || sb=sing-box
+	sz="$(ls -l "$sb" 2> /dev/null | awk '{print $5}')"
+	if [ -z "$sz" ] || [ "$sz" = 0 ]; then
+		echo "   ✗ После установки $sb отсутствует или пуст"
+		return 1
+	fi
+	if "$sb" version > /dev/null 2>&1; then
+		ver="$(_fk_sb_ver)"
+		echo "   ✓ Проверка: sing-box ${ver:-?} запускается, размер ${sz} байт"
+		return 0
+	else
+		rc=$?
+	fi
+	echo "   ✗ Файл записан ($sz байт), но ядро не запускается: $(_fk_sbext_rc_hint "$rc")"
+	echo "     Похоже, записалось не всё. Освободите место и повторите установку."
+	return 1
+}
 do_fk_singbox() {
 	local want="$1" norestart="$2" free tfree have need tneed out="$JOBS_DIR/forkop-sb.json" old oldvar msg why same=0 verb
 	_fk_installed || { echo "ОШИБКА: Forkozz не установлен"; return 1; }
@@ -17386,21 +17505,39 @@ do_fk_singbox() {
 	_fk_say "$verb sing-box: $([ -n "$old" ] && [ "$same" = 0 ] && echo "$old ($(_fk_sb_name "$oldvar")) → ")$(_fk_sb_name "$want")"
 	free="$(df -k /overlay 2>/dev/null | awk 'NR==2 {print $4}')"
 	[ -n "$free" ] || free="$(df -k / 2>/dev/null | awk 'NR==2 {print $4}')"
-	have="$(ls -l /usr/bin/sing-box 2>/dev/null | awk '{print int($5 / 1024)}')"
-	tfree="$(df -k /tmp 2>/dev/null | awk 'NR==2 {print $4}')"
+	have="$(ls -l /usr/bin/sing-box 2> /dev/null | awk '{print int($5 / 1024)}')"
+	tfree="$(df -k /tmp 2> /dev/null | awk 'NR==2 {print $4}')"
+	free="${free:-0}"
+	have="${have:-0}"
+	tfree="${tfree:-0}"
+	reclaim="$have"
+	if [ -f /rom/usr/bin/sing-box ]; then
+		reclaim=0
+		echo "   · sing-box лежит в образе (/rom) — при замене его место не освободится"
+	fi
+	room=$((free + reclaim))
 	case "$want" in
-		lite) need=12288; tneed=$((18432 + ${have:-0})) ;;
-		*) need=16384; tneed=12288 ;;
+		lite) need=49152; tneed=55296; soft=11264; tsoft=14336 ;;
+		*) need=16384; tneed=12288; soft=16384; tsoft=12288 ;;
 	esac
-	if [ -n "$free" ] && [ $((free + ${have:-0})) -lt "$need" ]; then
-		echo "ОШИБКА: мало места на флеше для этого sing-box: свободно $(((free + ${have:-0}) / 1024)) МБ, нужно около $((need / 1024)) МБ"
+	if [ "$want" = lite ] && [ "$room" -lt "$need" ]; then
+		if [ "$room" -ge "$soft" ] && [ "$tfree" -ge "$tsoft" ]; then
+			need="$soft"
+			tneed="$tsoft"
+			echo "   ! На флеше $((room / 1024)) МБ — обычная сборка (47 МБ) не влезет, ставим сжатую (10 МБ)"
+			uci -q set netshift.@settings[0].sing_box_lite_build=compressed 2> /dev/null || true
+			uci -q commit netshift 2> /dev/null || true
+		fi
+	fi
+	if [ "$room" -lt "$need" ]; then
+		echo "ОШИБКА: мало места на флеше для этого sing-box: свободно $((room / 1024)) МБ, нужно около $((need / 1024)) МБ"
 		return 1
 	fi
-	if [ -n "$tfree" ] && [ "$tfree" -lt "$tneed" ]; then
-		echo "ОШИБКА: мало оперативной памяти для загрузки: свободно $((tfree / 1024)) МБ, нужно около $((tneed / 1024)) МБ"
+	if [ "$tfree" -lt "$tneed" ]; then
+		echo "ОШИБКА: мало места в /tmp для распаковки: свободно $((tfree / 1024)) МБ, нужно около $((tneed / 1024)) МБ"
 		return 1
 	fi
-	echo "   ✓ Места хватает: флеш $(((free + ${have:-0}) / 1024)) МБ, /tmp $((tfree / 1024)) МБ${old:+. Если новый не встанет, останется прежний $old}"
+	echo "   ✓ Места хватает: флеш $((room / 1024)) МБ (освободится $((reclaim / 1024)) МБ), /tmp $((tfree / 1024)) МБ${old:+. Если новый не встанет, останется прежний $old}"
 	case "$want" in
 		lite)
 			_zm_net_prepare api.github.com github.com objects.githubusercontent.com || return 1
@@ -17410,6 +17547,11 @@ do_fk_singbox() {
 				msg="$(jsonfilter -i "$out" -e '@.message' 2>/dev/null)"
 				echo "ОШИБКА: расширенный облегчённый sing-box не встал${msg:+: $msg}"
 				[ -n "$old" ] && [ "$(_fk_sb_ver)" = "$old" ] && echo "   ✓ Прежний sing-box $old на месте — Forkozz работает как раньше"
+				rm -f "$out"
+				return 1
+			fi
+			if ! _fk_sbext_verify; then
+				echo "ОШИБКА: ядро записано, но не запускается — Forkozz оставлен на прежнем sing-box"
 				rm -f "$out"
 				return 1
 			fi
@@ -21671,6 +21813,50 @@ _z2c_apply() {
 	return 1
 }
 
+# --- политика ip_id для zapret2 -----------------------------------------------
+# ip_id=zero на подменённых пакетах ломает сквозную нумерацию: ось не помнит ip_id
+# пакетов, которых не отправляла, и на нетронутых начинает счёт заново. Политика
+# seq:ip_id_conn держит линейный порядок через смесь оригинальных и сгенерированных
+# пакетов (zapret2 docs/manual.md, «Операции с диссетками»). Поэтому ноль в стратегиях
+# Flowseal заменяется на неё при каждой записи конфига.
+
+# seq:ip_id_conn знает только достаточно новый lua-движок desync. На старом
+# zapret2 такая строка валит запуск всей стратегии, поэтому сначала спрашиваем lua.
+# ZM_Z2_IPID=on|off — ручной обход проверки.
+_z2_ipid_ok() {
+	local d f
+	# Кэшируем только положительный ответ: lua может доехать позже, в том же запуске.
+	case "${ZM_Z2_IPID:-auto}" in
+		off) return 1 ;;
+		on) return 0 ;;
+	esac
+	[ "${_Z2_IPID_C:-}" = 1 ] && return 0
+	for d in /opt/zapret2/lua "$ZM_STATE_DIR/fs2/lua"; do
+		[ -d "$d" ] || continue
+		for f in "$d"/*.lua; do
+			[ -s "$f" ] || continue
+			if grep -q 'ip_id_conn' "$f" 2>/dev/null; then _Z2_IPID_C=1; return 0; fi
+		done
+	done
+	return 1
+}
+
+# $1 — исходный конфиг, $2 — куда положить исправленный.
+# 0 — замены были (счётчик в $_Z2_IPID_N), 1 — менять нечего или движок не знает политику.
+_z2_ipid_fix() {
+	local src="$1" dst="$2" n
+	_Z2_IPID_N=0
+	[ -s "$src" ] || return 1
+	_z2_ipid_ok || return 1
+	n="$(awk -v O="$dst" '
+		{ c += gsub(/ip_id=zero/, "ip_id=seq:ip_id_conn"); print > O }
+		END { printf "%d", c + 0 }' "$src" 2>/dev/null)" || { rm -f "$dst"; return 1; }
+	case "$n" in ''|*[!0-9]*) rm -f "$dst"; return 1 ;; esac
+	[ "$n" -gt 0 ] && [ -s "$dst" ] || { rm -f "$dst"; return 1; }
+	_Z2_IPID_N="$n"
+	return 0
+}
+
 _ws_normalize() {
 	local src="$1" dst="$2" sect="${WS_SEC:-GooglevideoWS}" ws rc
 	[ -f "$src" ] || return 1
@@ -21712,7 +21898,7 @@ _ws_normalize() {
 				if (indom[idx] == 1 || hassc[idx] == 1) { ch = 1; next }
 				print; next
 			}
-			if ($0 ~ /ip_id=zero/) { gsub(/ip_id=zero/, "ip_id=seq:ip_id_conn"); ch = 1 }
+			if (ENVIRON["Z2_IPID_OK"] != "0" && $0 ~ /ip_id=zero/) { gsub(/ip_id=zero/, "ip_id=seq:ip_id_conn"); ch = 1 }
 			if (hasip[idx] != 1 && hasnm[idx] == 1 && $0 ~ /--name=[^ \t]/) {
 				sub(/--name=[^ \t]+/, "& --ipcache-hostname=1"); ch = 1
 			}
@@ -21742,9 +21928,19 @@ _ws_normalize() {
 }
 
 _z2c_put() {
-	local src="$1" prev="$ZM_STATE_DIR/zapret2.prev" run=false wsfix=""
+	local src="$1" prev="$ZM_STATE_DIR/zapret2.prev" run=false wsfix="" ipfix=""
 	mkdir -p "$ZM_STATE_DIR"
 	wsfix="$ZM_STATE_DIR/zapret2.ws"
+	ipfix="$ZM_STATE_DIR/zapret2.ipid"
+	# Политика ip_id применяется ко всему конфигу, до WS-нормализации: та должна
+	# видеть уже готовые строки, а не править их повторно.
+	if _z2_ipid_ok; then export Z2_IPID_OK=1; else export Z2_IPID_OK=0; fi
+	if _z2_ipid_fix "$src" "$ipfix"; then
+		src="$ipfix"
+		echo "   · политика ip_id: сквозная нумерация включена (ip_id=zero → ip_id=seq:ip_id_conn, строк: $_Z2_IPID_N)" >&2
+	elif grep -q 'ip_id=zero' "$src" 2>/dev/null; then
+		echo "   · политика ip_id: этот движок zapret2 не знает seq:ip_id_conn — ip_id=zero оставлен как есть, замена включится после обновления zapret2" >&2
+	fi
 	if _ws_normalize "$src" "$wsfix"; then
 		src="$wsfix"
 		echo "   · секция WS-профиля приведена к рабочему виду Flowseal (ipcache-hostname=1 и домен googlevideo.com в начале, без filter_l7 и без list_hosts_youtube, ip_id=seq:ip_id_conn)" >&2
@@ -32132,9 +32328,52 @@ _stl_plug_fix() {
 	return 0
 }
 
+# Сразу после установки ядра и на первом старте службы `steer plugin` отвечает
+# «busy: менеджер плагинов занят другим запросом»: ядро ещё держит замок плагинов
+# (разбор конфига, построение индекса). Это не отказ: через несколько секунд тот же
+# запрос проходит — поэтому ждём и повторяем, а не валим установку подписки целиком.
+STL_PLUG_BUSY_WAIT="${STL_PLUG_BUSY_WAIT:-120}"
+
+_stl_plug_busy() {
+	case "$1" in '') return 1 ;; esac
+	printf '%s' "$1" | grep -qiE 'plugin: *busy|менеджер плагинов|занят другим запросом|plugin manager|Resource temporarily unavailable'
+}
+
+# Команда менеджера плагинов с ожиданием занятого замка.
+# $1 — подкоманда (ensure|install|list), $2 — плагин ("" для list), $3 — файл вывода.
+# Код возврата — от последней попытки, вывод всегда в файле: строки про busy не дублируются.
+_stl_plug_drive() {
+	local cmd="$1" m="$2" f="$3" rc=0 out spent=0 step=2
+	while :; do
+		: > "$f"
+		if [ -n "$m" ]; then
+			_stl_plug_run "$cmd" "$m" >"$f" 2>&1 && rc=0 || rc=$?
+		else
+			_stl_plug_run "$cmd" >"$f" 2>&1 && rc=0 || rc=$?
+		fi
+		if [ "$rc" = 0 ]; then return 0; fi
+		out="$(cat "$f" 2>/dev/null)"
+		if _stl_plug_abi "$out"; then return "$rc"; fi
+		if ! _stl_plug_busy "$out"; then return "$rc"; fi
+		if [ "$spent" -ge "$STL_PLUG_BUSY_WAIT" ]; then return "$rc"; fi
+		# про busy сообщаем один раз на плагин, и не мешаем этим тихому опросу list
+		if [ -z "${_STL_PB_SAID:-}" ] && [ "$cmd" != list ]; then
+			_STL_PB_SAID=1
+			_stl_say "Менеджер плагинов steer занят — ядро ещё завершает установку, ждём и повторяем" >&2
+		fi
+		sleep "$step"
+		spent=$((spent + step))
+		if [ "$step" -lt 10 ]; then step=$((step * 2)); fi
+	done
+}
+
 _stl_plug_known() {
-	local l
-	l="$(_stl_plug_run list 2>/dev/null)" || return 1
+	local l f
+	f="$STL_TMP/plk.$$"
+	mkdir -p "$STL_TMP" 2>/dev/null || :
+	if ! _stl_plug_drive list "" "$f"; then rm -f "$f"; return 1; fi
+	l="$(cat "$f" 2>/dev/null)"
+	rm -f "$f"
 	[ -n "$l" ] || return 1
 	printf '%s\n' "$l" | ZM_PK="$1" awk '
 		{
@@ -32191,12 +32430,17 @@ _stl_net1_mark() {
 }
 
 _stl_plug_ensure() {
-	local m rc=0
+	local m f rc=0
 	_stl_plug_unstick
 	_stl_arch_fix
+	mkdir -p "$STL_TMP" 2>/dev/null || :
+	f="$STL_TMP/ple.$$"
 	for m; do
-		( STEER_PLUGIN_ARCH="$(_stl_parch)"; export STEER_PLUGIN_ARCH; _stl_t 300 steer plugin ensure "$m" ) >&2 || rc=1
+		_STL_PB_SAID=""
+		_stl_plug_drive ensure "$m" "$f" && rc=0 || rc=$?
+		if [ -s "$f" ]; then cat "$f" >&2; fi
 	done
+	rm -f "$f"
 	return $rc
 }
 
@@ -32221,26 +32465,56 @@ _stl_net1_note() {
 }
 
 _stl_plug_add() {
-	local m f rc
+	local m f rc out extra=""
 	_stl_arch_fix
+	mkdir -p "$STL_TMP" 2>/dev/null || :
 	f="$STL_TMP/plug.$$"
+	# что не встало в прошлый раз из-за занятого менеджера — добираем сейчас
+	if [ -s "$STL_PLUG_RETRY" ]; then
+		extra="$(awk '!s[$0]++' "$STL_PLUG_RETRY" 2>/dev/null | tr '\n' ' ')"
+	fi
+	set -- $extra "$@"
 	for m; do
-		_stl_mod_x "$m" && continue
+		if _stl_mod_x "$m"; then continue; fi
+		_STL_PB_SAID=""
 		_stl_say "Ставим плагин ядра steer: $m"
-		: > "$f"
-		_stl_plug_run ensure "$m" >"$f" 2>&1; rc=$?
-		[ -s "$f" ] && cat "$f" >&2
-		if [ "$rc" != 0 ] && _stl_plug_abi "$(cat "$f" 2>/dev/null)"; then
-			_stl_plug_fix
-			: > "$f"
-			_stl_plug_run ensure "$m" >"$f" 2>&1; rc=$?
-			[ -s "$f" ] && cat "$f" >&2
+		rc=0
+		_stl_plug_drive ensure "$m" "$f" && rc=0 || rc=$?
+		if [ "$rc" != 0 ]; then
+			out="$(cat "$f" 2>/dev/null)"
+			if _stl_plug_abi "$out"; then
+				_stl_plug_fix
+				_stl_plug_drive ensure "$m" "$f" && rc=0 || rc=$?
+			fi
 		fi
-		[ "$rc" = 0 ] || _stl_mod_x "$m" || _stl_plug_run install "$m" >&2
+		if [ "$rc" != 0 ] && ! _stl_mod_x "$m"; then
+			_stl_plug_drive install "$m" "$f" && rc=0 || rc=$?
+		fi
+		out="$(cat "$f" 2>/dev/null)"
+		if _stl_mod_x "$m"; then
+			if [ "$rc" = 0 ] && [ -s "$f" ]; then cat "$f" >&2; fi
+			rm -f "$f"
+			continue
+		fi
 		rm -f "$f"
-		_stl_mod_x "$m" || { echo "ОШИБКА: плагин $m ядра steer не установился"; return 1; }
+		if _stl_plug_busy "$out"; then
+			printf '%s\n' "$m" >> "$STL_PLUG_RETRY" 2>/dev/null || :
+			_stl_say "Плагин $m: менеджер плагинов так и занят — доставлю его сам при следующей установке Steer"
+		else
+			if [ -n "$out" ]; then printf '%s\n' "$out" | sed 's/^/   /' >&2; fi
+			echo "ОШИБКА: плагин $m ядра steer не установился"
+		fi
+		return 1
 	done
 	rm -f "$f"
+	# убираем из списка на повтор то, что уже стоит
+	if [ -s "$STL_PLUG_RETRY" ]; then
+		: > "$STL_PLUG_RETRY.$$"
+		for m in $(awk '!s[$0]++' "$STL_PLUG_RETRY" 2>/dev/null); do
+			if ! _stl_mod_x "$m"; then printf '%s\n' "$m" >> "$STL_PLUG_RETRY.$$"; fi
+		done
+		if [ -s "$STL_PLUG_RETRY.$$" ]; then mv -f "$STL_PLUG_RETRY.$$" "$STL_PLUG_RETRY"; else rm -f "$STL_PLUG_RETRY" "$STL_PLUG_RETRY.$$"; fi
+	fi
 	return 0
 }
 
