@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.109
+# Version: 5.111
 ZM_VERSION_EOF
 set -e
 
@@ -6544,14 +6544,60 @@ _stl_mod_x() {
 	for b in "$d/bin"/*; do [ -e "$b" ] && return 0; done
 	return 1
 }
+# Состояние плагинов из /etc/steer/plugins/state.json. Отключённый или упавший плагин лежит на
+# месте — plugin.json и bin есть, — но ядро его не поднимет: `apply` такую спеку отвергает
+# («нужен плагин …»), проба узлов и nodes падают. Наличие файлов отвечает на «поставлен ли»,
+# а не на «работает ли».
+# Читаем state.json один раз за процесс: на MIPS девять форков на каждый вызов статуса — секунды.
+STL_STATE_J="$STL_ETC/plugins/state.json"
+# Держим список отключённых/упавших в переменной текущей оболочки: вызов в подоболочке
+# терял бы кэш и читал state.json заново на каждый протокол.
+_stl_off_load() {
+	[ -n "${_STL_OFF_SET:-}" ] && return 0
+	_STL_OFF_SET=1
+	_STL_OFF=" "
+	[ -s "$STL_STATE_J" ] || return 0
+	_STL_OFF=" $(LC_ALL=C awk '{
+		s = $0
+		while (match(s, /"[A-Za-z0-9_.-]+":\{[^{}]*\}/)) {
+			b = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+			if (b !~ /"state":"(disabled|failed)"/) continue
+			sub(/^"/, "", b); sub(/".*/, "", b)
+			printf "%s ", b
+		}
+	}' "$STL_STATE_J" 2>/dev/null) "
+	return 0
+}
+
+# Плагин поставлен и ядро его поднимет.
+_stl_mod_on() {
+	_stl_mod_x "$1" || return 1
+	_stl_off_load
+	case "$_STL_OFF" in *" $1 "*) return 1 ;; esac
+	return 0
+}
+
+# Зависимости плагинов из их манифестов (plugins/*/plugin.json, "requires.plugins"): vless,
+# hysteria2, proxy и xsteer живут поверх net1, warpbox — поверх net1 и awg. Без зависимости
+# `apply` отказывает, поэтому протокол не предлагаем и спеку с ним не собираем.
+_stl_dep_ok() {
+	case "$1" in
+		vless|hysteria2|proxy|xsteer) _stl_mod_on net1 ;;
+		warpbox) _stl_mod_on net1 && _stl_mod_on awg ;;
+		*) return 0 ;;
+	esac
+}
+
 stl_has() {
 	stl_v2 || return 1
 	case "$1" in
-		vpn|vless) _stl_mod_x vless ;;
-		hy2|hysteria2) _stl_mod_x hysteria2 ;;
-		proxy|trojan|shadowsocks|ss|socks|http|vmess) _stl_mod_x proxy ;;
-		xsteer|obfs|warpbox|awg|tgws) _stl_mod_x "$1" ;;
-		net1) stl_v2 && ! _st_ver_lt "$(stl_version)" "$STL_LIB_VER" && _stl_mod_x net1 ;;
+		vpn|vless) _stl_mod_on vless && _stl_dep_ok vless ;;
+		hy2|hysteria2) _stl_mod_on hysteria2 && _stl_dep_ok hysteria2 ;;
+		proxy|trojan|shadowsocks|ss|socks|http|vmess) _stl_mod_on proxy && _stl_dep_ok proxy ;;
+		xsteer) _stl_mod_on xsteer && _stl_dep_ok xsteer ;;
+		warpbox) _stl_mod_on warpbox && _stl_dep_ok warpbox ;;
+		obfs|awg|tgws) _stl_mod_on "$1" ;;
+		net1) ! _st_ver_lt "$(stl_version)" "$STL_LIB_VER" && _stl_mod_on net1 ;;
 		*) return 1 ;;
 	esac
 }
@@ -36397,8 +36443,17 @@ _st_dom_norm() {
 _st_srs_dump() {
 	local j="$2.json.$$"
 	if command -v steer >/dev/null 2>&1; then
-		steer srs-read "$1" --out "$2" --prefixes-out "$3" >/dev/null 2>&1 && return 0
-		steer srs-read "$1" --out "$2" --prefixes-out "$3" --meta-out "$2.meta.$$" >/dev/null 2>&1 && { rm -f "$2.meta.$$"; return 0; }
+		# Один вызов, а не «без meta, потом с meta». Набор бывает сужен по протоколу или
+		# портам, и тогда srs-read без --meta-out отказывает кодом 2 (srsread.c:
+		# «нужен --meta-out, иначе сужение потеряется, а подсети уедут в туннель
+		# целиком»). Первый вызов в такой сборке — гарантенный холостой запуск ядра;
+		# второй даёт тот же результат, что и первый на несуженном наборе. Meta-файл
+		# нужен только чтобы ядро не отказало: сужение всё равно некуда положить
+		# (обвязка proto/ports в спеку не пишет), поэтому он сразу удаляется.
+		if steer srs-read "$1" --out "$2" --prefixes-out "$3" --meta-out "$2.meta.$$" >/dev/null 2>&1; then
+			rm -f "$2.meta.$$"
+			return 0
+		fi
 		rm -f "$2.meta.$$"
 	fi
 	command -v sing-box >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1 || return 1
@@ -37509,20 +37564,6 @@ _st_sub_via_err() {
 	else printf '%s' "VPN не поднят или маршрут занят"; fi
 }
 
-_st_sub_via_note() {
-	local line
-	[ -n "$1" ] || return 0
-	mkdir -p "$ST_VDIR" 2>/dev/null
-	line="$(printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/  */ /g; s/^ //; s/ $//')"
-	[ -n "$line" ] || return 0
-	{
-		printf '%s\n' "$(date +%s)"
-		printf '%s\n' "$line"
-	} > "$ST_SUB_VIA_ERR" 2>/dev/null
-	chmod 600 "$ST_SUB_VIA_ERR" 2>/dev/null
-	return 0
-}
-
 _st_sub_via_clear() { rm -f "$ST_SUB_VIA_ERR" 2>/dev/null; return 0; }
 
 
@@ -37555,7 +37596,6 @@ _st_sub_route_clean() {
 	while ip rule del pref "$ST_SUB_RT_PREF" >/dev/null 2>&1; do :; done
 	ip route flush table "$ST_SUB_RT" >/dev/null 2>&1
 	ST_SUB_RESOLVE=""
-	ST_SUB_RT_ALL=""
 	return 0
 }
 
@@ -37605,7 +37645,6 @@ _st_sub_route_on() {
 	done
 	[ -w "/proc/sys/net/ipv4/conf/$d/rp_filter" ] && echo 2 > "/proc/sys/net/ipv4/conf/$d/rp_filter" 2>/dev/null
 	ST_SUB_RESOLVE="$rst"
-	ST_SUB_RT_ALL=1
 	return 0
 }
 
