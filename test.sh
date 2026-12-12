@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.113
+# Version: 5.111
 ZM_VERSION_EOF
 set -e
 
@@ -21592,6 +21592,49 @@ do_remove_zapret2() {
 Z2_CONF=/etc/config/zapret2
 Z2_DEF_URL="https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/zapret2"
 
+# Zapret Manager: /opt/zapret2/init.d/openwrt/custom.d/50-wssize.sh is described in
+# mod/fs2.sh, which is NOT loaded on the zapret.mod paths (config restore / upload).
+# Everything needed to take that script away has to live here, on its own.
+WS_NFT_FILE="${WS_NFT_FILE:-/opt/zapret2/init.d/openwrt/custom.d/50-wssize.sh}"
+
+_ws_nft_flush_rules() {
+	local tmp t c
+	command -v nft >/dev/null 2>&1 || return 0
+	tmp="$(mktemp /tmp/z2-wssize-flush.XXXXXX 2>/dev/null)" || return 0
+	for t in $(nft list tables 2>/dev/null | awk '$1 == "table" && $2 == "inet" { print $3 }'); do
+		for c in postnat flow_offload_zapret; do
+			nft -a list chain inet "$t" "$c" 2>/dev/null | awk -v T="$t" -v C="$c" \
+				'/comment "wssize-selective:/ && /# handle [0-9]+$/ { print "delete rule inet " T " " C " handle " $NF }'
+		done
+	done > "$tmp" 2>/dev/null
+	[ -s "$tmp" ] && nft -f "$tmp" >/dev/null 2>&1
+	rm -f "$tmp" 2>/dev/null
+	nft delete table inet z2_wssize_selective >/dev/null 2>&1
+	return 0
+}
+
+_ws_script_purge() {
+	local f="$WS_NFT_FILE"
+	_ws_nft_flush_rules
+	if [ -e "$f" ] || [ -e "$f.zm-old" ] || [ -e "$f.zm-new" ]; then
+		rm -f "$f" "$f.zm-old" "$f.zm-new" 2>/dev/null
+		[ -e "$f" ] || echo "   · $(basename "$f"): убран из custom.d (вместе с .zm-old)" >&2
+	fi
+	return 0
+}
+
+# install when the WS profile is there and enabled, otherwise clean up.
+# mod/fs2.sh is loaded -> use its full logic; it is not -> we can only clean.
+_z2_ws_reconcile() {
+	local conf="${1:-${Z2_CONF:-/etc/config/zapret2}}"
+	if command -v _ws_nft_sync >/dev/null 2>&1; then
+		_ws_nft_sync "$conf" >/dev/null 2>&1 || true
+		return 0
+	fi
+	grep -qE "^config strategy[ \t]+['\"]?GooglevideoWS['\"]?[ \t]*$" "$conf" 2>/dev/null || _ws_script_purge
+	return 0
+}
+
 _z2c_valid() {
 	local f="$1" d rc=0 q
 	grep -q "^config zapret2 'main'" "$f" 2>/dev/null || return 1
@@ -21708,16 +21751,17 @@ _z2c_put() {
 	cp "$Z2_CONF" "$prev" 2>/dev/null || { echo '{"error":"не удалось сохранить резервную копию"}'; return 1; }
 	cp "$src" "$Z2_CONF.zm-new" && mv -f "$Z2_CONF.zm-new" "$Z2_CONF" || { rm -f "$Z2_CONF.zm-new"; echo '{"error":"не удалось записать /etc/config/zapret2"}'; return 1; }
 	mkdir -p "$JOBS_DIR"; rm -f "$JOBS_DIR/z2_blobs.json"; _z2_blob_verify "$JOBS_DIR/z2_blobs.json" >"$JOBS_DIR/z2_blobs.log" 2>&1
-	# Zapret Manager: custom.d/50-wssize.sh is put in place (or taken away) BEFORE the restart,
-	# otherwise the new strategy starts with the script left over from the previous one.
-	_ws_nft_sync "$Z2_CONF" >/dev/null 2>&1 || true
+	# 50-wssize.sh has to be in place (or gone) BEFORE the restart, otherwise zapret2
+	# rebuilds its queue rules from the version left over by the previous config.
+	_z2_ws_reconcile "$Z2_CONF"
 	if [ "$run" = true ] && ! _z2c_apply; then
 		cat "$prev" > "$Z2_CONF"
-		_ws_nft_sync "$Z2_CONF" >/dev/null 2>&1 || true
+		_z2_ws_reconcile "$Z2_CONF"
 		_z2c_apply >/dev/null 2>&1
 		echo '{"error":"Zapret2 не запустился с новым файлом — вернул предыдущую версию"}'
 		return 1
 	fi
+	_z2_ws_reconcile "$Z2_CONF"
 	printf '{"ok":true,"running":%s,"blobs":%s}\n' "$run" "$(cat "$JOBS_DIR/z2_blobs.json" 2>/dev/null || echo '{}')"
 }
 
@@ -21748,7 +21792,12 @@ z2_conf_restore() {
 	rm -f "$tmp"
 	_zm_fetch "$Z2_DEF_URL" "$tmp" 60 || { rm -f "$tmp"; echo '{"error":"не удалось скачать стандартный конфиг с GitHub"}'; return 1; }
 	_z2c_valid "$tmp" || { rm -f "$tmp"; echo '{"error":"скачанный файл не похож на конфиг Zapret2"}'; return 1; }
+	# The standard config carries no GooglevideoWS section, so 50-wssize.sh must not
+	# survive "restore default strategy" / "restore file". Removed here explicitly:
+	# relying on section detection alone is what left the script behind.
+	_ws_script_purge >/dev/null || true
 	_z2c_put "$tmp"; rc=$?
+	[ "$rc" = 0 ] || echo "   · 50-wssize.sh уже убран — чтобы вернуть WS-профиль, примените стратегию Flowseal заново" >&2
 	rm -f "$tmp"
 	return $rc
 }
@@ -24698,33 +24747,13 @@ _ws_nft_install() {
 	return 0
 }
 
-_ws_nft_flush() {
-	local tmp t c
-	command -v nft >/dev/null 2>&1 || return 0
-	tmp="$(mktemp /tmp/z2-wssize-flush.XXXXXX 2>/dev/null)"
-	if [ -n "$tmp" ]; then
-		for t in $(nft list tables 2>/dev/null | awk '$1 == "table" && $2 == "inet" { print $3 }'); do
-			for c in postnat flow_offload_zapret; do
-				nft -a list chain inet "$t" "$c" 2>/dev/null | awk -v T="$t" -v C="$c" \
-					'/comment "wssize-selective:/ && /# handle [0-9]+$/ { print "delete rule inet " T " " C " handle " $NF }'
-			done
-		done > "$tmp" 2>/dev/null
-		[ -s "$tmp" ] && nft -f "$tmp" 2>/dev/null
-		rm -f "$tmp" 2>/dev/null
-	fi
-	nft delete table inet z2_wssize_selective 2>/dev/null
-	return 0
-}
-
 _ws_nft_remove() {
 	local f="$WS_NFT"
 	if [ -f "$f" ] && _nochange_in "$f"; then
 		echo "   · $(basename "$f"): помечен #nochange — оставлен ваш вариант" >&2
 		return 0
 	fi
-	_ws_nft_flush
-	[ -f "$f" ] || return 0
-	rm -f "$f" && echo "   · $(basename "$f"): убран — WS-стратегия выключена или её профиля больше нет" >&2
+	_ws_script_purge
 	return 0
 }
 
@@ -24841,8 +24870,6 @@ ws_toggle() {
 		fi
 	fi
 
-	# Zapret Manager: switching WS off must also take 50-wssize.sh out of custom.d,
-	# otherwise its queue rules stay in the firewall until a manual restart.
 	_ws_nft_sync "$conf" >/dev/null 2>&1 || true
 
 	pidof nfqws2 >/dev/null 2>&1 && was=1
