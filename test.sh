@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.112
+# Version: 5.114
 ZM_VERSION_EOF
 set -e
 
@@ -6468,8 +6468,11 @@ STL_SEED_SPEC='{"version":2,"outputs":{"direct":{"kind":"direct"}}}'
 STL_MIN="2.0.0"
 STL_LEGACY="2.0.5"
 STL_PIN="$ST_DIR/engine.pin"
-STL_NET1_VER="1.7.0"
-STL_NET1_CORE="2.3.0"
+# Версия net1, которую требует текущее стабильное ядро: 2.5.0 ставит net1 1.10.0
+# (ABI libs2p-net.so.1 = 1.9). Значения — только нижняя граница: релизный version.json
+# поля net1_min больше не публикует, поэтому запасной вариант здесь и работает.
+STL_NET1_VER="1.10.0"
+STL_NET1_CORE="2.5.0"
 STL_NET1_OK="$ST_DIR/net1.ok"
 STL_INPLACE_CORE="2.3.0"
 STL_FO_NATIVE="2.3.0"
@@ -32112,6 +32115,23 @@ _stl_plug_unstick() {
 
 _stl_plug_run() { _stl_plug_unstick; ( STEER_PLUGIN_ARCH="$(_stl_parch)"; export STEER_PLUGIN_ARCH; _stl_t 600 steer plugin "$@" ); }
 
+# 2.5.0 перестала молча ставить плагин поверх несовместимой net1: ядро отказывает
+# с plugin.lib_abi_breaks / lib_abi_mismatch / lib_abi_no_update и советует
+# `steer plugin migrate`. Без --json код ошибки не печатается, поэтому ловим и текст.
+_stl_plug_abi() {
+	case "$1" in '') return 1 ;; esac
+	printf '%s' "$1" | grep -qiE 'lib_abi_breaks|lib_abi_mismatch|lib_abi_no_update' && return 0
+	printf '%s' "$1" | grep -q 'steer plugin migrate' && return 0
+	printf '%s' "$1" | grep -qi 'несовместим' && return 0
+	return 1
+}
+
+_stl_plug_fix() {
+	_stl_say "Плагины Steer несовместимы с ядром — выравниваем набор по правилам (steer plugin migrate)" >&2
+	_stl_plug_run migrate 2>&1 | _zm_pkg_fmt >&2
+	return 0
+}
+
 _stl_plug_known() {
 	local l
 	l="$(_stl_plug_run list 2>/dev/null)" || return 1
@@ -32201,14 +32221,26 @@ _stl_net1_note() {
 }
 
 _stl_plug_add() {
-	local m
+	local m f rc
 	_stl_arch_fix
+	f="$STL_TMP/plug.$$"
 	for m; do
 		_stl_mod_x "$m" && continue
 		_stl_say "Ставим плагин ядра steer: $m"
-		_stl_plug_run ensure "$m" >&2 || _stl_mod_x "$m" || _stl_plug_run install "$m" >&2
+		: > "$f"
+		_stl_plug_run ensure "$m" >"$f" 2>&1; rc=$?
+		[ -s "$f" ] && cat "$f" >&2
+		if [ "$rc" != 0 ] && _stl_plug_abi "$(cat "$f" 2>/dev/null)"; then
+			_stl_plug_fix
+			: > "$f"
+			_stl_plug_run ensure "$m" >"$f" 2>&1; rc=$?
+			[ -s "$f" ] && cat "$f" >&2
+		fi
+		[ "$rc" = 0 ] || _stl_mod_x "$m" || _stl_plug_run install "$m" >&2
+		rm -f "$f"
 		_stl_mod_x "$m" || { echo "ОШИБКА: плагин $m ядра steer не установился"; return 1; }
 	done
+	rm -f "$f"
 	return 0
 }
 
@@ -32378,6 +32410,9 @@ stl_engine_install() {
 	if [ -n "$p21" ] && [ -z "$seedspec" ] && { [ -s "$STL_SPEC" ] || [ -s "$STL_YAML" ]; }; then
 		_stl_say "Ставим плагины ядра steer по правилам"
 		_stl_plug_run migrate 2>&1 | _zm_pkg_fmt >&2
+		# migrate доводит net1 до версии из индекса — обновляем отметку, иначе
+		# панель будет считать старую версию актуальной и звать обновлять снова.
+		_stl_mod_x "$STL_LIB_MODS" && _stl_net1_mark "$ver" "$(_stl_plug_ver "$STL_LIB_MODS")"
 	fi
 	[ -n "$plug" ] && { _stl_plug_add $plug || rc=1; }
 	_st_nopq_want && _st_nopq_patch >/dev/null 2>&1
