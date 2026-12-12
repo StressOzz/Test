@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.115
+# Version: 5.114
 ZM_VERSION_EOF
 set -e
 
@@ -17522,6 +17522,53 @@ _fk_hex_at() {
 	printf '%s' "$x"
 }
 
+_fk_sb_snapshot() {
+	local dst=/tmp/zm-sb-core-bak v
+	[ -f /usr/bin/sing-box ] || { echo "   · Снимок не нужен: прежнего ядра нет"; return 0; }
+	v="$(_fk_sb_ver)"
+	[ -n "$v" ] || { echo "   · Снимок не делаем: текущее ядро не запускается"; return 0; }
+	rm -f "$dst"
+	if cp -p /usr/bin/sing-box "$dst" 2> /dev/null && sync 2> /dev/null; then
+		if [ "$(wc -c < "$dst" 2> /dev/null | tr -d ' ')" = "$(wc -c < /usr/bin/sing-box 2> /dev/null | tr -d ' ')" ]; then
+			echo "   · Снимок прежнего ядра: sing-box $v ($(wc -c < "$dst" 2> /dev/null | tr -d ' ') байт)"
+			return 0
+		fi
+	fi
+	rm -f "$dst"
+	echo "   ! Снимок сделать не удалось — прежнее ядро не защищено"
+	return 0
+}
+
+_fk_sb_restore_snapshot() {
+	local src=/tmp/zm-sb-core-bak dst=/usr/bin/sing-box
+	[ -s "$src" ] || return 1
+	if [ -f "$dst" ] && [ -n "$(_fk_sb_ver)" ]; then
+		rm -f "$src"
+		return 0
+	fi
+	echo "   → Восстанавливаем прежнее ядро из снимка, движок его успел удалить"
+	if ! cp -f "$src" "$dst.new.$$" 2> /dev/null; then
+		echo "   ✗ Не удалось записать $dst.new.$$ — мало места на флеше"
+		rm -f "$dst.new.$$"
+		return 1
+	fi
+	chmod 0755 "$dst.new.$$" 2> /dev/null
+	if ! mv -f "$dst.new.$$" "$dst" 2> /dev/null; then
+		echo "   ✗ Не удалось заменить $dst"
+		rm -f "$dst.new.$$"
+		return 1
+	fi
+	sync 2> /dev/null
+	if [ -z "$(_fk_sb_ver)" ]; then
+		echo "   ✗ Снимок восстановлен, но ядро не запускается — нужен ручной ремонт"
+		return 1
+	fi
+	/etc/init.d/netshift start > /dev/null 2>&1
+	rm -f "$src"
+	echo "   ✓ Прежнее ядро восстановлено ($(_fk_sb_ver)) — Forkozz работает как раньше"
+	return 0
+}
+
 _fk_sb_install_from_archive() {
 	local tgz="" tg tn xd b sz em exp bld rc v dst=/usr/bin/sing-box
 	ZM_SB_ARCH_BUILD=""
@@ -17680,6 +17727,7 @@ do_fk_singbox() {
 		lite)
 			_zm_net_prepare api.github.com github.com objects.githubusercontent.com || return 1
 			_fk_say "Скачиваем расширенный облегчённый sing-box с GitHub (github.com/$FK_SBL_REPO) — около 10–17 МБ"
+			_fk_sb_snapshot
 			_fk_sbext_run "$out" lite
 			if [ "$(jsonfilter -i "$out" -e '@.success' 2>/dev/null)" != true ] || [ "$(_fk_sb_var)" != lite ]; then
 				if _fk_sb_install_from_archive; then
@@ -17688,6 +17736,7 @@ do_fk_singbox() {
 				fi
 			fi
 			if [ "$(jsonfilter -i "$out" -e '@.success' 2>/dev/null)" != true ] || [ "$(_fk_sb_var)" != lite ]; then
+				_fk_sb_restore_snapshot
 				msg="$(jsonfilter -i "$out" -e '@.message' 2>/dev/null)"
 				echo "ОШИБКА: расширенный облегчённый sing-box не встал${msg:+: $msg}"
 				[ -n "$old" ] && [ "$(_fk_sb_ver)" = "$old" ] && echo "   ✓ Прежний sing-box $old на месте — Forkozz работает как раньше"
