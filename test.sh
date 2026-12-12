@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.114
+# Version: 5.115
 ZM_VERSION_EOF
 set -e
 
@@ -14623,6 +14623,7 @@ _fk_fast_patch() {
 	grep -q '^comma_string_to_json_array() {' /usr/lib/netshift/helpers.sh || return 0
 	grep -q '^# zm-fast-begin' "$f" && sed -i '/^# zm-fast-begin/,/^# zm-fast-end$/d' "$f"
 	cat >> "$f" << 'ZM_FK_FAST_EOF'
+# zm-fast-begin 3
 _zm_fast_subnets() {
 	awk -v n="$2" '{ gsub(/\r/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); if ($0 == "") next
 		m = split($0, p, "/"); if (m > 2) next
@@ -14690,6 +14691,7 @@ nft_add_set_elements_from_file_chunked() {
 extract_ip_cidr_from_json_ruleset_to_file() {
 	jq -r '.rules[]? | .ip_cidr? // empty | if type == "array" then .[] else . end' "$1" > "$2" 2>/dev/null
 }
+# zm-fast-end
 ZM_FK_FAST_EOF
 	return 0
 }
@@ -14717,6 +14719,7 @@ _fk_ghdl_patch() {
 	fi
 	grep -q '^zm_download_to_file_raw() {$' "$f" || return 0
 	cat >> "$f" << 'ZM_FK_GHDL_EOF'
+# zm-ghdl-begin 4
 zm_download_to_file_gh() {
 	local zm_url="$1" zm_fp="$2" zm_m zm_h zm_n=0
 	case "$zm_url" in
@@ -14790,22 +14793,68 @@ download_to_file() {
 	fi
 	return 1
 }
+# zm-ghdl-end
 ZM_FK_GHDL_EOF
 	return 0
 }
 
-_fk_updl_patch() {
-	local f=/usr/lib/netshift/updater.sh
+_fk_dup_collapse() {
+	local f="$1" fn="$2" t n
 	[ -f "$f" ] || return 0
+	n="$(grep -c "^$fn() {$" "$f" 2> /dev/null)"
+	case "$n" in ''|*[!0-9]*) return 0 ;; esac
+	[ "$n" -gt 1 ] || return 0
+	t="$f.zm-collapse.$$"
+	awk -v fn="$fn" '
+		skip { if ($0 == "}") skip = 0; next }
+		$0 == fn "() {" {
+			if (seen) { skip = 1; next }
+			seen = 1; print; next
+		}
+		{ print }
+	' "$f" > "$t" 2> /dev/null
+	[ -s "$t" ] || { rm -f "$t"; return 0; }
+	cp -p "$f" "$f.zm-broken" 2> /dev/null
+	mv -f "$t" "$f" 2> /dev/null || rm -f "$t"
+	return 0
+}
+
+_fk_updl_patch() {
+	local f=/usr/lib/netshift/updater.sh t
+	[ -f "$f" ] || return 0
+
+	# 5.115: до этой версии блок дописывался без маркеров, поэтому патч
+	# применялся повторно на каждом из четырёх вызовов. Второй вызов
+	# переименовывал обёртку в zm_updates_download_to_file_raw, она начинала
+	# вызывать сама себя, стек заканчивался и шелл падал с SIGSEGV (rc=139).
+	# Схлопываем такие дубли и дальше пишем блок с маркерами, как в 5.109.
+	_fk_dup_collapse "$f" zm_updates_download_to_file_raw
+
 	grep -q '^# zm-updl-begin 1$' "$f" && return 0
 	if grep -q '^# zm-updl-begin' "$f"; then
 		sed -i '/^# zm-updl-begin/,/^# zm-updl-end$/d' "$f"
+	fi
+
+	if grep -q '^zm_updates_download_to_file_raw() {$' "$f"; then
+		if grep -q '^updates_download_to_file() {$' "$f"; then
+			t="$f.zm-wrap.$$"
+			awk '
+				skip { if ($0 == "}") skip = 0; next }
+				/^updates_download_to_file\(\) \{/ { skip = 1; next }
+				{ print }
+			' "$f" > "$t" 2> /dev/null
+			if [ -s "$t" ]; then
+				mv -f "$t" "$f" 2> /dev/null || rm -f "$t"
+			fi
+			rm -f "$t"
+		fi
 	else
 		[ "$(grep -c '^updates_download_to_file() {$' "$f")" = 1 ] || return 0
 		sed -i 's/^updates_download_to_file() {$/zm_updates_download_to_file_raw() {/' "$f"
 	fi
 	grep -q '^zm_updates_download_to_file_raw() {$' "$f" || return 0
 	cat >> "$f" << 'ZM_FK_UPDL_EOF'
+# zm-updl-begin 1
 updates_download_to_file() {
 	case "$1" in
 		https://github.com/*|https://raw.githubusercontent.com/*) ;;
@@ -14819,6 +14868,7 @@ updates_download_to_file() {
 	rm -f "$2" 2> /dev/null
 	command -v updates_download_via_mirrors > /dev/null 2>&1 && updates_download_via_mirrors "$1" "$2"
 }
+# zm-updl-end
 ZM_FK_UPDL_EOF
 	return 0
 }
@@ -14839,6 +14889,7 @@ _fk_subck_patch() {
 	fi
 	grep -q '^zm__wget_subscription_request_raw() {$' "$f" || { cat "$b" > "$f"; rm -f "$b"; return 0; }
 	cat >> "$f" << 'ZM_FK_SUBCK_EOF'
+# zm-subck-begin 1
 zm_subck_host() {
 	local h="${1#*://}"
 	h="${h%%/*}"; h="${h%%\?*}"; h="${h##*@}"
@@ -14884,6 +14935,7 @@ _wget_subscription_request() {
 	[ "$7" = /dev/null ] || : > "$7"
 	return "$zm_rc"
 }
+# zm-subck-end
 ZM_FK_SUBCK_EOF
 	if sh -n "$f" 2> /dev/null; then
 		rm -f "$b"
