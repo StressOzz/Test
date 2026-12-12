@@ -63078,12 +63078,14 @@ function z2StratCard(view) {
 			var search = E('input', { 'type': 'search', 'class': 'zm-z2-search', 'placeholder': 'Поиск по названию', 'input': function() { query = search.value.trim().toLowerCase(); draw(); } });
 			var saveB = E('button', { 'class': 'cbi-button cbi-button-action zm-z2-save', 'click': function() { save(); } }, 'Сохранить и применить');
 			var resetB = E('button', { 'class': 'cbi-button', 'click': function() { guard(function() { return load(false); }); } }, 'Отменить изменения');
+			var defB = E('button', { 'class': 'cbi-button', 'click': function() { restoreDefault(); } }, 'Восстановить стратегию по умолчанию');
 			function isDirty() { return JSON.stringify(items) !== JSON.stringify(orig); }
 			function say(t, bad) { note.textContent = t || ''; note.style.color = bad ? '#b00020' : ''; }
 			function sync() {
 				saveB.disabled = busy || settling || !isDirty();
         saveB.classList.toggle('zm-z2-dirty', !saveB.disabled);
 				resetB.disabled = busy || settling || !isDirty();
+				defB.disabled = busy || settling;
 				search.disabled = busy || settling;
 				count.textContent = 'Включено ' + items.filter(function(x) { return x.on; }).length + ' из ' + items.length;
 			}
@@ -63296,13 +63298,42 @@ function z2StratCard(view) {
 				if (!isDirty()) return fn();
 				return zm.ask('В списке есть несохранённые изменения. Отбросить их?').then(function(ok) { if (ok) return fn(); });
 			}
+			// Восстановление стандартной стратегии: то же, что «Восстановить файл» в редакторе конфига.
+			function restoreDefault() {
+				var base = 'Скачать стандартный конфиг Zapret2 с GitHub, заменить /etc/config/zapret2 и перезапустить Zapret2? Порядок и состав стратегий станут как после установки.';
+				var pre = isDirty() ? 'Несохранённые изменения списка будут потеряны. ' : '';
+				busy = true; draw();
+				zm.z2ConfGet().then(function(res) {
+					busy = false; draw();
+					var cc = (res && !res.error) ? String(res.content || '') : '';
+					if (/#nochange/.test(cc)) pre += 'В конфиге есть маркер #nochange (стратегия помечена как «не трогать») — он будет потерян. ';
+					return zm.ask(pre + base);
+				}, function() { busy = false; draw(); return zm.ask(pre + base); }).then(function(ok) {
+					if (ok !== true) return;
+					busy = true; draw();
+					zm.toast('Скачиваем стандартный конфиг…', 'info');
+					return zm.z2ConfRestore().then(function(res) {
+						busy = false;
+						if (res.error) { say(res.error, true); draw(); zm.toast('Ошибка: ' + res.error, 'error'); return; }
+						var msg = res.running ? 'Стратегия восстановлена по умолчанию, Zapret2 перезапущен' : 'Стратегия восстановлена по умолчанию. Zapret2 остановлен — запустите его кнопкой выше';
+						say(msg, !res.running);
+						draw();
+						zm.toast(msg, res.running ? 'info' : 'warning', res.running ? 4000 : 12000);
+						zm.changed({ svc: 'zapret2' });
+						if (view.z2EditorLoad) view.z2EditorLoad();
+						if (view.z2BlobLoad) view.z2BlobLoad();
+						if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
+						load(true);
+					}, function() { fail(); });
+				});
+			}
 			var node = E('div', { 'class': 'zm-card zm-z2-editor zm-z2-strat' }, [
 				E('div', { 'class': 'zm-z2-head' }, [ E('h3', {}, 'Стратегии Zapret2'), count ]),
 				E('p', { 'class': 'zm-hint' }, 'Перетащите стратегию за ⋮⋮ или за любое место строки. Стрелки ▲ ▼ — для точной подстройки. Поиск отключает перетаскивание.'),
 				E('div', { 'class': 'zm-z2-tools' }, [ search ]),
 				sumLine,
 				list,
-				E('div', { 'class': 'zm-actions' }, [ saveB, resetB ]),
+				E('div', { 'class': 'zm-actions' }, [ saveB, resetB, defB ]),
 				note
 			]);
 			view.z2StratLoad = function() { if (!isDirty() && !drag && !settling) load(true); };
