@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.113
+# Version: 5.111
 ZM_VERSION_EOF
 set -e
 
@@ -63245,6 +63245,7 @@ function z2StratCard(view) {
 					if (view.z2EditorLoad) view.z2EditorLoad();
 					if (view.z2BlobLoad) view.z2BlobLoad();
 					if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
+					if (view.z2Fs2Load) view.z2Fs2Load(true);
 					return true;
 				}, function() { fail(); return false; });
 			}
@@ -63291,6 +63292,7 @@ function z2StratCard(view) {
 					if (view.z2EditorLoad) view.z2EditorLoad();
 					if (view.z2BlobLoad) view.z2BlobLoad();
 					if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
+					if (view.z2Fs2Load) view.z2Fs2Load(true);
 					return true;
 				}, function() { fail(); return false; });
 			}
@@ -63323,6 +63325,7 @@ function z2StratCard(view) {
 						if (view.z2EditorLoad) view.z2EditorLoad();
 						if (view.z2BlobLoad) view.z2BlobLoad();
 						if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
+						if (view.z2Fs2Load) view.z2Fs2Load(true);
 						load(true);
 					}, function() { fail(); });
 				});
@@ -63347,6 +63350,8 @@ function z2StratCard(view) {
 			var logText = '', settled = false;
 			// снимок формы: пока он совпадает с текущими полями, применять нечего
 			var base = '';
+			// отпечаток последнего прочитанного конфига: по нему видно, что конфиг сменили снаружи
+			var confSig = '';
 			// Ширину задаёт сетка .zm-fs2-form: свои flex/width тут только мешают.
 			var SEL = { 'class': 'cbi-input-select', 'style': 'width:100%; max-width:100%; min-width:0' };
 			var INP = { 'class': 'cbi-input-text', 'style': 'width:100%; min-width:0; font-family:monospace', 'inputmode': 'numeric' };
@@ -63624,9 +63629,18 @@ function z2StratCard(view) {
 						o.textContent = f.name + (c.origin === 'flowseal' && c.path === f.path ? '  ·  установлена' : '');
 						fileSel.appendChild(o);
 					});
-					if (last.path && files.some(function(f) { return f.path === last.path; })) fileSel.value = last.path;
-					// обновление по внешнему событию не должно сбрасывать выбор пользователя
-					if (pick && files.some(function(f) { return f.path === pick; })) fileSel.value = pick;
+					// Что показать в списке. Конфиг сменили снаружи (восстановление по умолчанию,
+					// сохранение в редакторе, перезапуск) — показываем файл, который лежит в конфиге.
+					// Свой конфиг не трогали — оставляем выбор пользователя как есть.
+					var sig = [c.origin || '', c.path || '', c.fp || '', c.blocks || ''].join('|');
+					var moved = !!confSig && sig !== confSig;
+					confSig = sig;
+					var has = function(x) { return !!x && files.some(function(f) { return f.path === x; }); };
+					var want = (moved && has(c.path)) ? c.path : '';
+					if (!want && has(pick)) want = pick;
+					if (!want && has(last.path)) want = last.path;
+					if (!want && has(c.path)) want = c.path;
+					if (want) fileSel.value = want;
 					if (last.gf) gfSel.value = last.gf;
 					if (last.ytws) ytSel.value = last.ytws;
 					if (last.gf_tcp) gfTcp.value = last.gf_tcp;
@@ -64040,6 +64054,7 @@ function z2StratCard(view) {
           if (view.z2StratLoad) view.z2StratLoad();
           if (view.z2BlobLoad) view.z2BlobLoad();
           if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
+          if (view.z2Fs2Load) view.z2Fs2Load(true);
           return true;
         }, function() { fail(); return false; });
       }
