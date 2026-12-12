@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.114
+# Version: 5.111
 ZM_VERSION_EOF
 set -e
 
@@ -254,125 +254,6 @@ STR_URL="${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/StrYoutube"
 ZAPRET_VER="72.20260307"
 JOBS_DIR="/tmp/zapret-manager-luci"
 ZM_STATE_DIR="/opt/zapret-manager-luci/state"
-# --- Блокировка изменяющих операций -------------------------------------------
-# Плагин rpcd берёт лок на время RPC и выставляет ZM_LOCK_HELD=1: вложенный
-# вызов бэкенда не должен брать тот же лок повторно. Прямые вызовы (cron,
-# консоль, hotplug) лока не имеют — берут его здесь. Путь совпадает с путём
-# в плагине, поэтому оба механизма видят один и тот же лок.
-ZM_LOCK="$JOBS_DIR/lock/apply.d"
-ZM_LOCK_OWN=""
-ZM_LOCK_PID=""
-
-# Методы только на чтение: лок им не нужен, иначе опрос статуса вставал бы
-# в очередь за долгой операцией.
-_zm_ro() {
-	case "$1" in
-		'' | multi | status | system_info | health | versions | zm_update_status) return 0 ;;
-		lan_ip | bytetube_installed | job_status | log_tail | events | jobs_list) return 0 ;;
-		*_status | *_get | *_installed | strategy_list_* | mixomo_proxies) return 0 ;;
-	esac
-	return 1
-}
-
-_zm_lock_drop() {
-	[ -n "$ZM_LOCK_OWN" ] || return 0
-	# Снимаем только СВОЙ лок: иначе родитель, выходя, снёс бы лок фоновой
-	# задачи, которую сам же и породил.
-	if [ "$(cat "$ZM_LOCK/pid" 2>/dev/null)" = "${ZM_LOCK_PID:-$$}" ]; then
-		rm -rf "$ZM_LOCK" 2>/dev/null
-	fi
-	ZM_LOCK_OWN=""
-	return 0
-}
-
-# _zm_lock_take <метод> [pid] -> 0 взяли, 1 занято дольше ожидания.
-# Ждём по часам, а не по числу итераций: busybox на части сборок не понимает
-# дробный sleep, и «40 итераций» превращаются из 8 секунд в 40.
-_zm_lock_take() {
-	local method="$1" mypid="${2:-$$}" i=0 pid now deadline t0
-	mkdir -p "$JOBS_DIR/lock" 2>/dev/null || return 0
-	t0="$(date +%s 2>/dev/null)"
-	case "$t0" in '' | *[!0-9]*) t0="" ;; esac
-	deadline=$(( ${t0:-0} + 8 ))
-	while :; do
-		if mkdir "$ZM_LOCK" 2>/dev/null; then
-			ZM_LOCK_OWN=1
-			ZM_LOCK_PID="$mypid"
-			trap '_zm_lock_drop' EXIT
-			printf '%s\n' "$mypid" > "$ZM_LOCK/pid" 2>/dev/null
-			printf '%s\n' "${t0:-0}" > "$ZM_LOCK/at" 2>/dev/null
-			printf '%s\n' "$method" > "$ZM_LOCK/method" 2>/dev/null
-			return 0
-		fi
-		pid="$(cat "$ZM_LOCK/pid" 2>/dev/null)"
-		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-			# Владелец жив. Не отбираем никогда, сколько бы ни работал:
-			# долгая установка законно держит лок минутами.
-			:
-		elif [ -n "$pid" ]; then
-			rm -rf "$ZM_LOCK" 2>/dev/null
-			continue
-		elif [ -n "$(find "$ZM_LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
-			# Каталог без pid и старый: владелец умер между mkdir и записью pid.
-			rm -rf "$ZM_LOCK" 2>/dev/null
-			continue
-		fi
-		i=$((i + 1))
-		[ "$i" -ge 300 ] && return 1
-		if [ -n "$t0" ]; then
-			now="$(date +%s 2>/dev/null)"
-			case "$now" in '' | *[!0-9]*) now="" ;; esac
-			if [ -n "$now" ] && [ "$now" -ge "$deadline" ]; then
-				return 1
-			fi
-		fi
-		sleep 0.2 2>/dev/null || sleep 1
-	done
-	return 1
-}
-
-# Управляющие операции: отмена задачи и снятие блокировок. Лок им не нужен и,
-# главное, вреден: отменить зависшую задачу надо уметь именно тогда, когда она
-# держит лок. jobs_cancel внутри снимает пакетный лок, без этого установка,
-# прерванная по питанию, оставила бы opkg заблокированным навсегда.
-_zm_ctl() {
-	case "$1" in
-		jobs_cancel | reboot_hint_clear) return 0 ;;
-	esac
-	return 1
-}
-
-# _zm_cli_lock <метод> — лок для прямого вызова, если плагин его не держит.
-_zm_cli_lock() {
-	# ${...:-}: переменная может быть не выставлена вовсе
-	[ -n "${ZM_LOCK_HELD:-}" ] && return 0
-	_zm_ro "$1" && return 0
-	_zm_ctl "$1" && return 0
-	_zm_lock_take "$1" || return 1
-	ZM_LOCK_HELD=1
-	export ZM_LOCK_HELD
-	return 0
-}
-
-# _job_lock <имя> — лок на время фоновой задачи.
-# pid подоболочки знает только родитель (в $!) и пишет его в <имя>.pid:
-# $$ внутри подоболочки указывает на РОДИТЕЛЯ, и лок записался бы мёртвым
-# pid — тогда его отобрали бы у работающей задачи. Поэтому pid берём из файла.
-_job_lock() {
-	local name="$1" i=0 p=""
-	case "$name" in '' | *[!A-Za-z0-9_.-]*) return 1 ;; esac
-	while [ "$i" -lt 40 ]; do
-		p="$(cat "$JOBS_DIR/$name.pid" 2>/dev/null)"
-		case "$p" in '' | *[!0-9]*) p="" ;; *) break ;; esac
-		i=$((i + 1))
-		sleep 0.2 2>/dev/null || sleep 1
-	done
-	[ -n "$p" ] || return 1
-	_zm_lock_take "$name" "$p" || return 1
-	ZM_LOCK_HELD=1
-	export ZM_LOCK_HELD
-	return 0
-}
 CRON_FILE="/etc/crontabs/root"
 ZM_EV_FILE="$ZM_STATE_DIR/events.log"
 ZM_EV_MAX=300
@@ -727,12 +608,6 @@ _zm_fetch_one() {
 	return 1
 }
 _zm_size_txt() { local b="${1:-0}"; if [ "$b" -lt 1024 ]; then echo "$b Б"; elif [ "$b" -lt 1048576 ]; then echo "$(( (b + 512) / 1024 )) КБ"; else awk -v b="$b" 'BEGIN { printf "%.1f МБ\n", b / 1048576 }'; fi; }
-_zm_get() {
-	local nm="${3:-${1##*/}}"
-	if _zm_fetch "$1" "$2" "${4:-120}"; then echo "   ✓ $nm — $(_zm_size_txt "$ZM_FETCH_SIZE")"; return 0; fi
-	echo "   !! $nm — не скачался: $ZM_FETCH_ERR"
-	return 1
-}
 gh_mirrors() { _zm_ghp_load; [ "$ZM_GHP_MODE" = auto ] && echo $(_zm_ghp_order); return 0; }
 gh_net() {
 	_zm_ghp_load
@@ -766,33 +641,19 @@ else
 fi
 
 _ZM_CTL="$(printf '[\001-\037]')"
-# Один awk вместо tr+sed+sed: было 4 форка на строку, стало 1 (быстрый путь — 0).
-# Результат побайтово совпадает с прежним: CRLF срезается, управляющие символы выкидываются.
-_zm_jesc() {
-	awk -v flat="${1:-0}" 'BEGIN{RS="\0"} {
-		if (flat != 1) gsub(/\r\n/, "\n")
-		gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "\\r")
-		gsub(/[\001-\010\013\014\016-\037]/, "")
-		if (flat == 1) gsub(/\n/, " "); else gsub(/\n/, "\\n")
-		printf "%s", $0
-	}'
-}
-
 esc() {
-	case "$1" in *[\"\\]*|*$_ZM_CTL*) printf '%s' "$1" | _zm_jesc 1 ;; *) printf '%s' "$1" ;; esac
+	case "$1" in *[\"\\]*|*$_ZM_CTL*) ;; *) printf '%s' "$1"; return 0 ;; esac
+	printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037' | sed 's/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g; s/\r/\\r/g' | tr '\n' ' '
 }
 
 esc_ml() {
-	printf '%s' "$1" | _zm_jesc 0
+	printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037' | sed 's/\r$//; s/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g; s/\r/\\r/g' | sed ':a;N;$!ba;s/\n/\\n/g'
 }
 
-# read — встроенная команда, cat не нужен; хвост лога читается один раз, а не три.
 _job_running() {
-	local pid
-	read -r pid 2>/dev/null < "$JOBS_DIR/$1.pid" || return 1
-	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
-	case "$(tail -n 1 "$JOBS_DIR/$1.log" 2>/dev/null)" in __DONE__*) return 1 ;; esac
-	return 0
+	local pid="$JOBS_DIR/$1.pid"
+	[ -f "$pid" ] && kill -0 "$(cat "$pid" 2>/dev/null)" 2>/dev/null || return 1
+	! grep -q '^__DONE__' "$JOBS_DIR/$1.log" 2>/dev/null
 }
 
 job_status() {
@@ -802,10 +663,10 @@ job_status() {
 	local log="$JOBS_DIR/$name.log"
 	local running="false" done="false" rc=""
 	_job_running "$name" && running="true"
-	last="$(tail -n 1 "$log" 2>/dev/null)"
-	case "$last" in
-		__DONE__*) done="true"; rc=${last#__DONE__ }; rc=${rc%% *} ;;
-	esac
+	if [ -f "$log" ] && grep -q '^__DONE__' "$log"; then
+		done="true"
+		rc=$(grep '^__DONE__' "$log" | tail -1 | awk '{print $2}')
+	fi
 	printf '{"running":%s,"done":%s,"rc":"%s"}\n' "$running" "$done" "$rc"
 }
 
@@ -814,16 +675,7 @@ log_tail() {
 	case "$name" in ''|*[!A-Za-z0-9_.-]*) echo '{"lines":""}'; return ;; esac
 	local log="$JOBS_DIR/$name.log"
 	[ -f "$log" ] || { echo '{"lines":""}'; return; }
-	printf '{"lines":"%s"}\n' "$(tail -n 300 "$log" | awk '
-		BEGIN { RS = "\n"; ORS = "" }
-		/^__DONE__/ { next }
-		{
-			sub(/\r$/, "")
-			gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "\\r")
-			gsub(/[\001-\010\013\014\016-\037]/, "")
-			if (n++) printf "\\n"
-			printf "%s", $0
-		}')"
+	printf '{"lines":"%s"}\n' "$(esc_ml "$(tail -n 300 "$log" | grep -v '^__DONE__')")"
 }
 
 _confz() {
@@ -1161,7 +1013,7 @@ monitor_snapshot() {
 	if [ -n "$4" ]; then printf ',"zram":[%s,%s,%s,%s]' "$1" "$2" "$3" "$4"; else printf ',"zram":null'; fi
 	printf ',"fan":%s' "${fan:-null}"
 	printf ',"freq":%s,"leases":%s,"temps":[%s],"htop":{"inst":%s,"ttyd":%s,"open":%s},%s}\n' \
-		"$((t / 1000))" "$(cat /tmp/dhcp.leases 2>/dev/null | grep -c .)" "$(_mon_temps)" \
+		"$((t / 1000))" "$(grep -c . /tmp/dhcp.leases 2>/dev/null)" "$(_mon_temps)" \
 		"$([ -x /usr/bin/htop ] && echo true || echo false)" "$([ -x /usr/bin/ttyd ] && echo true || echo false)" \
 		"$([ -s "$JOBS_DIR/htop.pid" ] && kill -0 "$(cat "$JOBS_DIR/htop.pid" 2>/dev/null)" 2>/dev/null && echo true || echo false)" "$(_mon_static)"
 }
@@ -1791,7 +1643,7 @@ _zm_tmo() {
 	  if kill -0 "$p" 2>/dev/null; then kill "$p" 2>/dev/null; sleep 1; kill -9 "$p" 2>/dev/null; fi ) >/dev/null 2>&1 </dev/null &
 	w=$!
 	wait "$p" 2>/dev/null; rc=$?
-	wait "$w" 2>/dev/null
+	kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
 	case "$rc" in 137|143) rc=124 ;; esac
 	return $rc
 }
@@ -2042,18 +1894,8 @@ job_start() {
 		printf '{"started":true,"job":"%s","already_running":true}\n' "$name"
 		return 0
 	fi
-	# Старый pid обязательно убираем: иначе задача прочтёт pid прошлого запуска
-	# и возьмёт лок с мёртвым номером — такой лок отберут у работающей задачи.
-	rm -f "$pid" 2>/dev/null
 	: > "$log"
-	( unset ZM_LOCK_HELD
-		# Если лок взять не удалось, задача всё равно выполняется — но это уже
-		# без защиты от параллельной записи. Молчать нельзя: иначе о дыре
-		# узнают только по испорченному конфигу. Пишем в лог задачи.
-		if ! _job_lock "$name"; then
-			printf '%s\n' "внимание: блокировка занята — задача идёт без защиты от параллельных изменений" >>"$log" 2>/dev/null
-		fi
-		ZM_JOB_LOG="$log"; export ZM_JOB_LOG; _bk_auto "$@" >>"$log" 2>&1; "$@" >>"$log" 2>&1; rc=$?; _zm_net_restore >>"$log" 2>&1; [ -n "$(tail -c 1 "$log" 2>/dev/null)" ] && echo >>"$log"
+	( ZM_JOB_LOG="$log"; export ZM_JOB_LOG; _bk_auto "$@" >>"$log" 2>&1; "$@" >>"$log" 2>&1; rc=$?; _zm_net_restore >>"$log" 2>&1; [ -n "$(tail -c 1 "$log" 2>/dev/null)" ] && echo >>"$log"
 		[ "$rc" = 0 ] && _zm_rm_job "$1" && _zm_clean_job "$name" >>"$log" 2>&1
 		echo "__DONE__ $rc" >>"$log" ) &
 	echo $! > "$pid"
@@ -6702,14 +6544,60 @@ _stl_mod_x() {
 	for b in "$d/bin"/*; do [ -e "$b" ] && return 0; done
 	return 1
 }
+# Состояние плагинов из /etc/steer/plugins/state.json. Отключённый или упавший плагин лежит на
+# месте — plugin.json и bin есть, — но ядро его не поднимет: `apply` такую спеку отвергает
+# («нужен плагин …»), проба узлов и nodes падают. Наличие файлов отвечает на «поставлен ли»,
+# а не на «работает ли».
+# Читаем state.json один раз за процесс: на MIPS девять форков на каждый вызов статуса — секунды.
+STL_STATE_J="$STL_ETC/plugins/state.json"
+# Держим список отключённых/упавших в переменной текущей оболочки: вызов в подоболочке
+# терял бы кэш и читал state.json заново на каждый протокол.
+_stl_off_load() {
+	[ -n "${_STL_OFF_SET:-}" ] && return 0
+	_STL_OFF_SET=1
+	_STL_OFF=" "
+	[ -s "$STL_STATE_J" ] || return 0
+	_STL_OFF=" $(LC_ALL=C awk '{
+		s = $0
+		while (match(s, /"[A-Za-z0-9_.-]+":\{[^{}]*\}/)) {
+			b = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+			if (b !~ /"state":"(disabled|failed)"/) continue
+			sub(/^"/, "", b); sub(/".*/, "", b)
+			printf "%s ", b
+		}
+	}' "$STL_STATE_J" 2>/dev/null) "
+	return 0
+}
+
+# Плагин поставлен и ядро его поднимет.
+_stl_mod_on() {
+	_stl_mod_x "$1" || return 1
+	_stl_off_load
+	case "$_STL_OFF" in *" $1 "*) return 1 ;; esac
+	return 0
+}
+
+# Зависимости плагинов из их манифестов (plugins/*/plugin.json, "requires.plugins"): vless,
+# hysteria2, proxy и xsteer живут поверх net1, warpbox — поверх net1 и awg. Без зависимости
+# `apply` отказывает, поэтому протокол не предлагаем и спеку с ним не собираем.
+_stl_dep_ok() {
+	case "$1" in
+		vless|hysteria2|proxy|xsteer) _stl_mod_on net1 ;;
+		warpbox) _stl_mod_on net1 && _stl_mod_on awg ;;
+		*) return 0 ;;
+	esac
+}
+
 stl_has() {
 	stl_v2 || return 1
 	case "$1" in
-		vpn|vless) _stl_mod_x vless ;;
-		hy2|hysteria2) _stl_mod_x hysteria2 ;;
-		proxy|trojan|shadowsocks|ss|socks|http|vmess) _stl_mod_x proxy ;;
-		xsteer|obfs|warpbox|awg|tgws) _stl_mod_x "$1" ;;
-		net1) stl_v2 && ! _st_ver_lt "$(stl_version)" "$STL_LIB_VER" && _stl_mod_x net1 ;;
+		vpn|vless) _stl_mod_on vless && _stl_dep_ok vless ;;
+		hy2|hysteria2) _stl_mod_on hysteria2 && _stl_dep_ok hysteria2 ;;
+		proxy|trojan|shadowsocks|ss|socks|http|vmess) _stl_mod_on proxy && _stl_dep_ok proxy ;;
+		xsteer) _stl_mod_on xsteer && _stl_dep_ok xsteer ;;
+		warpbox) _stl_mod_on warpbox && _stl_dep_ok warpbox ;;
+		obfs|awg|tgws) _stl_mod_on "$1" ;;
+		net1) ! _st_ver_lt "$(stl_version)" "$STL_LIB_VER" && _stl_mod_on net1 ;;
 		*) return 1 ;;
 	esac
 }
@@ -9919,51 +9807,7 @@ case "$cmd" in
 		_zc_lift ;;
 esac ;;
 esac
-ZM_BK_DIR="/opt/zapret-manager-luci/backups"
-ZM_BK_UP="/tmp/zapret-manager-luci/bk.upload"
-ZM_BK_UC="/opt/zapret-manager-luci/b64.uc"
-
-# Загрузка и выдача резервных копий. Раньше жили в rpcd-плагине: логика
-# в единственном входе (шиме) мешала генерировать плагин целиком, а
-# фиксированный путь загрузки затирался при двух одновременных загрузках.
-zm_bk_up() {
-	mkdir -p /tmp/zapret-manager-luci
-	case "$1" in
-		first) : > "$ZM_BK_UP" ;;
-		next) [ -f "$ZM_BK_UP" ] || { echo '{"error":"загрузка прервалась — выберите файл ещё раз"}'; return; } ;;
-		*) echo '{"error":"неверная часть файла"}'; return ;;
-	esac
-	case "$2" in *[!A-Za-z0-9+/=]*) rm -f "$ZM_BK_UP"; echo '{"error":"файл передался с ошибками — выберите его ещё раз"}'; return ;; esac
-	printf '%s' "$2" >> "$ZM_BK_UP"
-	[ "$(wc -c < "$ZM_BK_UP")" -gt 33554432 ] && { rm -f "$ZM_BK_UP"; echo '{"error":"файл слишком большой"}'; return; }
-	echo '{"ok":true}'
-}
-zm_bk_down() {
-	local f="$ZM_BK_DIR/$1.zmb" off="$2" sz
-	case "$1" in ''|*[!0-9a-z-]*) echo '{"error":"копия не найдена"}'; return ;; esac
-	[ -f "$f" ] || { echo '{"error":"копия не найдена"}'; return; }
-	case "$off" in ''|*[!0-9]*) off=0 ;; esac
-	sz="$(wc -c < "$f" | tr -d ' ')"
-	off="$(printf '%s' "$off" | sed 's/^0*//')"; off=${off:-0}
-	if command -v ucode >/dev/null 2>&1 && [ -f "$ZM_BK_UC" ]; then
-		printf '{"size":%s,"off":%s,"data":"%s"}\n' "$sz" "$off" "$(ucode "$ZM_BK_UC" enc "$f" "$off" 196608)"
-	elif command -v base64 >/dev/null 2>&1; then
-		printf '{"size":%s,"off":%s,"data":"%s"}\n' "$sz" "$off" "$(dd if="$f" bs=4096 skip=$((off / 4096)) count=49 2>/dev/null | tail -c +$((off % 4096 + 1)) | head -c 196608 | base64 | tr -d '\n')"
-	else
-		echo '{"error":"на роутере нет ucode и base64 — скачать файл не получится"}'
-	fi
-}
-
 _zm_run_cmd() {
-# Прямой вызов (cron, консоль, hotplug) лока не имеет — берём здесь.
-# Плагин rpcd лок уже держит и выставил ZM_LOCK_HELD, поэтому его вызов сюда
-# не попадает: иначе получился бы самозахват.
-if ! _zm_cli_lock "$cmd"; then
-	cur="$(cat "$ZM_LOCK/method" 2>/dev/null | sed 's/[^A-Za-z0-9_]//g')"
-	printf '{"error":"Другая операция уже выполняется%s. Подождите и повторите.","code":"busy","busy":true}\n' \
-		"${cur:+ ($cur)}"
-	return 1
-fi
 case "$cmd" in
 	status)                  status ;;
 	system_info)             system_info ;;
@@ -10015,8 +9859,6 @@ case "$cmd" in
 	purge_run)                                     purge_run "$1" ;;
 	backup_list)                                   backup_list ;;
 	backup_action)                                 backup_action "$1" "$2" ;;
-	backup_up)                                    zm_bk_up "$1" "$2" ;;
-	backup_down)                                  zm_bk_down "$1" "$2" ;;
 	zm_cleanup)                                    zm_cleanup "$1" ;;
 	zm_autoclean)                                  zm_autoclean "$1" ;;
 	gh_proxy)                                      gh_proxy "$1" "$2" ;;
@@ -10175,7 +10017,6 @@ case "$cmd" in
 	adblock_dns_sync)                     _ab_dns_sync ;;
 	dns_presets_migrate)                  dns_presets_migrate ;;
 	zapret_doh_migrate)                   [ -f "$ZO_DOH_FLAG" ] && [ -f "$CONF" ] && _zo_doh_stale && { _zo_doh_follow; echo '{"changed":true}'; } || echo '{"changed":false}' ;;
-	ws_toggle)                            ws_toggle "$1" ;;
 	multi)                                _zm_multi "$1" ;;
 	*) echo '{"error":"неизвестная команда"}'; exit 1 ;;
 esac
@@ -12179,7 +12020,7 @@ _zmw_used() {
 	local h
 	h="$(printf '%04X' "$1")"
 	uci -q show uhttpd 2>/dev/null | grep -v '^uhttpd\.zmweb\.' | grep -E "\.listen_https?=" | tr ' ' '\n' | sed "s/'//g" | grep -q ":$1\$" && { echo "его уже слушает веб-сервер LuCI"; return 0; }
-	cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk -v h=":$h" '$4 == "0A" && substr($2, length($2) - 4) == h { f = 1 } END { exit !f }' && { echo "его уже занимает другая программа на роутере"; return 0; }
+	awk -v h=":$h" '$4 == "0A" && substr($2, length($2) - 4) == h { f = 1 } END { exit !f }' /proc/net/tcp /proc/net/tcp6 2>/dev/null && { echo "его уже занимает другая программа на роутере"; return 0; }
 	return 1
 }
 webui() {
@@ -21206,28 +21047,47 @@ _zp_boot_set() {
 	status
 }
 
-_z2_keep_files() { printf '%s\n' /etc/config/zapret2 /opt/zapret2/ipset/zapret_hosts_user_exclude.txt /opt/zapret2/ipset/zapret_hosts_discord.txt /opt/zapret2/init.d/openwrt/custom.d/50-discord_media.sh; }
-_z2_keep_save() {
-	local k="$ZM_STATE_DIR/z2.keep" f
-	rm -rf "$k"; mkdir -p "$k" || return 1
-	_z2_keep_files | while read -r f; do [ -f "$f" ] && cp -p "$f" "$k/$(echo "$f" | sed 's#/#%#g')"; done
-	return 0
-}
-_z2_keep_restore() {
-	local k="$ZM_STATE_DIR/z2.keep" f b
-	[ -d "$k" ] || return 0
-	_z2_keep_files | while read -r f; do
-		b="$k/$(echo "$f" | sed 's#/#%#g')"
-		[ -f "$b" ] || continue
-		mkdir -p "$(dirname "$f")"
-		cp -p "$b" "$f.zm-keep" && mv -f "$f.zm-keep" "$f"
-	done
-	rm -rf "$k"
-	echo "   · Ваши настройки Zapret2 сохранены без изменений"
-}
 _z2_fetch_missing() {
 	[ -s "$1" ] && return 0
 	_nochange_fetch "$@"
+}
+
+# Список исключений Zapret2 из репозитория автора — всегда с заменой файла.
+# Зовётся при установке Zapret2 и при каждой записи конфига (_z2c_put: смена
+# стратегии, блок стратегии, сброс). Пишем в stderr: _z2c_put печатает JSON
+# в stdout, и лишняя строка там сломает разбор ответа в панели.
+_z2_exclude_refresh() {
+	local f="/opt/zapret2/ipset/zapret_hosts_user_exclude.txt"
+	local tmp="$f.zm-new" bak="$f.zm-old"
+	local sz ln old n
+	mkdir -p "$(dirname "$f")" 2>/dev/null || true
+	if _nochange_in "$f"; then
+		echo "   · $(basename "$f"): помечен #nochange — оставляем ваш вариант, не заменяем" >&2
+		return 0
+	fi
+	echo "   → список исключений: качаем $(basename "$f")" >&2
+	if ! _zm_fetch "$EXCLUDE_URL" "$tmp" 60 || ! _zm_dl_sane "$tmp"; then
+		rm -f "$tmp"
+		echo "   ! список исключений не скачался — оставлен прежний файл" >&2
+		return 1
+	fi
+	sz="$(wc -c < "$tmp" | tr -d ' ')"
+	ln="$(grep -cve '^[[:space:]]*$' "$tmp" 2>/dev/null)"
+	if [ -f "$f" ]; then
+		old="$(wc -c < "$f" | tr -d ' ')"
+		n="$(grep -cve '^[[:space:]]*$' "$f" 2>/dev/null)"
+		cp -p "$f" "$bak" 2>/dev/null || true
+		echo "   · было: ${n:-0} строк, ${old:-0} байт — старая копия в $(basename "$bak")" >&2
+	else
+		echo "   · файла не было — создаём" >&2
+	fi
+	if mv -f "$tmp" "$f"; then
+		echo "   ✓ стало: ${ln:-0} строк, ${sz:-0} байт" >&2
+		return 0
+	fi
+	rm -f "$tmp"
+	echo "   ! не удалось записать $f" >&2
+	return 1
 }
 
 # --- Zapret2 из GitHub: alex0310/zapret2-openwrt -------------------------------------
@@ -21242,7 +21102,6 @@ Z2_GH_DL="https://github.com/$Z2_GH_REPO/releases/download"
 Z2_STEP_LOG="${Z2_STEP_LOG:-/tmp/z2-step.log}"
 
 _z2_rel()    { awk -F\' '/DISTRIB_RELEASE/ {print $2}' /etc/openwrt_release 2>/dev/null; }
-_z2_tgt()    { awk -F\' '/DISTRIB_TARGET/ {print $2}' /etc/openwrt_release 2>/dev/null; }
 _z2_branch() { _z2_rel | cut -d. -f1,2; }
 
 _z2_dur() { # секунды → «12 с», «1 мин 05 с»
@@ -21606,7 +21465,7 @@ _do_install_zapret2_core() {
 		echo "   ! стратегию скачать не удалось — осталась та, что положил пакет"
 	fi
 	_z2_fetch_missing /opt/zapret2/ipset/zapret_hosts_discord.txt "${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/zapret_hosts_discord.txt" || true
-	_z2_fetch_missing /opt/zapret2/ipset/zapret_hosts_user_exclude.txt "$EXCLUDE_URL" || true
+	_z2_exclude_refresh || true
 	_z2_fetch_missing /opt/zapret2/init.d/openwrt/custom.d/50-discord_media.sh "${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/50-discord_media.sh" || true
 
 	if [ "$boot" = 0 ]; then
@@ -21726,9 +21585,124 @@ _z2c_apply() {
 	return 1
 }
 
+# ---------------------------------------------------------------- YouTube WS: починка готового конфига
+# Секцию GooglevideoWS рождает конвертер .bat, и он приводит её к виду, который на
+# роутере не работает. Flowseal в теме #19421 (комментарий 20158452) перечислил, что
+# именно нужно поправить, и здесь ровно этот список:
+#   · --ipcache-hostname=1 в начале скрипта — без него wssize не срабатывает;
+#   · list filter_l7 'tls' убрать — без него заметно стабильнее;
+#   · ip_id=zero заменить на ip_id=seq:ip_id_conn (на роутере ведёт себя иначе);
+#   · вместо хостлиста list_hosts_youtube — только домен googlevideo.com.
+# Последний пункт — причина, по которой конвертер .bat сам по себе не годится: он
+# вырезает --hostlist-domains= из скрипта и уносит домен в отдельный список. Секция
+# остаётся с list hostlist, а профилю нужен один домен, поэтому строку снимаем, а
+# домен возвращаем в скрипт (он обязан стоять выше desync-правил).
+# Правим уже записанный конфиг, поэтому починка доезжает и до тех, кто
+# импортировал стратегии раньше. Возврат 0 — файл изменён, 1 — править нечего.
+_ws_normalize() {
+	local src="$1" dst="$2" sect="${WS_SEC:-GooglevideoWS}" ws rc
+	[ -f "$src" ] || return 1
+	[ -n "$dst" ] || return 1
+	# Проход 1: какие секции стратегий — наши. Имя секции приходит из .bat и может
+	# быть любым, поэтому смотрим ещё и на профиль внутри скрипта (--name=GooglevideoWS).
+	# ip — есть --ipcache-hostname, dom — домен записан прямо в скрипте, nm — есть --name=,
+	# sc — в секции вообще есть option script (без него домен вписать некуда),
+	# ml — option script многострочный (кавычка не закрыта на той же строке).
+	ws="$(awk -v S="$sect" '
+		function secname(l,   n) {
+			n = l; sub(/^config strategy[ \t]+/, "", n); gsub(/[\047"]/, "", n); return n
+		}
+		function qc(s,   i, n) {
+			n = 0
+			for (i = 1; i <= length(s); i++) if (substr(s, i, 1) == "\047") n++
+			return n
+		}
+		/^config strategy[ \t]/ { idx++; mine[idx] = (secname($0) == S); sc[idx] = 0; ml[idx] = 0; cur = idx; next }
+		/^config[ \t]/ { cur = 0 }
+		cur && /--name=GooglevideoWS/ { mine[cur] = 1; nm[cur] = 1 }
+		cur && /--ipcache-hostname=/ { ip[cur] = 1 }
+		cur && /--hostlist-domains=/ { dom[cur] = 1 }
+		cur && /^[ \t]*option[ \t]+script[ \t]/ { sc[cur] = 1; if (qc($0) % 2 == 1) ml[cur] = 1 }
+		END { for (i = 1; i <= idx; i++) if (mine[i]) printf "%d %d %d %d %d %d,", i, ip[i], dom[i], nm[i], sc[i], ml[i] }
+	' "$src" 2>/dev/null)"
+	[ -n "$ws" ] || return 1
+	# Проход 2: чистим только эти секции. Правила — ровно из рабочих стратегий Flowseal:
+	#   · list filter_l7 'tls' убираем: без него заметно стабильнее;
+	#   · list hostlist убираем: профилю нужен не весь список YouTube, а только домен
+	#     googlevideo.com, и он должен стоять в самом скрипте (--hostlist-domains=);
+	#   · домен дописываем в начало скрипта, если его там нет — иначе профиль накрыл бы
+	#     весь TCP/443 на IPv4 (правило действует на всё, что идёт ниже него);
+	#   · ip_id=zero на роутере ведёт себя иначе — правим на seq:ip_id_conn;
+	#   · --ipcache-hostname=1 обязателен и тоже ставится в начало: без него wssize
+	#     не срабатывает.
+	awk -v WS="$ws" -v D="--hostlist-domains=googlevideo.com" '
+		BEGIN {
+			n = split(WS, a, ",")
+			for (i = 1; i <= n; i++) {
+				if (a[i] == "") continue
+				# b[1] — секция, b[2] — ipcache, b[3] — домен в скрипте,
+				# b[4] — --name=, b[5] — option script, b[6] — многострочный script
+				split(a[i], b, " ")
+				insec[b[1]] = 1; hasip[b[1]] = b[2]; indom[b[1]] = b[3]
+				hasnm[b[1]] = b[4]; hassc[b[1]] = b[5]; multi[b[1]] = b[6]
+			}
+		}
+		/^config strategy[ \t]/ { idx++; inws = (idx in insec) ? 1 : 0; print; next }
+		/^config[ \t]/ { inws = 0 }
+		{
+			if (!inws) { print; next }
+			if ($0 ~ /^[ \t]*list[ \t]+filter_l7[ \t]/) { ch = 1; next }
+			# hostlist снимаем только когда есть куда вписать домен, иначе секция
+			# осталась бы вообще без ограничения по домену
+			if ($0 ~ /^[ \t]*list[ \t]+hostlist[ \t]/) {
+				if (indom[idx] == 1 || hassc[idx] == 1) { ch = 1; next }
+				print; next
+			}
+			if ($0 ~ /ip_id=zero/) { gsub(/ip_id=zero/, "ip_id=seq:ip_id_conn"); ch = 1 }
+			if (hasip[idx] != 1 && hasnm[idx] == 1 && $0 ~ /--name=[^ \t]/) {
+				sub(/--name=[^ \t]+/, "& --ipcache-hostname=1"); ch = 1
+			}
+			if ($0 ~ /^[ \t]*option[ \t]+script[ \t]/) {
+				addip = (hasip[idx] != 1 && hasnm[idx] != 1)
+				adddm = (indom[idx] != 1)
+				if (!addip && !adddm) { print; next }
+				ch = 1
+				if (multi[idx] == 1) {
+					# многострочный script: дописываем строками сразу после первого
+					# токена, чтобы новые правила стояли выше desync-правил
+					print
+					if (addip) print "--ipcache-hostname=1"
+					if (adddm) print D
+					next
+				}
+				# однострочный: вписываем внутрь кавычек, сразу после первого токена —
+				# иначе пустая первая строка значения, а в конец нельзя: домен обязан
+				# стоять выше desync-правил
+				if (adddm) sub(/script[ \t]+[\047"][^ \t\047"]*/, "&\n" D)
+				if (addip) sub(/script[ \t]+[\047"][^ \t\047"]*/, "&\n--ipcache-hostname=1")
+				print; next
+			}
+			print
+		}
+		END { exit(ch ? 0 : 2) }
+	' "$src" > "$dst" 2>/dev/null
+	rc=$?
+	[ "$rc" = 0 ] && [ -s "$dst" ] && return 0
+	rm -f "$dst"
+	return 1
+}
+
 _z2c_put() {
-	local src="$1" prev="$ZM_STATE_DIR/zapret2.prev" run=false
+	local src="$1" prev="$ZM_STATE_DIR/zapret2.prev" run=false wsfix=""
 	mkdir -p "$ZM_STATE_DIR"
+	# Чиним секцию WS-профиля до записи: иначе в конфиг уедет то, с чем видео не грузится.
+	wsfix="$ZM_STATE_DIR/zapret2.ws"
+	if _ws_normalize "$src" "$wsfix"; then
+		src="$wsfix"
+		echo "   · секция WS-профиля приведена к рабочему виду Flowseal (ipcache-hostname=1 и домен googlevideo.com в начале, без filter_l7 и без list_hosts_youtube, ip_id=seq:ip_id_conn)" >&2
+	fi
+	# Список исключений держим свежим на каждой смене стратегии.
+	_z2_exclude_refresh || true
 	_z2c_up && run=true
 	cp "$Z2_CONF" "$prev" 2>/dev/null || { echo '{"error":"не удалось сохранить резервную копию"}'; return 1; }
 	cp "$src" "$Z2_CONF.zm-new" && mv -f "$Z2_CONF.zm-new" "$Z2_CONF" || { rm -f "$Z2_CONF.zm-new"; echo '{"error":"не удалось записать /etc/config/zapret2"}'; return 1; }
@@ -21739,6 +21713,8 @@ _z2c_put() {
 		echo '{"error":"Zapret2 не запустился с новым файлом — вернул предыдущую версию"}'
 		return 1
 	fi
+	# Файл для nftables нужен только пока WS-стратегия включена — приводим к этому.
+	_ws_nft_sync "$Z2_CONF" >/dev/null 2>&1 || true
 	printf '{"ok":true,"running":%s,"blobs":%s}\n' "$run" "$(cat "$JOBS_DIR/z2_blobs.json" 2>/dev/null || echo '{}')"
 }
 
@@ -22045,11 +22021,6 @@ z2_blob_check_result() {
 	if [ -s "$JOBS_DIR/z2_blobs.json" ]; then cat "$JOBS_DIR/z2_blobs.json"; else echo '{"error":"результат проверки пока не готов"}'; fi
 }
 
-_z2_blob_install() {
-	[ -f "$Z2_CONF" ] || return 0
-	_z2_blob_verify ""
-	return 0
-}
 
 z2_blob_set() {
 	local in="$ZM_STATE_DIR/zapret2.blob.in" names="$ZM_STATE_DIR/zapret2.blob.names" cur="$ZM_STATE_DIR/zapret2.blob.cur" new="$ZM_STATE_DIR/zapret2.blob.new" rc=0
@@ -24137,9 +24108,22 @@ wssize_retry|wssize-retry.lua"
 # YouTube WS — профиль GooglevideoWS из service.bat Flowseal 2.0.
 # Режимы те же, что у f2n (-ytws): disabled|ws-fake|ws-disorder|ws-disorder2.
 # В батнике на этом месте стоят заглушки %YoutubeWSOptions% и %YoutubeWSProfile%.
+#
+# Перенос на роутер отличается от винды, поэтому профиль собран по разбору
+# Flowseal (обсуждение Flowseal/zapret-discord-youtube#19421, комментарий
+# 20158452) и правкам из темы. Что важно именно здесь:
+#   · --ipcache-hostname=1 обязателен: без него nfqws2 не сопоставляет имя
+#     googlevideo.com до расшифровки TLS, и правило wssize не срабатывает —
+#     ютуб открывается, а видео не грузится;
+#   · ip_id=zero на роутере ведёт себя иначе, нужен ip_id=seq:ip_id_conn
+#     (у fake — rnd);
+#   · filter_l7 'tls' в секции WS-профиля только мешает;
+#   · хостлист list_hosts_youtube не нужен: профилю нужен только домен googlevideo.com.
+#     Конвертер .bat ставит хостлист сам, перенося туда домен, поэтому строку снимаем,
+#     а домен возвращаем в скрипт — в _ws_normalize, уже на готовом конфиге.
 FS2_YTWS_DEF="ws-disorder"
 FS2_YTWS_OPTS='--lua-init=@"..\lua\wssize-compensate.lua" --lua-init=@"..\lua\wssize-retry.lua"'
-FS2_YTWS_BASE='--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello'
+FS2_YTWS_BASE='--name=GooglevideoWS --ipcache-hostname=1 --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello'
 
 # Файлы, которые уже лежат в пакете nfqws2 и подключаются им самим
 # (zapret2/init.d/openwrt/zapret2: LUAOPT=--lua-init=@.../{zapret-lib,zapret-antidpi,zapret-auto}.lua).
@@ -24646,11 +24630,15 @@ _fs2_enc() {
 _fs2_ytws_act() {
 	case "$1" in
 		ws-fake)
-			printf '%s' '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero' ;;
+			# fake на роутере не заводится: Flowseal в теме 19421 предполагает, что фейк
+			# не «проходит» с ip_id=rnd и tcp_seq/tcp_ack, и советует disorder. Режим
+			# оставлен для опытов, но рабочим не считается.
+			printf '%s' '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=rnd:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=rnd' ;;
 		ws-disorder2)
-			printf '%s' '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero' ;;
+			printf '%s' '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=seq:ip_id_conn' ;;
 		*)
-			printf '%s' '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero' ;;
+			# ip_id=zero на роутере ведёт себя иначе, чем на винде: нужен seq:ip_id_conn
+			printf '%s' '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=seq:ip_id_conn' ;;
 	esac
 }
 
@@ -24689,6 +24677,135 @@ _fs2_ytws_set() {
 # enabled='0' -- включить обратно можно, не переписывая стратегию заново.
 WS_OFF_FLAG="${WS_OFF_FLAG:-/opt/zapret-manager-luci/ws_off}"
 WS_SEC="GooglevideoWS"
+
+# ---------------------------------------------------------------- YouTube WS: скрипт для nftables
+# Без него wssize на роутере не работает. Идея: nfqws2 подменяет окно в SYN на 1,
+# и соединение надо держать в очереди до конца, а вот уже установленные потоки
+# googlevideo трогать нельзя. Скрипт помечает ct mark битом прошедшего SYN
+# (0x02000000) и битом нужной компенсации (0x01000000) и ставит в очередь только
+# помеченные. Взят дословно из ответа Flowseal в обсуждении
+# Flowseal/zapret-discord-youtube#19421 (комментарий 20158452). Дословно — потому
+# что любая правка здесь означает непроверенные правила файрвола.
+WS_NFT="/opt/zapret2/init.d/openwrt/custom.d/50-wssize.sh"
+
+_ws_nft_write() {
+	cat > "$1" <<'ZM_WSSIZE_EOF'
+# Selective full-flow queueing for SYNs rewritten to Window=1 / WS=1.
+# Called by zapret2's stock OpenWrt custom firewall runner (nftables, POSTNAT).
+# 0x02000000: this flow's SYN passed the classifier.
+# 0x01000000: that SYN required ongoing window compensation.
+# Existing flows without the seen bit retain the old full-flow treatment.
+
+z2_wssize_delete_commands()
+{
+    local chain
+    for chain in postnat flow_offload_zapret; do
+        nft -a list chain inet "$ZAPRET_NFT_TABLE" "$chain" 2>/dev/null |
+            awk -v t="$ZAPRET_NFT_TABLE" -v c="$chain" '
+                /comment "wssize-selective:/ && /# handle [0-9]+$/ {
+                    print "delete rule inet " t " " c " handle " $NF
+                }'
+    done
+    if nft list table inet z2_wssize_selective >/dev/null 2>&1; then
+        printf '%s\n' 'delete table inet z2_wssize_selective'
+    fi
+}
+
+zapret_custom_firewall_nft()
+{
+    local rules check_rc
+    [ "$NFQWS2_ENABLE" = 1 ] || return 0
+    if [ "$POSTNAT" != 1 ]; then
+        logger -t zapret2 'wssize-selective: POSTNAT required; using full TCP443 queue fallback'
+        nft_apply_nfqws_in_out tcp 443 keepalive "$NFQWS2_TCP_PKT_IN"
+        return
+    fi
+    rules="$(mktemp /tmp/z2-wssize-nft.XXXXXX)" || return 1
+    z2_wssize_delete_commands > "$rules"
+    cat >> "$rules" <<EOF
+table inet z2_wssize_selective {
+ chain after_queue {
+  type filter hook postrouting priority 102; policy accept;
+  meta nfproto ipv4 meta mark & $DESYNC_MARK == 0 meta mark & $DESYNC_MARK_POSTNAT != 0 tcp dport 443 tcp flags & (syn | ack) == syn counter ct mark set (ct mark & 0xfeffffff) | 0x02000000 comment "wssize-selective:syn-seen"
+  meta nfproto ipv4 meta mark & $DESYNC_MARK == 0 meta mark & $DESYNC_MARK_POSTNAT != 0 tcp dport 443 tcp flags & (syn | ack) == syn tcp window 1 tcp option window count 1 counter ct mark set ct mark | 0x01000000 comment "wssize-selective:syn-comp"
+ }
+}
+insert rule inet $ZAPRET_NFT_TABLE postnat meta nfproto ipv4 tcp dport 443 ct mark & 0x01000000 != 0 meta mark set meta mark | $DESYNC_MARK_POSTNAT ct mark set ct mark | $DESYNC_MARK counter queue flags bypass to $QNUM comment "wssize-selective:queue-comp"
+insert rule inet $ZAPRET_NFT_TABLE postnat meta nfproto ipv4 tcp dport 443 ct mark & 0x02000000 == 0 meta mark set meta mark | $DESYNC_MARK_POSTNAT ct mark set ct mark | $DESYNC_MARK counter queue flags bypass to $QNUM comment "wssize-selective:queue-legacy"
+insert rule inet $ZAPRET_NFT_TABLE flow_offload_zapret meta nfproto ipv4 tcp dport 443 ct mark & 0x01000000 != 0 counter return comment "wssize-selective:keep-comp"
+insert rule inet $ZAPRET_NFT_TABLE flow_offload_zapret meta nfproto ipv4 tcp dport 443 ct mark & 0x02000000 == 0 counter return comment "wssize-selective:keep-legacy"
+EOF
+    if [ "${Z2_WSSIZE_CHECK_ONLY:-0}" = 1 ]; then
+        nft --check --file "$rules"
+        check_rc=$?
+        rm -f "$rules"
+        return "$check_rc"
+    fi
+    if ! nft --check --file "$rules" || ! nft --file "$rules"; then
+        logger -t zapret2 'wssize-selective: install failed; using full TCP443 queue fallback'
+        nft_apply_nfqws_in_out tcp 443 keepalive "$NFQWS2_TCP_PKT_IN"
+    fi
+    rm -f "$rules"
+}
+
+zapret_custom_firewall_nft_flush()
+{
+    local rules
+    rules="$(mktemp /tmp/z2-wssize-nft.XXXXXX)" || return 1
+    z2_wssize_delete_commands > "$rules"
+    if [ -s "$rules" ]; then nft --file "$rules"; fi
+    rm -f "$rules"
+}
+
+ZM_WSSIZE_EOF
+}
+
+_ws_nft_install() {
+	local f="$WS_NFT" tmp="$WS_NFT.zm-new"
+	mkdir -p "$(dirname "$f")" 2>/dev/null || true
+	_ws_nft_write "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+	[ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
+	if [ -f "$f" ] && cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
+	if _nochange_in "$f"; then
+		rm -f "$tmp"
+		echo "   · $(basename "$f"): помечен #nochange — оставлен ваш вариант" >&2
+		return 0
+	fi
+	[ -f "$f" ] && cp -p "$f" "$f.zm-old" 2>/dev/null
+	mv -f "$tmp" "$f" || { rm -f "$tmp"; echo "   ! не удалось записать $f" >&2; return 1; }
+	chmod 644 "$f" 2>/dev/null
+	echo "   ✓ $(basename "$f"): скрипт для nftables на месте (в очередь идут только помеченные ws=1)" >&2
+	return 0
+}
+
+_ws_nft_remove() {
+	local f="$WS_NFT"
+	[ -f "$f" ] || return 0
+	rm -f "$f" && echo "   · $(basename "$f"): убран — WS-стратегия выключена" >&2
+	return 0
+}
+
+# Включена ли секция профиля (option enabled '1').
+_ws_enabled() {
+	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
+	awk -v S="$WS_SEC" '
+		function secname(l,   n) {
+			n = l; sub(/^config strategy[ \t]+/, "", n); gsub(/[\047"]/, "", n); return n
+		}
+		/^config strategy[ \t]/ { inws = (secname($0) == S); next }
+		/^config[ \t]/ { inws = 0 }
+		inws && /^[ \t]*option[ \t]+enabled[ \t]/ { v = $3; gsub(/[\047"]/, "", v); if (v == "1") { print "1"; exit } }
+	' "$f" 2>/dev/null | grep -q 1
+}
+
+# Держим файл в согласии с конфигом: включена WS — файл есть, выключена — нет.
+# Пока стратегия не включена, скрипт в custom.d не нужен: он подменяет штатную
+# постановку 443 в очередь, а без WS это ни к чему.
+_ws_nft_sync() {
+	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
+	_ws_present "$f" || return 0
+	if _ws_enabled "$f"; then _ws_nft_install; else _ws_nft_remove; fi
+}
 
 _ws_off() { [ -e "$WS_OFF_FLAG" ]; }
 
@@ -24936,24 +25053,6 @@ _fs2_last_json() {
 
 # Стоит ли сейчас ровно то, что записала последняя замена: имена секций сверяем с конфигом.
 # 1 — все блоки на месте и включены, 0 — конфиг поменяли в другом месте (или блоки удалили).
-_fs2_cur_live() {
-	local secs
-	secs="$(sed -n 11p "$FS2_DIR/last" 2>/dev/null)"
-	[ -n "$secs" ] || return 1
-	[ -f "$Z2_CONF" ] || return 1
-	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -v S="$secs" '
-		BEGIN { n = split(S, w, " ") }
-		function flush() { if (cur != "" && en) have[cur] = 1; cur = ""; en = 0 }
-		/^config strategy / { flush(); cur = $0; sub(/^config strategy /, "", cur); gsub(/\047/, "", cur); gsub(/"/, "", cur); en = 1; next }
-		/^config / { flush(); next }
-		/^[ \t]*option enabled[ \t]/ { if (cur != "") { q = $0; sub(/^[ \t]*option enabled[ \t]+/, "", q); gsub(/[\047" \t]/, "", q); en = (q == "1") } }
-		END {
-			flush()
-			if (n == 0) { print 0; exit }
-			for (i = 1; i <= n; i++) if (w[i] != "" && !(w[i] in have)) { print 0; exit }
-			print 1
-		}'
-}
 
 # Отпечаток блока стратегий — ровно того, что заменяет _fs2_put. Порты, блобы и списки
 # лежат в других секциях, поэтому их правка отпечаток не сдвигает, а подмена конфига — да.
@@ -25098,11 +25197,6 @@ _fs2_add_list() {
 _fs2_sec_exists() { grep -qxF "config list '$1'" "$Z2_CONF" 2>/dev/null; }
 
 # Заводит секцию списка с указанным путём, если её ещё нет.
-_fs2_ensure_list_sec() {
-	local sec="$1" f="$2"
-	_fs2_sec_exists "$sec" || _fs2_add_list "$sec" "$f" || return 1
-	printf '%s' "$sec"
-}
 
 _fs2_ensure_list() {
 	local role="$1" want_sec want_file cur
@@ -25204,7 +25298,6 @@ _fs2_ports_write() {
 }
 
 # ---------------------------------------------------------------- блобы
-_fs2_hex() { od -An -v -tx1 "$1" 2>/dev/null | tr -d ' \n'; }
 
 # Таблица имён из lua/blobs.lua самого Flowseal (кэш на неделю).
 _fs2_blobmap() {
@@ -33050,7 +33143,7 @@ do_steer_excl() {
 	local rc nd np
 	_st_phase rules
 	rm -f "$ST_STOP_FLAG"
-	nd="$(cat "$ST_DIR/user/exclude.lst" 2>/dev/null | grep -c .)"; np="$(cat "$ST_DIR/user/exclude.pfx" 2>/dev/null | grep -c .)"
+	nd="$(grep -c . "$ST_DIR/user/exclude.lst" 2>/dev/null)"; np="$(grep -c . "$ST_DIR/user/exclude.pfx" 2>/dev/null)"
 	_rb_say "Исключения: доменов $nd, IP и подсетей $np$([ -s "$ST_TCH_XSETS" ] && echo ", готовых списков $(grep -c . "$ST_TCH_XSETS")")"
 	if _st_owns "steer-spec" && _st_work; then
 		if _st_use_vpn; then _st_spec_quick; else _st_spec_quick_warp; fi
@@ -34536,7 +34629,7 @@ $(_rb_svc_row "$id")
 ZM_ROW
 	sets="$(echo $sets | tr ',' ' ')"; pkd="$(echo $pkd | tr ',' ' ')"; pkp="$(echo $pkp | tr ',' ' ')"
 	plus=" $(_st_tch_plus_of "$id") "
-	if [ "$id" = custom ]; then echo "   → «$name»: доменов $(cat "$ST_CUSTOM.lst" 2>/dev/null | grep -c .), подсетей $(cat "$ST_CUSTOM.pfx" 2>/dev/null | grep -c .)" >&2
+	if [ "$id" = custom ]; then echo "   → «$name»: доменов $(grep -c . "$ST_CUSTOM.lst" 2>/dev/null), подсетей $(grep -c . "$ST_CUSTOM.pfx" 2>/dev/null)" >&2
 	else
 		[ -n "$(echo $sets)" ] && say="списки $(echo $sets | sed 's/ /, /g')"
 		[ -n "$(echo $pkd $pkp)" ] && say="$say${say:+ + }$(echo $pkd $pkp | sed 's/ /, /g')"
@@ -36350,8 +36443,17 @@ _st_dom_norm() {
 _st_srs_dump() {
 	local j="$2.json.$$"
 	if command -v steer >/dev/null 2>&1; then
-		steer srs-read "$1" --out "$2" --prefixes-out "$3" >/dev/null 2>&1 && return 0
-		steer srs-read "$1" --out "$2" --prefixes-out "$3" --meta-out "$2.meta.$$" >/dev/null 2>&1 && { rm -f "$2.meta.$$"; return 0; }
+		# Один вызов, а не «без meta, потом с meta». Набор бывает сужен по протоколу или
+		# портам, и тогда srs-read без --meta-out отказывает кодом 2 (srsread.c:
+		# «нужен --meta-out, иначе сужение потеряется, а подсети уедут в туннель
+		# целиком»). Первый вызов в такой сборке — гарантенный холостой запуск ядра;
+		# второй даёт тот же результат, что и первый на несуженном наборе. Meta-файл
+		# нужен только чтобы ядро не отказало: сужение всё равно некуда положить
+		# (обвязка proto/ports в спеку не пишет), поэтому он сразу удаляется.
+		if steer srs-read "$1" --out "$2" --prefixes-out "$3" --meta-out "$2.meta.$$" >/dev/null 2>&1; then
+			rm -f "$2.meta.$$"
+			return 0
+		fi
 		rm -f "$2.meta.$$"
 	fi
 	command -v sing-box >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1 || return 1
@@ -36888,14 +36990,24 @@ _st_nodes_kv() { local t; t="$(_st_nodes)" && cut -f1,5 "$t"; }
 _st_key_hidden() { [ -n "$1" ] && _st_nodes_kv | ZM_W="$1" awk -F'\t' '$2 == ENVIRON["ZM_W"]' | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | grep -q .; }
 
 _st_order_head() {
-	local t hid x all g gi="" of
+	local t hid x all g gi="" of kv
 	[ $# -gt 0 ] || set -- "$ST_SUB_ORDER"
-	[ "$(_st_pick)" = ping ] && [ -s "$1" ] && t="$(_st_nodes)" || return 0
+	[ "$(_st_pick)" = ping ] && [ -s "$1" ] && t="${_ST_OH_T:-$(_st_nodes)}" || return 0
 	all="$(grep -c . "$t")"
-	hid="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ' ')"
-	x="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_NOAUTO_MK" "$ST_SUB_NOAUTO" | tr '\n' ' ')"
+	kv="$(cut -f1,5 "$t" 2>/dev/null)"
+	if [ -n "${_ST_OH_HID_SET:-}" ] && [ "$t" = "${_ST_OH_T:-}" ]; then
+		hid="$_ST_OH_HID"
+	else
+		hid="$(printf '%s\n' "$kv" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ' ')"
+	fi
+	x="$(printf '%s\n' "$kv" | _zm_excl_hits "$ST_SUB_NOAUTO_MK" "$ST_SUB_NOAUTO" | tr '\n' ' ')"
+	[ -n "$kv" ] || { hid=""; x=""; }
 	[ "$(echo $hid $x | tr ' ' '\n' | grep . | sort -u | wc -l)" -lt "$all" ] && hid="$hid $x"
-	x="$(_st_stub_ids "$t" | tr '\n' ' ')"
+	if [ -n "${_ST_OH_STUB_SET:-}" ] && [ "$t" = "${_ST_OH_T:-}" ]; then
+		x="$_ST_OH_STUB"
+	else
+		x="$(_st_stub_ids "$t" | tr '\n' ' ')"
+	fi
 	[ "$(echo $hid $x | tr ' ' '\n' | grep . | sort -u | wc -l)" -lt "$all" ] && hid="$hid $x"
 	g="$(_st_grp_cur)"; [ -n "$g" ] && gi=" $(_st_grp_ids "$g" "$t" | tr '\n' ' ') "
 	of="$(printf '%s\t' "$@")"
@@ -37452,36 +37564,8 @@ _st_sub_via_err() {
 	else printf '%s' "VPN не поднят или маршрут занят"; fi
 }
 
-_st_sub_via_note() {
-	local line
-	[ -n "$1" ] || return 0
-	mkdir -p "$ST_VDIR" 2>/dev/null
-	line="$(printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/  */ /g; s/^ //; s/ $//')"
-	[ -n "$line" ] || return 0
-	{
-		printf '%s\n' "$(date +%s)"
-		printf '%s\n' "$line"
-	} > "$ST_SUB_VIA_ERR" 2>/dev/null
-	chmod 600 "$ST_SUB_VIA_ERR" 2>/dev/null
-	return 0
-}
-
 _st_sub_via_clear() { rm -f "$ST_SUB_VIA_ERR" 2>/dev/null; return 0; }
 
-_st_sub_via_why() {
-	local t r n
-	ST_VIA_WHY=""; ST_VIA_AGE=""
-	[ -s "$ST_SUB_VIA_ERR" ] || return 1
-	t="$(sed -n '1p' "$ST_SUB_VIA_ERR" 2>/dev/null)"
-	r="$(sed -n '2p' "$ST_SUB_VIA_ERR" 2>/dev/null)"
-	r="$(printf '%s' "$r" | tr -d '\r')"
-	case "$t" in ''|*[!0-9]*) return 1 ;; esac
-	[ -n "$r" ] || return 1
-	n=$(( $(date +%s) - t ))
-	[ "$n" -ge 0 ] || n=0
-	ST_VIA_WHY="$r"; ST_VIA_AGE="$n"
-	return 0
-}
 
 _st_sub_host_ips() {
 	local h="$1" srv o ips a res=""
@@ -37512,7 +37596,6 @@ _st_sub_route_clean() {
 	while ip rule del pref "$ST_SUB_RT_PREF" >/dev/null 2>&1; do :; done
 	ip route flush table "$ST_SUB_RT" >/dev/null 2>&1
 	ST_SUB_RESOLVE=""
-	ST_SUB_RT_ALL=""
 	return 0
 }
 
@@ -37562,7 +37645,6 @@ _st_sub_route_on() {
 	done
 	[ -w "/proc/sys/net/ipv4/conf/$d/rp_filter" ] && echo 2 > "/proc/sys/net/ipv4/conf/$d/rp_filter" 2>/dev/null
 	ST_SUB_RESOLVE="$rst"
-	ST_SUB_RT_ALL=1
 	return 0
 }
 
@@ -37572,27 +37654,6 @@ _st_sub_happ_prep() {
 	mkdir -p "$JOBS_DIR"; : > "$JOBS_DIR/jq.try"; _zm_pkg_add jq >/dev/null 2>&1
 }
 
-_st_sub_get_via() {
-	local c dv rc=1 u="$1"
-	ST_SUB_VPN_WHY=""; ST_SUB_RT_WHY=""
-	c="$(_zm_bin curl)" || { _st_sub_via_note "в системе нет curl — качать нечем"; echo "   · Через VPN подписку качать нечем (нет curl) — список не обновлён"; return 1; }
-	_st_sub_vpn_dev || { _st_sub_via_note "$(_st_sub_via_err)"; echo "   ! $(_st_sub_via_err) — подписку не обновили, остаётся прежний список"; return 1; }
-	dv="$ST_SUB_VPN_DEV"
-	_st_sub_route_on "$dv" "$u" || { _st_sub_via_note "$(_st_sub_via_err)"; echo "   ! Не удалось направить запрос подписки в VPN ($(_st_sub_via_err)) — список не обновлён"; return 1; }
-	echo "   · Подписку качаем через VPN ($dv, раздел ${ST_SEC:-main})"
-	if [ -f "$ST_SUB_URL.happ" ]; then
-		_st_sub_happ_prep
-		_st_sub_curl "$c" "$dv" "$@" happ && rc=0
-		[ "$rc" = 0 ] || echo "   · Как для Happ через VPN не вышло${STL_SUB_ERR:+ ($STL_SUB_ERR)} — пробуем обычным клиентом, тоже через VPN"
-	fi
-	if [ "$rc" != 0 ]; then _st_sub_curl "$c" "$dv" "$@" && rc=0; fi
-	_st_sub_route_off
-	if [ "$rc" != 0 ]; then
-		_st_sub_via_note "через VPN подписка не скачалась${STL_SUB_ERR:+ ($STL_SUB_ERR)}"
-		echo "   ! Через VPN подписка не скачалась${STL_SUB_ERR:+ ($STL_SUB_ERR)} — напрямую не качаем, прежний список остаётся"
-	fi
-	return $rc
-}
 
 _st_sub_get() {
 	local c
@@ -38335,7 +38396,7 @@ _st_nodes_json() {
 }
 
 steer_sub_status() {
-	local has=false kind="" url="" title="" ext=false vexit=warp node="" up="" down="" total="" expire="" list=null vpn=null mt=0 hidden="" t stubs="" grps="[]" grp="" nojq=false miss="" oh fh
+	local has=false kind="" url="" title="" ext=false vexit=warp node="" up="" down="" total="" expire="" list=null vpn=null mt=0 hidden="" t stubs="" grps="[]" grp="" nojq=false miss="" oh fh hid_sp st_sp
 	_st_vpn_ok && ext=true
 	vexit="$(_st_exit)"
 	if [ -s "$ST_SUB" ]; then
@@ -38351,8 +38412,12 @@ steer_sub_status() {
 		mt="$(date -r "$ST_SUB" +%s 2>/dev/null)"
 		if [ "$ext" = true ] && t="$(_st_nodes)"; then
 			list="$(_st_nodes_json "$t")"
-			hidden="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ',' | sed 's/,$//')"
-			stubs="$(_st_stub_ids "$t" | tr '\n' ',' | sed 's/,$//')"
+			hid_sp="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ' ')"
+			st_sp="$(_st_stub_ids "$t" | tr '\n' ' ')"
+			_ST_OH_HID="$hid_sp"; _ST_OH_HID_SET=1
+			_ST_OH_STUB="$st_sp"; _ST_OH_STUB_SET=1
+			hidden="$(printf '%s' "$hid_sp" | sed 's/ *$//; s/ /,/g')"
+			stubs="$(printf '%s' "$st_sp" | sed 's/ *$//; s/ /,/g')"
 			grps="$(_st_grps_json "$t")"
 			miss="$(_st_happ_miss "$t")"
 		fi
@@ -38362,6 +38427,7 @@ steer_sub_status() {
 		[ -f "$ST_SUB_GRPS.nojq" ] && ! command -v jq >/dev/null 2>&1 && nojq=true
 	fi
 	_st_use_vpn && _st_owns "steer-spec" && vpn="$(_st_vpn_json)"
+	[ -n "${t:-}" ] && _ST_OH_T="$t"
 	oh="$(_st_heads)"; fh="${oh#*	}"; oh="${oh%%	*}"; fh="${fh%%	*}"
 	printf '{"ext":%s,"has":%s,"kind":"%s","url":"%s","title":"%s","exit":"%s","auto":"%s","node":"%s","quota":{"up":"%s","down":"%s","total":"%s","expire":"%s"},"updated":%s,"list":%s,"vpn":%s,"hidden":[%s],"exclude":"%s","hide_names":[%s],"noauto_mk":"%s","noauto_names":[%s],"fell":"%s","pick":"%s","pick_iv":%s,"pick_tol":%s,"ping_at":%s,"ping":{%s},"order_head":"%s","fast_head":"%s","lat_mode":"%s","ping_blk":[%s],"ping_tcp":[%s],"home":"%s","node_pol":"%s"}\n' \
 		"$ext" "$has" "$kind" "$(esc "$url")" "$(esc "$title")" "$vexit" "$(_st_sub_auto_get)" "$(esc "$node")" \
@@ -38421,18 +38487,22 @@ _st_tcp_one() {
 }
 
 steer_sub_tcp() {
-	local t dir list="" i p f hp retry="" out="" sep="" ms ov
+	local t dir list="" i p f hp retry="" out="" sep="" ms ov ids="" pr=""
 	_zm_has curl || { echo '{"error":"на роутере нет curl"}'; return 1; }
 	[ -s "$ST_SUB" ] && _st_vpn_ok && t="$(_st_nodes)" || { echo '{"error":"подписки нет"}'; return 1; }
 	_st_hp_build
 	ov="$(_st_over_dev)"
 	dir="$ST_RUN/tcp.$$"; mkdir -p "$dir"
-	for i in $(printf '%s' "$1" | tr ',' ' '); do
+	ids="$(printf '%s' "$1" | tr ',' ' ')"
+	printf '%s\n' $ids > "$dir/ids"
+	awk -F'\t' 'NR == FNR { w[$1] = 1; next } ($1 in w) { print $1 "\t" $2 "\t" $4 }' "$dir/ids" "$t" > "$dir/tbl" 2>/dev/null
+	for i in $ids; do
 		case "$i" in ''|*[!0-9]*) continue ;; esac
-		set -- $(awk -F'\t' -v g="$i" '$1 == g { print $2, $4; exit }' "$t")
-		p="$(_stl_mod_of "$1")"; f="$2"
+		pr=""; f=""
+		while IFS='	' read -r g pr f; do [ "$g" = "$i" ] && break; pr=""; f=""; done < "$dir/tbl"
+		p="$(_stl_mod_of "$pr")"
 		hp=""
-		[ -n "$1" ] && [ "$p" != hysteria2 ] && hp="$(awk -F'\t' -v m="$p" -v n="$f" '$1 == m && $2 == n { print $3, $4; exit }' "$ST_SUB_NODES.hp" 2>/dev/null)"
+		[ -n "$pr" ] && [ "$p" != hysteria2 ] && hp="$(awk -F'\t' -v m="$p" -v n="$f" '$1 == m && $2 == n { print $3, $4; exit }' "$ST_SUB_NODES.hp" 2>/dev/null)"
 		if [ -z "$hp" ]; then echo udp > "$dir/$i.k"; list="$list $i"; continue; fi
 		echo "$hp" > "$dir/$i.k"
 		_st_tcp_one "${hp% *}" "${hp#* }" 3 "$dir/$i" "$ov" &
@@ -38811,7 +38881,19 @@ _st_ping_sort() {
 		END {
 			c = 0
 			for (i = 1; i <= NR; i++) if (m[i] > 0) a[++c] = i
-			for (i = 2; i <= c; i++) { x = a[i]; j = i - 1; while (j > 0 && m[a[j]] > m[x]) { a[j + 1] = a[j]; j-- } a[j + 1] = x }
+			for (w = 1; w < c; w *= 2) {
+				for (lo = 1; lo <= c; lo += 2 * w) {
+					mid = lo + w - 1; if (mid > c) mid = c
+					hi = lo + 2 * w - 1; if (hi > c) hi = c
+					i = lo; j = mid + 1; k = 0
+					while (i <= mid && j <= hi) {
+						if (m[a[j]] < m[a[i]]) { t[++k] = a[j]; j++ } else { t[++k] = a[i]; i++ }
+					}
+					while (i <= mid) t[++k] = a[i++]
+					while (j <= hi) t[++k] = a[j++]
+					for (x = 1; x <= k; x++) a[lo + x - 1] = t[x]
+				}
+			}
 			cur = ENVIRON["ZM_CUR"]; h = 0
 			if (c && cur != "") for (i = 1; i <= c; i++) if (n[a[i]] == cur && m[a[i]] <= m[a[1]] + tol) { h = a[i]; break }
 			if (h) print n[h]
@@ -42742,7 +42824,7 @@ _ab_ip_load() {
 		echo "	chain input_bad { type filter hook input priority filter - 5; policy accept; ip saddr @keep4 return; ip saddr @bad4 counter drop; }"
 		echo "	chain output_bad { type filter hook output priority filter - 5; policy accept; ip daddr @keep4 return; ip daddr @bad4 counter drop; }"
 		echo "}"
-		cat $src | awk '!s[$0]++' | awk -v t="$AB_IP_NFT" '{ b = b (n++ ? ", " : "") $0 } n == 2000 { print "add element inet " t " bad4 { " b " }"; b = ""; n = 0 } END { if (n) print "add element inet " t " bad4 { " b " }" }'
+		awk '!s[$0]++' "$src" | awk -v t="$AB_IP_NFT" '{ b = b (n++ ? ", " : "") $0 } n == 2000 { print "add element inet " t " bad4 { " b " }"; b = ""; n = 0 } END { if (n) print "add element inet " t " bad4 { " b " }" }'
 	} > "$f"
 	if nft -f "$f" >/dev/null 2>"$f.err"; then
 		rm -f "$f" "$f.err"
@@ -47334,456 +47416,397 @@ cat > '/opt/zapret-manager-luci/rpcd-plugin.zm-new' << 'ZM_INSTALLER_EOF'
 
 BACKEND="/opt/zapret-manager-luci/backend.sh"
 
-# --- Сериализация изменяющих операций ---------------------------------------
-# Две одновременные записи конфига (двойной клик, две вкладки, два человека)
-# раньше могли затереть друг друга: каждая читала исходное состояние и писала
-# своё. Лок держим здесь, в единственной входной точке rpcd: плагин — отдельный
-# процесс на запрос, поэтому состояние блокировки умирает вместе с ним, и
-# мёртвый владелец распознаётся по pid и по возрасту каталога.
-ZM_RUN="/tmp/zapret-manager-luci"
-ZM_LOCK="$ZM_RUN/lock/apply.d"
-ZM_LOCK_OWN=""
-ZM_LOCK_PID=""
-
-# Методы только на чтение: блокировка им не нужна, иначе опрос статуса
-# вставал бы в очередь за долгой операцией.
-_zm_ro() {
-	case "$1" in
-		'' | multi | status | system_info | health | versions | zm_update_status) return 0 ;;
-		lan_ip | bytetube_installed | job_status | log_tail | events | jobs_list) return 0 ;;
-		*_status | *_get | *_installed | strategy_list_* | mixomo_proxies) return 0 ;;
-	esac
-	return 1
-}
-
-# Управляющие операции: отмена задачи и снятие блокировок. Лок им не нужен и,
-# главное, вреден: отменить зависшую задачу надо уметь именно тогда, когда она
-# держит лок. jobs_cancel внутри снимает пакетный лок, без этого установка,
-# прерванная по питанию, оставила бы opkg заблокированным навсегда.
-_zm_ctl() {
-	case "$1" in
-		jobs_cancel | reboot_hint_clear) return 0 ;;
-	esac
-	return 1
-}
-
-_zm_lock_drop() {
-	[ -n "$ZM_LOCK_OWN" ] || return 0
-	# Снимаем только СВОЙ лок. Без этой проверки родитель, выходя, снёс бы лок
-	# фоновой задачи, которую сам же и породил: задача осталась бы без защиты.
-	if [ "$(cat "$ZM_LOCK/pid" 2>/dev/null)" = "${ZM_LOCK_PID:-$$}" ]; then
-		rm -rf "$ZM_LOCK" 2>/dev/null
-	fi
-	ZM_LOCK_OWN=""
-	return 0
-}
-
-# _zm_lock_take <метод> -> 0 взяли, 1 занято дольше ожидания.
-# Ждём по ЧАСАМ, а не по числу итераций: busybox на части сборок не понимает
-# дробный sleep, и тогда «40 итераций» превращаются из 8 секунд в 40.
-_zm_lock_take() {
-	local method="$1" mypid="${2:-$$}" i=0 pid now deadline t0
-	mkdir -p "$ZM_RUN/lock" 2>/dev/null || return 0
-	t0="$(date +%s 2>/dev/null)"
-	case "$t0" in '' | *[!0-9]*) t0="" ;; esac
-	deadline=$(( ${t0:-0} + 8 ))
-	while :; do
-		if mkdir "$ZM_LOCK" 2>/dev/null; then
-			ZM_LOCK_OWN=1
-			ZM_LOCK_PID="$mypid"
-			trap '_zm_lock_drop' EXIT
-			printf '%s\n' "$mypid" > "$ZM_LOCK/pid" 2>/dev/null
-			printf '%s\n' "${t0:-0}" > "$ZM_LOCK/at" 2>/dev/null
-			printf '%s\n' "$method" > "$ZM_LOCK/method" 2>/dev/null
-			return 0
-		fi
-		pid="$(cat "$ZM_LOCK/pid" 2>/dev/null)"
-		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-			# Владелец жив. Не отбираем никогда, сколько бы он ни работал:
-			# долгая установка законно держит лок минутами.
-			:
-		elif [ -n "$pid" ]; then
-			rm -rf "$ZM_LOCK" 2>/dev/null
-			continue
-		elif [ -n "$(find "$ZM_LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
-			# Каталог без pid и старый: владелец умер между mkdir и записью pid.
-			rm -rf "$ZM_LOCK" 2>/dev/null
-			continue
-		fi
-		# Свежий каталог без pid — владелец вот-вот запишет pid, ждём.
-		i=$((i + 1))
-		[ "$i" -ge 300 ] && return 1
-		if [ -n "$t0" ]; then
-			now="$(date +%s 2>/dev/null)"
-			case "$now" in '' | *[!0-9]*) now="" ;; esac
-			if [ -n "$now" ] && [ "$now" -ge "$deadline" ]; then
-				return 1
-			fi
-		fi
-		sleep 0.2 2>/dev/null || sleep 1
-	done
-	return 1
-}
-
 list_methods() {
 	json_init
-	json_add_object "adblock_action"; json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
-	json_add_object "autoupd"; json_add_string "action" "string"; json_close_object
-	json_add_object "awg_action"; json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
-	json_add_object "backup_action"; json_add_string "action" "string"; json_add_string "value" "string"; json_close_object
-	json_add_object "backup_down"; json_add_string "id" "string"; json_add_string "off" "string"; json_close_object
-	json_add_object "backup_up"; json_add_string "part" "string"; json_add_string "data" "string"; json_close_object
-	json_add_object "bytetube_action"; json_add_string "action" "string"; json_close_object
-	json_add_object "discord_set_dv"; json_add_string "num" "string"; json_close_object
-	json_add_object "discord_set_fake"; json_add_string "file" "string"; json_close_object
-	json_add_object "dns_net_set"; json_add_string "value" "string"; json_close_object
-	json_add_object "doh_bootstrap_set"; json_add_string "value" "string"; json_close_object
-	json_add_object "doh_failover_set"; json_add_string "value" "string"; json_close_object
-	json_add_object "doh_force_set"; json_add_string "mode" "string"; json_close_object
-	json_add_object "doh_install"; json_close_object
-	json_add_object "doh_own_set"; json_add_string "value" "string"; json_close_object
-	json_add_object "doh_power"; json_add_string "mode" "string"; json_close_object
-	json_add_object "doh_remove"; json_close_object
-	json_add_object "doh_set"; json_add_string "provider" "string"; json_close_object
-	json_add_object "events_clear"; json_close_object
-	json_add_object "exclusions_set"; json_add_string "ips" "string"; json_close_object
-	json_add_object "forkop_action"; json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
-	json_add_object "forkop_config_set"; json_add_string "content" "string"; json_close_object
-	json_add_object "fs2_default"; json_close_object
-	json_add_object "fs2_replace"; json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_add_string "ytws" "string"; json_add_string "ulist" "string"; json_close_object
-	json_add_object "fs2_ulist"; json_add_string "on" "string"; json_close_object
-	json_add_object "game_set"; json_add_string "choice" "string"; json_close_object
-	json_add_object "game_set_fake"; json_add_string "file" "string"; json_close_object
-	json_add_object "game_toggle_xtreme"; json_close_object
-	json_add_object "gh_proxy"; json_add_string "action" "string"; json_add_string "value" "string"; json_close_object
-	json_add_object "hosts_auto"; json_add_string "mode" "string"; json_close_object
-	json_add_object "hosts_file_set"; json_add_string "content" "string"; json_close_object
-	json_add_object "hosts_replace_geohide"; json_add_string "region" "string"; json_close_object
-	json_add_object "hosts_reset"; json_close_object
-	json_add_object "hosts_toggle"; json_add_string "block" "string"; json_close_object
-	json_add_object "jobs_cancel"; json_add_string "job" "string"; json_close_object
-	json_add_object "mirror_set"; json_add_string "id" "string"; json_close_object
-	json_add_object "mixomo_action"; json_add_string "action" "string"; json_close_object
-	json_add_object "mixomo_autorestart_set"; json_add_string "mode" "string"; json_add_string "value" "string"; json_close_object
-	json_add_object "mixomo_config_set"; json_add_string "content" "string"; json_close_object
-	json_add_object "mixomo_filter_set"; json_add_string "value" "string"; json_close_object
-	json_add_object "mixomo_magitrickle_list_set"; json_add_string "id" "string"; json_close_object
-	json_add_object "mixomo_subscription_set"; json_add_string "url" "string"; json_close_object
-	json_add_object "mixomo_ui_action"; json_add_string "which" "string"; json_close_object
-	json_add_object "mixomo_warp_action"; json_add_string "endpoint_mode" "string"; json_close_object
-	json_add_object "mixomo_warp_config_set"; json_add_string "content" "string"; json_close_object
-	json_add_object "mixomo_warp_integrate_action"; json_close_object
-	json_add_object "monitor_action"; json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
-	json_add_object "nfqws_opt_set"; json_add_string "content" "string"; json_close_object
-	json_add_object "owrt_set"; json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
-	json_add_object "purge_run"; json_add_string "value" "string"; json_close_object
-	json_add_object "reboot_hint_clear"; json_close_object
-	json_add_object "steer_action"; json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
-	json_add_object "strategy_set_flowseal"; json_add_string "name" "string"; json_close_object
-	json_add_object "strategy_set_v"; json_add_string "version" "string"; json_close_object
-	json_add_object "strategy_set_youtube"; json_add_string "name" "string"; json_close_object
-	json_add_object "sysinfo_run"; json_close_object
-	json_add_object "system_check_connectivity"; json_close_object
-	json_add_object "system_reboot"; json_close_object
-	json_add_object "system_time_set"; json_add_string "value" "string"; json_close_object
-	json_add_object "system_toggle_flow_offloading_fix"; json_add_string "mode" "string"; json_close_object
-	json_add_object "system_toggle_ipv6"; json_add_string "mode" "string"; json_close_object
-	json_add_object "system_toggle_quic"; json_add_string "mode" "string"; json_close_object
-	json_add_object "system_toggle_steer_offload_fix"; json_add_string "mode" "string"; json_close_object
-	json_add_object "system_uninstall_panel"; json_add_string "mode" "string"; json_close_object
-	json_add_object "term_action"; json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
-	json_add_object "terms_accept"; json_close_object
-	json_add_object "test_action"; json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
-	json_add_object "tg_action"; json_add_string "variant" "string"; json_add_string "action" "string"; json_close_object
-	json_add_object "tg_restart_all"; json_close_object
-	json_add_object "tgws_action"; json_add_string "action" "string"; json_close_object
-	json_add_object "tsc_action"; json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
-	json_add_object "ui_flag_set"; json_add_string "name" "string"; json_close_object
-	json_add_object "ui_look_set"; json_add_string "look" "string"; json_close_object
-	json_add_object "ui_nav_set"; json_add_string "ids" "string"; json_close_object
-	json_add_object "ui_radio_set"; json_add_string "mode" "string"; json_close_object
-	json_add_object "ui_theme_set"; json_add_string "theme" "string"; json_close_object
-	json_add_object "upload_part"; json_add_string "content" "string"; json_add_string "part" "string"; json_close_object
-	json_add_object "versions_mode"; json_add_string "mode" "string"; json_close_object
-	json_add_object "watch_set"; json_add_string "value" "string"; json_close_object
-	json_add_object "webui"; json_add_string "action" "string"; json_add_string "value" "string"; json_close_object
-	json_add_object "ws_toggle"; json_add_string "on" "string"; json_close_object
-	json_add_object "youtube_quic_set"; json_add_string "mode" "string"; json_close_object
-	json_add_object "z2_blob_check"; json_close_object
-	json_add_object "z2_blob_set"; json_add_string "content" "string"; json_close_object
-	json_add_object "z2_conf_restore"; json_close_object
-	json_add_object "z2_conf_set"; json_add_string "content" "string"; json_close_object
-	json_add_object "z2_strat_block_set"; json_add_string "name" "string"; json_add_string "content" "string"; json_close_object
-	json_add_object "z2_strat_set"; json_add_string "content" "string"; json_close_object
-	json_add_object "zapret2_action"; json_add_string "action" "string"; json_close_object
-	json_add_object "zapret_action"; json_add_string "action" "string"; json_close_object
-	json_add_object "zapret_list_restore"; json_add_string "id" "string"; json_close_object
-	json_add_object "zapret_list_set"; json_add_string "id" "string"; json_add_string "content" "string"; json_close_object
-	json_add_object "zapret_opt_set"; json_add_string "opt" "string"; json_close_object
-	json_add_object "zapret_pending"; json_add_string "action" "string"; json_close_object
-	json_add_object "zapret_ports_set"; json_add_string "mode" "string"; json_add_string "tcp" "string"; json_add_string "udp" "string"; json_close_object
-	json_add_object "zm_alloff"; json_add_string "value" "string"; json_close_object
-	json_add_object "zm_autoclean"; json_add_string "mode" "string"; json_close_object
-	json_add_object "zm_changelog_seen"; json_close_object
-	json_add_object "zm_cleanup"; json_close_object
-	json_add_object "zm_pages"; json_add_string "action" "string"; json_add_string "value" "string"; json_close_object
-	json_add_object "zm_uiram"; json_add_string "value" "string"; json_close_object
-	json_add_object "zm_update_action"; json_close_object
-	json_add_object "zram_action"; json_add_string "action" "string"; json_close_object
-	json_add_object "zsec2_action"; json_add_string "action" "string"; json_add_string "value" "string"; json_close_object
-	json_add_object "adblock_status"; json_close_object
-	json_add_object "awg_status"; json_close_object
-	json_add_object "backup_list"; json_close_object
-	json_add_object "bytetube_installed"; json_close_object
-	json_add_object "discord_status"; json_close_object
-	json_add_object "doh_boot_check"; json_close_object
-	json_add_object "doh_check"; json_close_object
-	json_add_object "doh_probe"; json_add_string "provider" "string"; json_close_object
-	json_add_object "doh_status"; json_close_object
-	json_add_object "events"; json_add_string "limit" "string"; json_close_object
-	json_add_object "exclusions_status"; json_close_object
-	json_add_object "forkop_config_get"; json_close_object
-	json_add_object "forkop_status"; json_close_object
-	json_add_object "fs2_bins"; json_close_object
-	json_add_object "fs2_check"; json_close_object
-	json_add_object "fs2_job"; json_close_object
-	json_add_object "fs2_list"; json_close_object
-	json_add_object "fs2_preview"; json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_add_string "ytws" "string"; json_close_object
-	json_add_object "game_status"; json_close_object
-	json_add_object "health"; json_close_object
-	json_add_object "hosts_file_get"; json_close_object
-	json_add_object "hosts_status"; json_close_object
-	json_add_object "job_status"; json_add_string "job" "string"; json_close_object
-	json_add_object "log_tail"; json_add_string "job" "string"; json_close_object
-	json_add_object "mirror_status"; json_close_object
-	json_add_object "mixomo_config_get"; json_close_object
-	json_add_object "mixomo_proxies"; json_close_object
-	json_add_object "mixomo_status"; json_close_object
-	json_add_object "mixomo_warp_status"; json_close_object
-	json_add_object "monitor"; json_close_object
-	json_add_object "monitor_procs"; json_close_object
-	json_add_object "multi"; json_add_string "calls" "string"; json_close_object
-	json_add_object "nfqws_opt_get"; json_close_object
-	json_add_object "owrt_status"; json_close_object
-	json_add_object "purge_scan"; json_close_object
-	json_add_object "status"; json_close_object
-	json_add_object "steer_status"; json_close_object
+	json_add_object "status";                 json_close_object
+	json_add_object "system_info";            json_close_object
+	json_add_object "multi";                  json_add_string "calls" "string"; json_close_object
+	json_add_object "job_status";             json_add_string "job" "string"; json_close_object
+	json_add_object "log_tail";               json_add_string "job" "string"; json_close_object
+	json_add_object "zapret_action";          json_add_string "action" "string"; json_close_object
+	json_add_object "zapret2_action";         json_add_string "action" "string"; json_close_object
+	json_add_object "strategy_list_v";        json_close_object
+	json_add_object "strategy_set_v";         json_add_string "version" "string"; json_close_object
 	json_add_object "strategy_list_flowseal"; json_add_string "action" "string"; json_close_object
-	json_add_object "strategy_list_v"; json_close_object
-	json_add_object "strategy_list_youtube"; json_add_string "action" "string"; json_close_object
-	json_add_object "sysinfo_get"; json_close_object
-	json_add_object "system_info"; json_close_object
-	json_add_object "system_status"; json_close_object
-	json_add_object "term_status"; json_close_object
-	json_add_object "terms_get"; json_close_object
-	json_add_object "test_results"; json_add_string "mode" "string"; json_close_object
-	json_add_object "test_status"; json_close_object
-	json_add_object "tg_status"; json_close_object
-	json_add_object "tgws_status"; json_close_object
-	json_add_object "tsc_status"; json_close_object
-	json_add_object "ui_flags_get"; json_close_object
-	json_add_object "ui_net_get"; json_add_string "dev" "string"; json_close_object
-	json_add_object "ui_radio_get"; json_close_object
-	json_add_object "ui_radio_now"; json_add_string "mode" "string"; json_close_object
-	json_add_object "versions"; json_add_string "action" "string"; json_close_object
-	json_add_object "watch_status"; json_close_object
-	json_add_object "z2_blob_check_result"; json_close_object
-	json_add_object "z2_blob_get"; json_close_object
-	json_add_object "z2_conf_get"; json_close_object
-	json_add_object "z2_strat_block_get"; json_add_string "name" "string"; json_close_object
-	json_add_object "z2_strat_get"; json_close_object
-	json_add_object "zapret_list_get"; json_add_string "id" "string"; json_close_object
-	json_add_object "zapret_lists_status"; json_close_object
-	json_add_object "zapret_ports_get"; json_close_object
-	json_add_object "zm_changelog"; json_add_string "mode" "string"; json_close_object
-	json_add_object "zm_stats_geo"; json_close_object
-	json_add_object "zm_stats_get"; json_close_object
-	json_add_object "zm_update_status"; json_close_object
-	json_add_object "zram_status"; json_close_object
+	json_add_object "strategy_set_flowseal";  json_add_string "name" "string"; json_close_object
+	json_add_object "strategy_list_youtube";  json_add_string "action" "string"; json_close_object
+	json_add_object "strategy_set_youtube";   json_add_string "name" "string"; json_close_object
+	json_add_object "youtube_quic_set";       json_add_string "mode" "string"; json_close_object
+	json_add_object "discord_status";         json_close_object
+	json_add_object "discord_set_dv";         json_add_string "num" "string"; json_close_object
+	json_add_object "discord_set_fake";       json_add_string "file" "string"; json_close_object
+	json_add_object "game_status";            json_close_object
+	json_add_object "game_set";               json_add_string "choice" "string"; json_close_object
+	json_add_object "game_set_fake";          json_add_string "file" "string"; json_close_object
+	json_add_object "game_toggle_xtreme";     json_close_object
+	json_add_object "system_status";               json_close_object
+	json_add_object "system_check_connectivity";   json_close_object
+	json_add_object "system_toggle_quic"; json_add_string "mode" "string"; json_close_object
+	json_add_object "system_toggle_ipv6"; json_add_string "mode" "string"; json_close_object
+	json_add_object "system_toggle_flow_offloading_fix"; json_add_string "mode" "string"; json_close_object
+	json_add_object "system_toggle_steer_offload_fix"; json_add_string "mode" "string"; json_close_object
+	json_add_object "system_uninstall_panel";      json_add_string "mode" "string"; json_close_object
+	json_add_object "purge_scan";                  json_close_object
+	json_add_object "purge_run";                   json_add_string "value" "string"; json_close_object
+	json_add_object "backup_list";                 json_close_object
+	json_add_object "backup_action";               json_add_string "action" "string"; json_add_string "value" "string"; json_close_object
+	json_add_object "backup_up";                   json_add_string "part" "string"; json_add_string "data" "string"; json_close_object
+	json_add_object "backup_down";                 json_add_string "id" "string"; json_add_string "off" "string"; json_close_object
+	json_add_object "zm_cleanup";                  json_close_object
+	json_add_object "zm_autoclean";                json_add_string "mode" "string"; json_close_object
+	json_add_object "gh_proxy";                    json_add_string "action" "string"; json_add_string "value" "string"; json_close_object
+	json_add_object "webui";                       json_add_string "action" "string"; json_add_string "value" "string"; json_close_object
+	json_add_object "sysinfo_run";                 json_close_object
+	json_add_object "sysinfo_get";                 json_close_object
+	json_add_object "mirror_status";               json_close_object
+	json_add_object "mirror_set";                  json_add_string "id" "string"; json_close_object
+	json_add_object "exclusions_status";           json_close_object
+	json_add_object "exclusions_set";              json_add_string "ips" "string"; json_close_object
+	json_add_object "zapret_pending";              json_add_string "action" "string"; json_close_object
+	json_add_object "nfqws_opt_get";               json_close_object
+	json_add_object "zapret_lists_status";         json_close_object
+	json_add_object "zapret_list_get";             json_add_string "id" "string"; json_close_object
+	json_add_object "zapret_list_set";             json_add_string "id" "string"; json_add_string "content" "string"; json_close_object
+	json_add_object "zapret_list_restore";         json_add_string "id" "string"; json_close_object
+	json_add_object "nfqws_opt_set";               json_add_string "content" "string"; json_close_object
+	json_add_object "z2_conf_get";                   json_close_object
+	json_add_object "z2_conf_set";                   json_add_string "content" "string"; json_close_object
+	json_add_object "z2_conf_restore";               json_close_object
+	json_add_object "z2_strat_get";                   json_close_object
+	json_add_object "z2_blob_get";                   json_close_object
+	json_add_object "z2_blob_check";                 json_close_object
+	json_add_object "z2_blob_check_result";          json_close_object
+	json_add_object "z2_strat_set";                   json_add_string "content" "string"; json_close_object
+	json_add_object "z2_strat_block_get";           json_add_string "name" "string"; json_close_object
+	json_add_object "z2_strat_block_set";           json_add_string "name" "string"; json_add_string "content" "string"; json_close_object
+	json_add_object "z2_blob_set";                   json_add_string "content" "string"; json_close_object
+	json_add_object "fs2_list";                     json_close_object
+	json_add_object "fs2_preview";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_add_string "ytws" "string"; json_close_object
+	json_add_object "fs2_replace";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_add_string "ytws" "string"; json_add_string "ulist" "string"; json_close_object
+	json_add_object "fs2_ulist";                    json_add_string "on" "string"; json_close_object
+	json_add_object "fs2_default";                  json_close_object
+	json_add_object "ws_toggle";                    json_add_string "on" "string"; json_close_object
+	json_add_object "fs2_bins";                     json_close_object
+	json_add_object "fs2_job";                      json_close_object
+	json_add_object "fs2_check";                    json_close_object
+	json_add_object "tg_status";                   json_close_object
+	json_add_object "tg_action";                   json_add_string "variant" "string"; json_add_string "action" "string"; json_close_object
+	json_add_object "tg_restart_all";              json_close_object
+	json_add_object "tgws_status";                 json_close_object
+	json_add_object "tgws_action";                 json_add_string "action" "string"; json_close_object
+	json_add_object "hosts_status";           json_close_object
+	json_add_object "hosts_toggle";           json_add_string "block" "string"; json_close_object
+	json_add_object "hosts_replace_geohide";  json_add_string "region" "string"; json_close_object
+	json_add_object "hosts_auto";             json_add_string "mode" "string"; json_close_object
+	json_add_object "hosts_reset";            json_close_object
+	json_add_object "hosts_file_get";         json_close_object
+	json_add_object "hosts_file_set";         json_add_string "content" "string"; json_close_object
+	json_add_object "upload_part";            json_add_string "content" "string"; json_add_string "part" "string"; json_close_object
+	json_add_object "doh_status";             json_close_object
+	json_add_object "doh_check";              json_close_object
+	json_add_object "doh_boot_check";         json_close_object
+	json_add_object "doh_probe";              json_add_string "provider" "string"; json_close_object
+	json_add_object "doh_install";            json_close_object
+	json_add_object "doh_remove";             json_close_object
+	json_add_object "doh_set";                json_add_string "provider" "string"; json_close_object
+	json_add_object "doh_bootstrap_set";      json_add_string "value" "string"; json_close_object
+	json_add_object "doh_force_set";          json_add_string "mode" "string"; json_close_object
+	json_add_object "doh_failover_set";       json_add_string "value" "string"; json_close_object
+	json_add_object "doh_power";              json_add_string "mode" "string"; json_close_object
+	json_add_object "doh_own_set";            json_add_string "value" "string"; json_close_object
+	json_add_object "dns_net_set";            json_add_string "value" "string"; json_close_object
+	json_add_object "test_status";             json_close_object
+	json_add_object "test_action";             json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
+	json_add_object "zapret_opt_set";          json_add_string "opt" "string"; json_close_object
+	json_add_object "zapret_ports_get";        json_close_object
+	json_add_object "zapret_ports_set";        json_add_string "mode" "string"; json_add_string "tcp" "string"; json_add_string "udp" "string"; json_close_object
+	json_add_object "system_time_set";         json_add_string "value" "string"; json_close_object
+	json_add_object "test_results";            json_add_string "mode" "string"; json_close_object
+	json_add_object "zm_update_status";        json_close_object
+	json_add_object "zm_update_action";        json_close_object
+	json_add_object "zm_changelog";            json_add_string "mode" "string"; json_close_object
+	json_add_object "zm_stats_get";            json_close_object
+	json_add_object "zm_stats_geo";            json_close_object
+	json_add_object "zm_changelog_seen";       json_close_object
+	json_add_object "mixomo_status";           json_close_object
+	json_add_object "mixomo_action";           json_add_string "action" "string"; json_close_object
+	json_add_object "mixomo_config_get";       json_close_object
+	json_add_object "mixomo_config_set";       json_add_string "content" "string"; json_close_object
+	json_add_object "mixomo_subscription_set"; json_add_string "url" "string"; json_close_object
+	json_add_object "mixomo_filter_set";       json_add_string "value" "string"; json_close_object
+	json_add_object "mixomo_proxies";          json_close_object
+	json_add_object "mixomo_magitrickle_list_set"; json_add_string "id" "string"; json_close_object
+	json_add_object "mixomo_autorestart_set";  json_add_string "mode" "string"; json_add_string "value" "string"; json_close_object
+	json_add_object "mixomo_ui_action";        json_add_string "which" "string"; json_close_object
+	json_add_object "mixomo_warp_status";      json_close_object
+	json_add_object "mixomo_warp_action";      json_add_string "endpoint_mode" "string"; json_close_object
+	json_add_object "mixomo_warp_integrate_action"; json_close_object
+	json_add_object "mixomo_warp_config_set"; json_add_string "content" "string"; json_close_object
+	json_add_object "bytetube_installed";     json_close_object
+	json_add_object "health";                 json_close_object
+	json_add_object "system_reboot";          json_close_object
+	json_add_object "reboot_hint_clear";      json_close_object
+	json_add_object "versions";               json_add_string "action" "string"; json_close_object
+	json_add_object "versions_mode";          json_add_string "mode" "string"; json_close_object
+	json_add_object "awg_status";             json_close_object
+	json_add_object "awg_action";             json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
+	json_add_object "term_status";            json_close_object
+	json_add_object "term_action";            json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
+	json_add_object "tsc_status";             json_close_object
+	json_add_object "tsc_action";             json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
+	json_add_object "adblock_status";         json_close_object
+	json_add_object "adblock_action";         json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
+	json_add_object "steer_status";           json_close_object
+	json_add_object "steer_action";           json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
+	json_add_object "bytetube_action";        json_add_string "action" "string"; json_close_object
+	json_add_object "forkop_status";          json_close_object
+	json_add_object "forkop_config_get";      json_close_object
+	json_add_object "forkop_config_set";      json_add_string "content" "string"; json_close_object
+	json_add_object "forkop_action";          json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
+	json_add_object "jobs_cancel";            json_add_string "job" "string"; json_close_object
+	json_add_object "ui_theme_set";           json_add_string "theme" "string"; json_close_object
+	json_add_object "ui_look_set";            json_add_string "look" "string"; json_close_object
+	json_add_object "ui_nav_set";             json_add_string "ids" "string"; json_close_object
+	json_add_object "zm_pages";               json_add_string "action" "string"; json_add_string "value" "string"; json_close_object
+	json_add_object "ui_flags_get";           json_close_object
+	json_add_object "terms_get";              json_close_object
+	json_add_object "terms_accept";           json_close_object
+	json_add_object "ui_flag_set";            json_add_string "name" "string"; json_close_object
+	json_add_object "ui_radio_get";           json_close_object
+	json_add_object "ui_radio_set";           json_add_string "mode" "string"; json_close_object
+	json_add_object "ui_radio_now";           json_add_string "mode" "string"; json_close_object
+	json_add_object "monitor";                json_close_object
+	json_add_object "ui_net_get";             json_add_string "dev" "string"; json_close_object
+	json_add_object "monitor_procs";          json_close_object
+	json_add_object "monitor_action";         json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
+	json_add_object "watch_status";           json_close_object
+	json_add_object "watch_set";              json_add_string "value" "string"; json_close_object
+	json_add_object "zm_alloff";              json_add_string "value" "string"; json_close_object
+	json_add_object "zm_uiram";               json_add_string "value" "string"; json_close_object
+	json_add_object "zsec2_action"; json_add_string "action" "string"; json_add_string "value" "string"; json_close_object
 	json_add_object "zsec2_status"; json_close_object
+	json_add_object "autoupd";                json_add_string "action" "string"; json_close_object
+	json_add_object "events";                 json_add_string "limit" "string"; json_close_object
+	json_add_object "events_clear";           json_close_object
+	json_add_object "zram_status";            json_close_object
+	json_add_object "owrt_status";            json_close_object
+	json_add_object "owrt_set";               json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
+	json_add_object "zram_action";            json_add_string "action" "string"; json_close_object
 	json_dump
 }
 
+ZM_BK_DIR="/opt/zapret-manager-luci/backups"
+ZM_BK_UP="/tmp/zapret-manager-luci/bk.upload"
+ZM_BK_UC="/opt/zapret-manager-luci/b64.uc"
+zm_bk_up() {
+	mkdir -p /tmp/zapret-manager-luci
+	case "$1" in
+		first) : > "$ZM_BK_UP" ;;
+		next) [ -f "$ZM_BK_UP" ] || { echo '{"error":"загрузка прервалась — выберите файл ещё раз"}'; return; } ;;
+		*) echo '{"error":"неверная часть файла"}'; return ;;
+	esac
+	case "$2" in *[!A-Za-z0-9+/=]*) rm -f "$ZM_BK_UP"; echo '{"error":"файл передался с ошибками — выберите его ещё раз"}'; return ;; esac
+	printf '%s' "$2" >> "$ZM_BK_UP"
+	[ "$(wc -c < "$ZM_BK_UP")" -gt 33554432 ] && { rm -f "$ZM_BK_UP"; echo '{"error":"файл слишком большой"}'; return; }
+	echo '{"ok":true}'
+}
+zm_bk_down() {
+	local f="$ZM_BK_DIR/$1.zmb" off="$2" sz
+	case "$1" in ''|*[!0-9a-z-]*) echo '{"error":"копия не найдена"}'; return ;; esac
+	[ -f "$f" ] || { echo '{"error":"копия не найдена"}'; return; }
+	case "$off" in ''|*[!0-9]*) off=0 ;; esac
+	sz="$(wc -c < "$f" | tr -d ' ')"
+	off="$(printf '%s' "$off" | sed 's/^0*//')"; off=${off:-0}
+	if command -v ucode >/dev/null 2>&1 && [ -f "$ZM_BK_UC" ]; then
+		printf '{"size":%s,"off":%s,"data":"%s"}\n' "$sz" "$off" "$(ucode "$ZM_BK_UC" enc "$f" "$off" 196608)"
+	elif command -v base64 >/dev/null 2>&1; then
+		printf '{"size":%s,"off":%s,"data":"%s"}\n' "$sz" "$off" "$(dd if="$f" bs=4096 skip=$((off / 4096)) count=49 2>/dev/null | tail -c +$((off % 4096 + 1)) | head -c 196608 | base64 | tr -d '\n')"
+	else
+		echo '{"error":"на роутере нет ucode и base64 — скачать файл не получится"}'
+	fi
+}
+
 call_method() {
-	local method="$1" input
+	local method="$1"
+	local input
 	input="$(cat)"
 	json_load "$input" 2>/dev/null
 
 	case "$method" in
-		adblock_action) json_get_var a1 action; json_get_var a2 mode; printf '%s' "$a2" | "$BACKEND" adblock_action "$a1" @stdin ;;
-		autoupd) json_get_var a1 action; "$BACKEND" autoupd "$a1" ;;
-		awg_action) json_get_var a1 action; json_get_var a2 mode; printf '%s' "$a2" | "$BACKEND" awg_action "$a1" @stdin ;;
-		backup_action) json_get_var a1 action; json_get_var a2 value; printf '%s' "$a2" | "$BACKEND" backup_action "$a1" @stdin ;;
-		backup_down) json_get_var a1 id; json_get_var a2 off; "$BACKEND" backup_down "$a1" "$a2" ;;
-		backup_up) json_get_var a1 part; json_get_var a2 data; "$BACKEND" backup_up "$a1" "$a2" ;;
-		bytetube_action) json_get_var a1 action; "$BACKEND" bytetube_action "$a1" ;;
-		discord_set_dv) json_get_var a1 num; "$BACKEND" discord_set_dv "$a1" ;;
-		discord_set_fake) json_get_var a1 file; "$BACKEND" discord_set_fake "$a1" ;;
-		dns_net_set) json_get_var a1 value; "$BACKEND" dns_net_set "$a1" ;;
-		doh_bootstrap_set) json_get_var a1 value; "$BACKEND" doh_bootstrap_set "$a1" ;;
-		doh_failover_set) json_get_var a1 value; "$BACKEND" doh_failover_set "$a1" ;;
-		doh_force_set) json_get_var a1 mode; "$BACKEND" doh_force_set "$a1" ;;
-		doh_install) "$BACKEND" doh_install ;;
-		doh_own_set) json_get_var a1 value; "$BACKEND" doh_own_set "$a1" ;;
-		doh_power) json_get_var a1 mode; "$BACKEND" doh_power "$a1" ;;
-		doh_remove) "$BACKEND" doh_remove ;;
-		doh_set) json_get_var a1 provider; "$BACKEND" doh_set "$a1" ;;
-		events_clear) "$BACKEND" events_clear ;;
-		exclusions_set) json_get_var a1 ips; "$BACKEND" exclusions_set "$a1" ;;
-		forkop_action) json_get_var a1 action; json_get_var a2 mode; printf '%s' "$a2" | "$BACKEND" forkop_action "$a1" @stdin ;;
-		forkop_config_set) json_get_var a1 content; printf '%s' "$a1" | "$BACKEND" forkop_config_set @stdin ;;
-		fs2_default) "$BACKEND" fs2_default ;;
-		fs2_replace) json_get_var a1 path; json_get_var a2 gf; json_get_var a3 gf_tcp; json_get_var a4 gf_udp; json_get_var a5 fake_game; json_get_var a6 fake_discord; json_get_var a7 ytws; json_get_var a8 ulist; "$BACKEND" fs2_replace "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" ;;
-		fs2_ulist) json_get_var a1 on; "$BACKEND" fs2_ulist "$a1" ;;
-		game_set) json_get_var a1 choice; "$BACKEND" game_set "$a1" ;;
-		game_set_fake) json_get_var a1 file; "$BACKEND" game_set_fake "$a1" ;;
-		game_toggle_xtreme) "$BACKEND" game_toggle_xtreme ;;
-		gh_proxy) json_get_var a1 action; json_get_var a2 value; "$BACKEND" gh_proxy "$a1" "$a2" ;;
-		hosts_auto) json_get_var a1 mode; "$BACKEND" hosts_auto "$a1" ;;
-		hosts_file_set) json_get_var a1 content; printf '%s' "$a1" | "$BACKEND" hosts_file_set @stdin ;;
-		hosts_replace_geohide) json_get_var a1 region; "$BACKEND" hosts_replace_geohide "$a1" ;;
-		hosts_reset) "$BACKEND" hosts_reset ;;
-		hosts_toggle) json_get_var a1 block; "$BACKEND" hosts_toggle "$a1" ;;
-		jobs_cancel) json_get_var a1 job; "$BACKEND" jobs_cancel "$a1" ;;
-		mirror_set) json_get_var a1 id; "$BACKEND" mirror_set "$a1" ;;
-		mixomo_action) json_get_var a1 action; "$BACKEND" mixomo_action "$a1" ;;
-		mixomo_autorestart_set) json_get_var a1 mode; json_get_var a2 value; "$BACKEND" mixomo_autorestart_set "$a1" "$a2" ;;
-		mixomo_config_set) json_get_var a1 content; printf '%s' "$a1" | "$BACKEND" mixomo_config_set @stdin ;;
-		mixomo_filter_set) json_get_var a1 value; "$BACKEND" mixomo_filter_set "$a1" ;;
-		mixomo_magitrickle_list_set) json_get_var a1 id; "$BACKEND" mixomo_magitrickle_list_set "$a1" ;;
-		mixomo_subscription_set) json_get_var a1 url; "$BACKEND" mixomo_subscription_set "$a1" ;;
-		mixomo_ui_action) json_get_var a1 which; "$BACKEND" mixomo_ui_action "$a1" ;;
-		mixomo_warp_action) json_get_var a1 endpoint_mode; "$BACKEND" mixomo_warp_action "$a1" ;;
-		mixomo_warp_config_set) json_get_var a1 content; printf '%s' "$a1" | "$BACKEND" mixomo_warp_config_set @stdin ;;
+		status)                 "$BACKEND" status ;;
+		system_info)            "$BACKEND" system_info ;;
+		multi)                  json_get_var calls calls; printf '%s' "$calls" | "$BACKEND" multi @stdin ;;
+		job_status)             json_get_var job job;         "$BACKEND" job_status "$job" ;;
+		log_tail)                json_get_var job job;         "$BACKEND" log_tail "$job" ;;
+		zapret_action)           json_get_var action action;   "$BACKEND" zapret_action "$action" ;;
+		zapret2_action)          json_get_var action action;   "$BACKEND" zapret2_action "$action" ;;
+		strategy_list_v)         "$BACKEND" strategy_list_v ;;
+		strategy_set_v)          json_get_var version version; "$BACKEND" strategy_set_v "$version" ;;
+		strategy_list_flowseal)  json_get_var action action;   "$BACKEND" strategy_list_flowseal "$action" ;;
+		strategy_set_flowseal)   json_get_var name name;       "$BACKEND" strategy_set_flowseal "$name" ;;
+		strategy_list_youtube)   json_get_var action action;   "$BACKEND" strategy_list_youtube "$action" ;;
+		strategy_set_youtube)    json_get_var name name;       "$BACKEND" strategy_set_youtube "$name" ;;
+		youtube_quic_set)        json_get_var mode mode;       "$BACKEND" youtube_quic_set "$mode" ;;
+		discord_status)          "$BACKEND" discord_status ;;
+		discord_set_dv)          json_get_var num num;         "$BACKEND" discord_set_dv "$num" ;;
+		discord_set_fake)        json_get_var file file;       "$BACKEND" discord_set_fake "$file" ;;
+		game_status)             "$BACKEND" game_status ;;
+		game_set)                json_get_var choice choice;   "$BACKEND" game_set "$choice" ;;
+		game_set_fake)           json_get_var file file;       "$BACKEND" game_set_fake "$file" ;;
+		game_toggle_xtreme)      "$BACKEND" game_toggle_xtreme ;;
+		system_status)                 "$BACKEND" system_status ;;
+		system_check_connectivity)     "$BACKEND" system_check_connectivity ;;
+		system_toggle_quic) json_get_var mode mode; "$BACKEND" system_toggle_quic "$mode" ;;
+		system_toggle_ipv6) json_get_var mode mode; "$BACKEND" system_toggle_ipv6 "$mode" ;;
+		system_toggle_flow_offloading_fix) json_get_var mode mode; "$BACKEND" system_toggle_flow_offloading_fix "$mode" ;;
+		system_toggle_steer_offload_fix) json_get_var mode mode; "$BACKEND" system_toggle_steer_offload_fix "$mode" ;;
+		system_uninstall_panel)        json_get_var mode mode; "$BACKEND" system_uninstall_panel "$mode" ;;
+		purge_scan)                    "$BACKEND" purge_scan ;;
+		purge_run)                     json_get_var value value; "$BACKEND" purge_run "$value" ;;
+		backup_list)                   "$BACKEND" backup_list ;;
+		backup_action)                 json_get_var action action; json_get_var value value; printf '%s' "$value" | "$BACKEND" backup_action "$action" @stdin ;;
+		backup_up)                     json_get_var part part; json_get_var data data; zm_bk_up "$part" "$data" ;;
+		backup_down)                   json_get_var id id; json_get_var off off; zm_bk_down "$id" "$off" ;;
+		zm_cleanup)                    "$BACKEND" zm_cleanup ;;
+		zm_autoclean)                  json_get_var mode mode; "$BACKEND" zm_autoclean "$mode" ;;
+		gh_proxy)                      json_get_var action action; json_get_var value value; "$BACKEND" gh_proxy "$action" "$value" ;;
+		webui)                         json_get_var action action; json_get_var value value; "$BACKEND" webui "$action" "$value" ;;
+		sysinfo_run)                   "$BACKEND" sysinfo_run ;;
+		sysinfo_get)                   "$BACKEND" sysinfo_get ;;
+		mirror_status)                 "$BACKEND" mirror_status ;;
+		mirror_set)                    json_get_var id id;           "$BACKEND" mirror_set "$id" ;;
+		exclusions_status)             "$BACKEND" exclusions_status ;;
+		exclusions_set)                json_get_var ips ips;        "$BACKEND" exclusions_set "$ips" ;;
+		zapret_pending)                json_get_var action action;  "$BACKEND" zapret_pending "$action" ;;
+		nfqws_opt_get)                 "$BACKEND" nfqws_opt_get ;;
+		zapret_lists_status)           "$BACKEND" zapret_lists_status ;;
+		zapret_list_get)               json_get_var id id; "$BACKEND" zapret_list_get "$id" ;;
+		zapret_list_set)               json_get_var id id; json_get_var content content; printf '%s' "$content" | "$BACKEND" zapret_list_set "$id" @stdin ;;
+		zapret_list_restore)           json_get_var id id; "$BACKEND" zapret_list_restore "$id" ;;
+		nfqws_opt_set)                 json_get_var content content; printf '%s' "$content" | "$BACKEND" nfqws_opt_set @stdin ;;
+		z2_conf_get)                   "$BACKEND" z2_conf_get ;;
+		z2_conf_set)                   json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_conf_set @stdin ;;
+		z2_conf_restore)               "$BACKEND" z2_conf_restore ;;
+		z2_strat_get)                  "$BACKEND" z2_strat_get ;;
+		z2_blob_get)                  "$BACKEND" z2_blob_get ;;
+		z2_blob_check)                  "$BACKEND" z2_blob_check ;;
+		z2_blob_check_result)                  "$BACKEND" z2_blob_check_result ;;
+		z2_strat_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_strat_set @stdin ;;
+		z2_strat_block_get)             json_get_var name name; "$BACKEND" z2_strat_block_get "$name" ;;
+		z2_strat_block_set)             json_get_var name name; json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_strat_block_set "$name" @stdin ;;
+		z2_blob_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_blob_set @stdin ;;
+		fs2_list)                     "$BACKEND" fs2_list ;;
+		fs2_preview)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; "$BACKEND" fs2_preview "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" ;;
+		fs2_replace)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; json_get_var ul ulist; "$BACKEND" fs2_replace "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" "$ul" ;;
+		fs2_bins)                     "$BACKEND" fs2_bins ;;
+		fs2_job)                      "$BACKEND" fs2_job ;;
+		fs2_check)                    "$BACKEND" fs2_check ;;
+		fs2_ulist)                    json_get_var on on; "$BACKEND" fs2_ulist "$on" ;;
+		fs2_default)                  "$BACKEND" fs2_default ;;
+		ws_toggle)                    json_get_var on on; "$BACKEND" ws_toggle "$on" ;;
+		tg_status)                     "$BACKEND" tg_status ;;
+		tg_action)                     json_get_var variant variant; json_get_var action action; "$BACKEND" tg_action "$variant" "$action" ;;
+		tg_restart_all)                "$BACKEND" tg_restart_all ;;
+		tgws_status)                   "$BACKEND" tgws_status ;;
+		tgws_action)                   json_get_var action action;   "$BACKEND" tgws_action "$action" ;;
+		hosts_status)            "$BACKEND" hosts_status ;;
+		hosts_toggle)            json_get_var block block;     "$BACKEND" hosts_toggle "$block" ;;
+		hosts_replace_geohide)   json_get_var region region;   "$BACKEND" hosts_replace_geohide "$region" ;;
+		hosts_auto)              json_get_var mode mode;       "$BACKEND" hosts_auto "$mode" ;;
+		hosts_reset)             "$BACKEND" hosts_reset ;;
+		hosts_file_get)          "$BACKEND" hosts_file_get ;;
+		hosts_file_set)          json_get_var content content; printf '%s' "$content" | "$BACKEND" hosts_file_set @stdin ;;
+		upload_part)             json_get_var content content; json_get_var part part; printf '%s' "$content" | "$BACKEND" upload_part "$part" @stdin ;;
+		doh_status)              "$BACKEND" doh_status ;;
+		doh_check)               "$BACKEND" doh_check ;;
+		doh_boot_check)          "$BACKEND" doh_boot_check ;;
+		doh_probe)               json_get_var provider provider; "$BACKEND" doh_probe "$provider" ;;
+		doh_install)             "$BACKEND" doh_install ;;
+		doh_remove)              "$BACKEND" doh_remove ;;
+		doh_set)                 json_get_var provider provider; "$BACKEND" doh_set "$provider" ;;
+		doh_bootstrap_set)       json_get_var value value; "$BACKEND" doh_bootstrap_set "$value" ;;
+		doh_force_set)           json_get_var mode mode; "$BACKEND" doh_force_set "$mode" ;;
+		doh_failover_set)        json_get_var value value; "$BACKEND" doh_failover_set "$value" ;;
+		doh_power)               json_get_var mode mode; "$BACKEND" doh_power "$mode" ;;
+		doh_own_set)             json_get_var value value; "$BACKEND" doh_own_set "$value" ;;
+		dns_net_set)             json_get_var value value; "$BACKEND" dns_net_set "$value" ;;
+		test_status)             "$BACKEND" test_status ;;
+		test_action)             json_get_var action action; json_get_var mode mode; printf '%s' "$mode" | "$BACKEND" test_action "$action" @stdin ;;
+		zapret_opt_set)          json_get_var opt opt;         "$BACKEND" zapret_opt_set "$opt" ;;
+		zapret_ports_get)        "$BACKEND" zapret_ports_get ;;
+		zapret_ports_set)        json_get_var mode mode; json_get_var tcp tcp; json_get_var udp udp; "$BACKEND" zapret_ports_set "$mode" "$tcp" "$udp" ;;
+		system_time_set)         json_get_var value value;     "$BACKEND" system_time_set "$value" ;;
+		test_results)            json_get_var mode mode; "$BACKEND" test_results "$mode" ;;
+		zm_update_status)        "$BACKEND" zm_update_status ;;
+		zm_update_action)        "$BACKEND" zm_update_action ;;
+		zm_changelog)            json_get_var mode mode;       "$BACKEND" zm_changelog "$mode" ;;
+		zm_stats_get)            "$BACKEND" zm_stats_get ;;
+		zm_stats_geo)            "$BACKEND" zm_stats_geo ;;
+		zm_changelog_seen)       "$BACKEND" zm_changelog_seen ;;
+		mixomo_status)           "$BACKEND" mixomo_status ;;
+		mixomo_action)           json_get_var action action; "$BACKEND" mixomo_action "$action" ;;
+		mixomo_config_get)       "$BACKEND" mixomo_config_get ;;
+		mixomo_config_set)       json_get_var content content; printf '%s' "$content" | "$BACKEND" mixomo_config_set @stdin ;;
+		mixomo_subscription_set) json_get_var url url; "$BACKEND" mixomo_subscription_set "$url" ;;
+		mixomo_filter_set)       json_get_var value value; "$BACKEND" mixomo_filter_set "$value" ;;
+		mixomo_proxies)          "$BACKEND" mixomo_proxies ;;
+		mixomo_magitrickle_list_set) json_get_var id id; "$BACKEND" mixomo_magitrickle_list_set "$id" ;;
+		mixomo_autorestart_set)  json_get_var mode mode; json_get_var value value; "$BACKEND" mixomo_autorestart_set "$mode" "$value" ;;
+		mixomo_ui_action)        json_get_var which which; "$BACKEND" mixomo_ui_action "$which" ;;
+		mixomo_warp_status)      "$BACKEND" mixomo_warp_status ;;
+		mixomo_warp_action)      json_get_var endpoint_mode endpoint_mode; "$BACKEND" mixomo_warp_action "$endpoint_mode" ;;
 		mixomo_warp_integrate_action) "$BACKEND" mixomo_warp_integrate_action ;;
-		monitor_action) json_get_var a1 action; json_get_var a2 mode; printf '%s' "$a2" | "$BACKEND" monitor_action "$a1" @stdin ;;
-		nfqws_opt_set) json_get_var a1 content; printf '%s' "$a1" | "$BACKEND" nfqws_opt_set @stdin ;;
-		owrt_set) json_get_var a1 action; json_get_var a2 mode; printf '%s' "$a2" | "$BACKEND" owrt_set "$a1" @stdin ;;
-		purge_run) json_get_var a1 value; "$BACKEND" purge_run "$a1" ;;
-		reboot_hint_clear) "$BACKEND" reboot_hint_clear ;;
-		steer_action) json_get_var a1 action; json_get_var a2 mode; printf '%s' "$a2" | "$BACKEND" steer_action "$a1" @stdin ;;
-		strategy_set_flowseal) json_get_var a1 name; "$BACKEND" strategy_set_flowseal "$a1" ;;
-		strategy_set_v) json_get_var a1 version; "$BACKEND" strategy_set_v "$a1" ;;
-		strategy_set_youtube) json_get_var a1 name; "$BACKEND" strategy_set_youtube "$a1" ;;
-		sysinfo_run) "$BACKEND" sysinfo_run ;;
-		system_check_connectivity) "$BACKEND" system_check_connectivity ;;
-		system_reboot) "$BACKEND" system_reboot ;;
-		system_time_set) json_get_var a1 value; "$BACKEND" system_time_set "$a1" ;;
-		system_toggle_flow_offloading_fix) json_get_var a1 mode; "$BACKEND" system_toggle_flow_offloading_fix "$a1" ;;
-		system_toggle_ipv6) json_get_var a1 mode; "$BACKEND" system_toggle_ipv6 "$a1" ;;
-		system_toggle_quic) json_get_var a1 mode; "$BACKEND" system_toggle_quic "$a1" ;;
-		system_toggle_steer_offload_fix) json_get_var a1 mode; "$BACKEND" system_toggle_steer_offload_fix "$a1" ;;
-		system_uninstall_panel) json_get_var a1 mode; "$BACKEND" system_uninstall_panel "$a1" ;;
-		term_action) json_get_var a1 action; json_get_var a2 mode; printf '%s' "$a2" | "$BACKEND" term_action "$a1" @stdin ;;
-		terms_accept) "$BACKEND" terms_accept ;;
-		test_action) json_get_var a1 action; json_get_var a2 mode; printf '%s' "$a2" | "$BACKEND" test_action "$a1" @stdin ;;
-		tg_action) json_get_var a1 variant; json_get_var a2 action; "$BACKEND" tg_action "$a1" "$a2" ;;
-		tg_restart_all) "$BACKEND" tg_restart_all ;;
-		tgws_action) json_get_var a1 action; "$BACKEND" tgws_action "$a1" ;;
-		tsc_action) json_get_var a1 action; json_get_var a2 mode; printf '%s' "$a2" | "$BACKEND" tsc_action "$a1" @stdin ;;
-		ui_flag_set) json_get_var a1 name; "$BACKEND" ui_flag_set "$a1" ;;
-		ui_look_set) json_get_var a1 look; "$BACKEND" ui_look_set "$a1" ;;
-		ui_nav_set) json_get_var a1 ids; "$BACKEND" ui_nav_set "$a1" ;;
-		ui_radio_set) json_get_var a1 mode; "$BACKEND" ui_radio_set "$a1" ;;
-		ui_theme_set) json_get_var a1 theme; "$BACKEND" ui_theme_set "$a1" ;;
-		upload_part) json_get_var a1 content; json_get_var a2 part; printf '%s' "$a1" | "$BACKEND" upload_part "$a2" @stdin ;;
-		versions_mode) json_get_var a1 mode; "$BACKEND" versions_mode "$a1" ;;
-		watch_set) json_get_var a1 value; "$BACKEND" watch_set "$a1" ;;
-		webui) json_get_var a1 action; json_get_var a2 value; "$BACKEND" webui "$a1" "$a2" ;;
-		ws_toggle) json_get_var a1 on; "$BACKEND" ws_toggle "$a1" ;;
-		youtube_quic_set) json_get_var a1 mode; "$BACKEND" youtube_quic_set "$a1" ;;
-		z2_blob_check) "$BACKEND" z2_blob_check ;;
-		z2_blob_set) json_get_var a1 content; printf '%s' "$a1" | "$BACKEND" z2_blob_set @stdin ;;
-		z2_conf_restore) "$BACKEND" z2_conf_restore ;;
-		z2_conf_set) json_get_var a1 content; printf '%s' "$a1" | "$BACKEND" z2_conf_set @stdin ;;
-		z2_strat_block_set) json_get_var a1 name; json_get_var a2 content; printf '%s' "$a2" | "$BACKEND" z2_strat_block_set "$a1" @stdin ;;
-		z2_strat_set) json_get_var a1 content; printf '%s' "$a1" | "$BACKEND" z2_strat_set @stdin ;;
-		zapret2_action) json_get_var a1 action; "$BACKEND" zapret2_action "$a1" ;;
-		zapret_action) json_get_var a1 action; "$BACKEND" zapret_action "$a1" ;;
-		zapret_list_restore) json_get_var a1 id; "$BACKEND" zapret_list_restore "$a1" ;;
-		zapret_list_set) json_get_var a1 id; json_get_var a2 content; printf '%s' "$a2" | "$BACKEND" zapret_list_set "$a1" @stdin ;;
-		zapret_opt_set) json_get_var a1 opt; "$BACKEND" zapret_opt_set "$a1" ;;
-		zapret_pending) json_get_var a1 action; "$BACKEND" zapret_pending "$a1" ;;
-		zapret_ports_set) json_get_var a1 mode; json_get_var a2 tcp; json_get_var a3 udp; "$BACKEND" zapret_ports_set "$a1" "$a2" "$a3" ;;
-		zm_alloff) json_get_var a1 value; "$BACKEND" zm_alloff "$a1" ;;
-		zm_autoclean) json_get_var a1 mode; "$BACKEND" zm_autoclean "$a1" ;;
-		zm_changelog_seen) "$BACKEND" zm_changelog_seen ;;
-		zm_cleanup) "$BACKEND" zm_cleanup ;;
-		zm_pages) json_get_var a1 action; json_get_var a2 value; "$BACKEND" zm_pages "$a1" "$a2" ;;
-		zm_uiram) json_get_var a1 value; "$BACKEND" zm_uiram "$a1" ;;
-		zm_update_action) "$BACKEND" zm_update_action ;;
-		zram_action) json_get_var a1 action; "$BACKEND" zram_action "$a1" ;;
-		zsec2_action) json_get_var a1 action; json_get_var a2 value; printf '%s' "$a2" | "$BACKEND" zsec2_action "$a1" @stdin ;;
-		adblock_status) "$BACKEND" adblock_status ;;
-		awg_status) "$BACKEND" awg_status ;;
-		backup_list) "$BACKEND" backup_list ;;
-		bytetube_installed) "$BACKEND" bytetube_installed ;;
-		discord_status) "$BACKEND" discord_status ;;
-		doh_boot_check) "$BACKEND" doh_boot_check ;;
-		doh_check) "$BACKEND" doh_check ;;
-		doh_probe) json_get_var a1 provider; "$BACKEND" doh_probe "$a1" ;;
-		doh_status) "$BACKEND" doh_status ;;
-		events) json_get_var a1 limit; "$BACKEND" events "$a1" ;;
-		exclusions_status) "$BACKEND" exclusions_status ;;
-		forkop_config_get) "$BACKEND" forkop_config_get ;;
-		forkop_status) "$BACKEND" forkop_status ;;
-		fs2_bins) "$BACKEND" fs2_bins ;;
-		fs2_check) "$BACKEND" fs2_check ;;
-		fs2_job) "$BACKEND" fs2_job ;;
-		fs2_list) "$BACKEND" fs2_list ;;
-		fs2_preview) json_get_var a1 path; json_get_var a2 gf; json_get_var a3 gf_tcp; json_get_var a4 gf_udp; json_get_var a5 fake_game; json_get_var a6 fake_discord; json_get_var a7 ytws; "$BACKEND" fs2_preview "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" ;;
-		game_status) "$BACKEND" game_status ;;
-		health) "$BACKEND" health ;;
-		hosts_file_get) "$BACKEND" hosts_file_get ;;
-		hosts_status) "$BACKEND" hosts_status ;;
-		job_status) json_get_var a1 job; "$BACKEND" job_status "$a1" ;;
-		log_tail) json_get_var a1 job; "$BACKEND" log_tail "$a1" ;;
-		mirror_status) "$BACKEND" mirror_status ;;
-		mixomo_config_get) "$BACKEND" mixomo_config_get ;;
-		mixomo_proxies) "$BACKEND" mixomo_proxies ;;
-		mixomo_status) "$BACKEND" mixomo_status ;;
-		mixomo_warp_status) "$BACKEND" mixomo_warp_status ;;
-		monitor) "$BACKEND" monitor ;;
-		monitor_procs) "$BACKEND" monitor_procs ;;
-		multi) json_get_var a1 calls; printf '%s' "$a1" | "$BACKEND" multi @stdin ;;
-		nfqws_opt_get) "$BACKEND" nfqws_opt_get ;;
-		owrt_status) "$BACKEND" owrt_status ;;
-		purge_scan) "$BACKEND" purge_scan ;;
-		status) "$BACKEND" status ;;
-		steer_status) "$BACKEND" steer_status ;;
-		strategy_list_flowseal) json_get_var a1 action; "$BACKEND" strategy_list_flowseal "$a1" ;;
-		strategy_list_v) "$BACKEND" strategy_list_v ;;
-		strategy_list_youtube) json_get_var a1 action; "$BACKEND" strategy_list_youtube "$a1" ;;
-		sysinfo_get) "$BACKEND" sysinfo_get ;;
-		system_info) "$BACKEND" system_info ;;
-		system_status) "$BACKEND" system_status ;;
-		term_status) "$BACKEND" term_status ;;
-		terms_get) "$BACKEND" terms_get ;;
-		test_results) json_get_var a1 mode; "$BACKEND" test_results "$a1" ;;
-		test_status) "$BACKEND" test_status ;;
-		tg_status) "$BACKEND" tg_status ;;
-		tgws_status) "$BACKEND" tgws_status ;;
-		tsc_status) "$BACKEND" tsc_status ;;
-		ui_flags_get) "$BACKEND" ui_flags_get ;;
-		ui_net_get) json_get_var a1 dev; "$BACKEND" ui_net_get "$a1" ;;
-		ui_radio_get) "$BACKEND" ui_radio_get ;;
-		ui_radio_now) json_get_var a1 mode; "$BACKEND" ui_radio_now "$a1" ;;
-		versions) json_get_var a1 action; "$BACKEND" versions "$a1" ;;
-		watch_status) "$BACKEND" watch_status ;;
-		z2_blob_check_result) "$BACKEND" z2_blob_check_result ;;
-		z2_blob_get) "$BACKEND" z2_blob_get ;;
-		z2_conf_get) "$BACKEND" z2_conf_get ;;
-		z2_strat_block_get) json_get_var a1 name; "$BACKEND" z2_strat_block_get "$a1" ;;
-		z2_strat_get) "$BACKEND" z2_strat_get ;;
-		zapret_list_get) json_get_var a1 id; "$BACKEND" zapret_list_get "$a1" ;;
-		zapret_lists_status) "$BACKEND" zapret_lists_status ;;
-		zapret_ports_get) "$BACKEND" zapret_ports_get ;;
-		zm_changelog) json_get_var a1 mode; "$BACKEND" zm_changelog "$a1" ;;
-		zm_stats_geo) "$BACKEND" zm_stats_geo ;;
-		zm_stats_get) "$BACKEND" zm_stats_get ;;
-		zm_update_status) "$BACKEND" zm_update_status ;;
-		zram_status) "$BACKEND" zram_status ;;
+		mixomo_warp_config_set) json_get_var content content; printf '%s' "$content" | "$BACKEND" mixomo_warp_config_set @stdin ;;
+		bytetube_installed)      "$BACKEND" bytetube_installed ;;
+		health)                  "$BACKEND" health ;;
+		system_reboot)           "$BACKEND" system_reboot ;;
+		reboot_hint_clear)       "$BACKEND" reboot_hint_clear ;;
+		versions)                json_get_var action action; "$BACKEND" versions "$action" ;;
+		versions_mode)           json_get_var mode mode; "$BACKEND" versions_mode "$mode" ;;
+		awg_status)              "$BACKEND" awg_status ;;
+		awg_action)              json_get_var action action; json_get_var mode mode; printf '%s' "$mode" | "$BACKEND" awg_action "$action" @stdin ;;
+		term_status)             "$BACKEND" term_status ;;
+		term_action)             json_get_var action action; json_get_var mode mode; printf '%s' "$mode" | "$BACKEND" term_action "$action" @stdin ;;
+		tsc_status)              "$BACKEND" tsc_status ;;
+		tsc_action)              json_get_var action action; json_get_var mode mode; printf '%s' "$mode" | "$BACKEND" tsc_action "$action" @stdin ;;
+		monitor)                 "$BACKEND" monitor ;;
+		ui_net_get)              json_get_var dev dev; "$BACKEND" ui_net_get "$dev" ;;
+		monitor_procs)           "$BACKEND" monitor_procs ;;
+		monitor_action)          json_get_var action action; json_get_var mode mode; printf '%s' "$mode" | "$BACKEND" monitor_action "$action" @stdin ;;
+		watch_status)            "$BACKEND" watch_status ;;
+		watch_set)               json_get_var value value; "$BACKEND" watch_set "$value" ;;
+		zm_alloff)               json_get_var value value; "$BACKEND" zm_alloff "$value" ;;
+		zm_uiram)                json_get_var value value; "$BACKEND" zm_uiram "$value" ;;
+		zsec2_action) json_get_var action action; json_get_var value value; printf '%s' "$value" | "$BACKEND" zsec2_action "$action" @stdin ;;
 		zsec2_status) "$BACKEND" zsec2_status ;;
+		autoupd)                 json_get_var action action; "$BACKEND" autoupd "$action" ;;
+		events)                  json_get_var limit limit; "$BACKEND" events "$limit" ;;
+		events_clear)            "$BACKEND" events_clear ;;
+		zram_status)             "$BACKEND" zram_status ;;
+		owrt_status)             "$BACKEND" owrt_status ;;
+		owrt_set)                json_get_var action action; json_get_var mode mode; printf '%s' "$mode" | "$BACKEND" owrt_set "$action" @stdin ;;
+		zram_action)             json_get_var action action; "$BACKEND" zram_action "$action" ;;
+		adblock_status)          "$BACKEND" adblock_status ;;
+		adblock_action)          json_get_var action action; json_get_var mode mode; printf '%s' "$mode" | "$BACKEND" adblock_action "$action" @stdin ;;
+		steer_status)            "$BACKEND" steer_status ;;
+		steer_action)            json_get_var action action; json_get_var mode mode; printf '%s' "$mode" | "$BACKEND" steer_action "$action" @stdin ;;
+		bytetube_action)         json_get_var action action; "$BACKEND" bytetube_action "$action" ;;
+		forkop_status)           "$BACKEND" forkop_status ;;
+		forkop_config_get)       "$BACKEND" forkop_config_get ;;
+		forkop_config_set)       json_get_var content content; printf '%s' "$content" | "$BACKEND" forkop_config_set @stdin ;;
+		forkop_action)           json_get_var action action; json_get_var mode mode; printf '%s' "$mode" | "$BACKEND" forkop_action "$action" @stdin ;;
+		jobs_cancel)             json_get_var job job;         "$BACKEND" jobs_cancel "$job" ;;
+		ui_theme_set)            json_get_var theme theme;     "$BACKEND" ui_theme_set "$theme" ;;
+		ui_look_set)             json_get_var look look;       "$BACKEND" ui_look_set "$look" ;;
+		ui_nav_set)              json_get_var ids ids;         "$BACKEND" ui_nav_set "$ids" ;;
+		zm_pages)                json_get_var action action; json_get_var value value; "$BACKEND" zm_pages "$action" "$value" ;;
+		ui_flags_get)            "$BACKEND" ui_flags_get ;;
+		terms_get)               "$BACKEND" terms_get ;;
+		terms_accept)            "$BACKEND" terms_accept ;;
+		ui_flag_set)             json_get_var name name;       "$BACKEND" ui_flag_set "$name" ;;
+		ui_radio_get)            "$BACKEND" ui_radio_get ;;
+		ui_radio_set)            json_get_var mode mode;       "$BACKEND" ui_radio_set "$mode" ;;
+		ui_radio_now)            json_get_var mode mode;       "$BACKEND" ui_radio_now "$mode" ;;
 		*) echo '{"error":"unknown method"}'; return 1 ;;
 	esac
 }
@@ -47791,32 +47814,11 @@ call_method() {
 case "$1" in
 	list) list_methods ;;
 	call)
-		if ! _zm_ro "$2" && ! _zm_ctl "$2"; then
-			if ! _zm_lock_take "$2"; then
-				cur="$(cat "$ZM_LOCK/method" 2>/dev/null | sed 's/[^A-Za-z0-9_]//g')"
-				printf '{"error":"Другая операция уже выполняется%s. Подождите несколько секунд и повторите.","code":"busy","busy":true,"busy_method":"%s"}\n' \
-					"${cur:+ ($cur)}" "$(printf '%s' "$2" | sed 's/[^A-Za-z0-9_]//g')"
-				exit 0
-			fi
-			# Лок уже наш: вложенный вызов бэкенда не должен брать его снова.
-			ZM_LOCK_HELD=1
-			export ZM_LOCK_HELD
-		fi
 		t="/tmp/zm-rpc.$$"
-		err="$ZM_RUN/plugin.err"
-		# Диагностику метода не выбрасываем: с 2>/dev/null при сбое не остаётся
-		# никакого следа, а журнал ограничен по размеру.
-		if [ -f "$err" ] && [ "$(wc -c < "$err" 2>/dev/null || echo 0)" -gt 65536 ]; then
-			: > "$err"
-		fi
-		call_method "$2" > "$t" 2>>"$err"
+		call_method "$2" > "$t"
 		sz="$(wc -c 2>/dev/null < "$t" | tr -d ' ')"
 		if [ "${sz:-0}" -gt 400000 ]; then
 			echo '{"error":"ответ роутера слишком большой — отменено, чтобы не перегрузить службу входа (rpcd)"}'
-		elif [ "${sz:-0}" -eq 0 ]; then
-			# Пустой ответ для UI неотличим от зависания: отдаём внятную ошибку.
-			printf '{"error":"метод не вернул ответа","code":"empty","method":"%s"}\n' \
-				"$(printf '%s' "$2" | sed 's/[^A-Za-z0-9_]//g')"
 		else
 			cat "$t"
 		fi
@@ -48188,63 +48190,6 @@ function multiFlush() {
 	if (q.length < 2 || _multiOff) { q.forEach(function(it) { it.direct().then(it.ok, it.bad); }); return; }
 	for (var i = 0; i < q.length; i += 12) multiRun(q.slice(i, i + 12));
 }
-// --- «роутер занят»: единая обработка ответа code=busy ----------------------
-// Бэкенд отвечает busy, когда изменяющий метод приходит во время другой
-// операции. Раньше каждый такой клик вставал в 8-секундное ожидание и
-// заканчивался тостом; при долгой установке это превращалось в очередь
-// одинаковых отказов по 8 секунд каждый. Теперь занятость запоминается один
-// раз, показывается спиннером и коротко придерживает повторы, периодически
-// проверяя роутер заново: он мог освободиться.
-var ZM_BUSY = { at: 0, probe: 0, method: '', toast: null };
-var ZM_BUSY_TTL = 600000;   // дольше не считаем роутер занятым
-var ZM_BUSY_PROBE = 20000;  // не чаще одной настоящей попытки в 20 с
-
-function zmBusyReply() {
-	var m = ZM_BUSY.method ? ' \u00ab' + ZM_BUSY.method + '\u00bb' : '';
-	return { error: '\u0418\u0434\u0451\u0442 \u043e\u043f\u0435\u0440\u0430\u0446\u0438\u044f' + m + ' \u2014 \u0434\u043e\u0436\u0434\u0438\u0442\u0435\u0441\u044c \u0435\u0451 \u043e\u043a\u043e\u043d\u0447\u0430\u043d\u0438\u044f', code: 'busy', busy: true, busy_method: ZM_BUSY.method };
-}
-
-// 1 - вызов придержан на клиенте, роутер не трогаем
-function zmBusyHold(method) {
-	if (!ZM_BUSY.at) return false;
-	// Чтение и путь восстановления не трогаем никогда: статус должен обновляться,
-	// а отмена задачи обязана проходить именно тогда, когда всё занято.
-	if (MULTI_RX.test(method) || method === 'jobs_cancel' || method === 'reboot_hint_clear') return false;
-	if (Date.now() - ZM_BUSY.at > ZM_BUSY_TTL) { zmBusyClear(); return false; }
-	if (Date.now() - ZM_BUSY.probe < ZM_BUSY_PROBE) return true;
-	ZM_BUSY.probe = Date.now();
-	return false;
-}
-
-function zmBusySet(method) {
-	if (method) ZM_BUSY.method = method;
-	ZM_BUSY.at = Date.now();
-	ZM_BUSY.probe = Date.now();
-	var main = '\u0418\u0434\u0451\u0442 \u043e\u043f\u0435\u0440\u0430\u0446\u0438\u044f' + (ZM_BUSY.method ? ' \u00ab' + ZM_BUSY.method + '\u00bb' : '');
-	var sub = '\u0418\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u044f \u043f\u043e\u0434\u043e\u0436\u0434\u0443\u0442 \u0435\u0451 \u043e\u043a\u043e\u043d\u0447\u0430\u043d\u0438\u044f';
-	if (!ZM_BUSY.toast && typeof busyToast === 'function') ZM_BUSY.toast = busyToast(main, sub);
-	else if (ZM_BUSY.toast) ZM_BUSY.toast.set(main, sub);
-}
-
-function zmBusyClear() {
-	ZM_BUSY.at = 0; ZM_BUSY.probe = 0; ZM_BUSY.method = '';
-	if (ZM_BUSY.toast) { ZM_BUSY.toast.close(); ZM_BUSY.toast = null; }
-}
-
-function zmBusyState() { return ZM_BUSY.at ? { method: ZM_BUSY.method, since: ZM_BUSY.at } : null; }
-
-// Разбор ответа: занятость запоминаем, успешную запись — снимаем.
-function zmBusyNote(method, p) {
-	return p.then(function(v) {
-		if (v && typeof v === 'object') {
-			if (v.code === 'busy' || v.busy === true) zmBusySet(v.busy_method || '');
-			else if (!v.error && !MULTI_RX.test(method)) zmBusyClear();
-		}
-		if (method === 'jobs_cancel') zmBusyClear();
-		return v;
-	});
-}
-
 function zmDeclare(o) {
 	o.filter = function(r) {
 		if (typeof r === 'number') return r === 0 ? {} : { error: 'Роутер: ' + (UBUS_TEXT[r] || ('ошибка ubus ' + r)), ubus: r };
@@ -48266,12 +48211,9 @@ function zmDeclare(o) {
 	}
 	return function() {
 		var self = this, args = arguments, a = args.length ? args[0] : null;
-		// Пока идёт чужая операция, изменяющие вызовы не отправляем: каждый стоил
-		// бы 8 секунд ожидания и вернул бы тот же отказ.
-		if (zmBusyHold(o.method)) return Promise.resolve(zmBusyReply());
 		if (!canBatch || args.length > 1 || (a != null && a !== '' && !MULTI_ARG.test(String(a))))
-			return zmBusyNote(o.method, single(self, args));
-		if (_multiOff) return zmBusyNote(o.method, single(self, args));
+			return single(self, args);
+		if (_multiOff) return single(self, args);
 		var key = o.method + '\t' + (a != null ? String(a) : '');
 		var p = _inflight[key];
 		if (!p) {
@@ -48280,7 +48222,7 @@ function zmDeclare(o) {
 				_mq.push({ m: o.method, a: a != null && a !== '' ? String(a) : null, ok: ok, bad: bad, direct: function() { return single(self, args); } });
 			});
 		}
-		return zmBusyNote(o.method, p.then(function(v) { return v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v; }));
+		return p.then(function(v) { return v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v; });
 	};
 }
 
@@ -51265,9 +51207,6 @@ return baseclass.extend({
 	subMeta: subMeta,
 	pageHref: function(id) { return document.body.classList.contains('zmw-body') ? '#/' + id : L.url('admin/services/zapret-manager/' + id); },
 	toast: toast,
-	declare: zmDeclare,
-	busy: zmBusyState,
-	busyCancel: function() { return typeof callJobsCancel === 'function' ? callJobsCancel() : null; },
 	notifyStrategyResult: notifyStrategyResult,
 	status: callStatus,
 	systemInfo: callSystemInfo,
@@ -54557,6 +54496,11 @@ return view.extend({
 		var wfixCard = E('div', { 'class': 'zm-card' }), wfixBusy = false;
 		var subCard = E('div', { 'class': 'zm-card' });
 		var subData = null, subLoading = false, subInput = '', lat = {}, probing = false, probeDone = 0, probeTotal = 0;
+		var subFlushT = 0;
+		function subFlush() {
+			if (subFlushT) return;
+			subFlushT = setTimeout(function() { subFlushT = 0; renderSub(); }, 150);
+		}
 		var tab = 'svc';
 		try { tab = localStorage.getItem('zm.steer.tab') || 'svc'; } catch (e) {}
 		if (tab === 'sub' || tab === 'warp') tab = 'conn';
@@ -57125,7 +57069,7 @@ return view.extend({
 					else if (tcp > 0 && r) lat[i] = { ok: false, blocked: true, tcp: tcp, why: r.why || '' };
 					else if (tcp > 0) lat[i] = { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' + (res && res.error ? ': ' + res.error : '') };
 					else lat[i] = r ? { ok: false, ms: r.ttfb_ms > 0 ? r.ttfb_ms : r.handshake_ms, why: r.why } : { ok: false, why: (res && res.error) || '' };
-				}).catch(function() { if (g === secGen) lat[i] = tcp > 0 ? { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' } : { ok: false }; }).then(function() { if (g !== secGen) return; probeDone++; renderSub(); });
+				}).catch(function() { if (g === secGen) lat[i] = tcp > 0 ? { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' } : { ok: false }; }).then(function() { if (g !== secGen) return; probeDone++; subFlush(); });
 			}
 			function nextChunk() {
 				if (!chunks.length || g !== secGen) return Promise.resolve();
@@ -57142,7 +57086,7 @@ return view.extend({
 					});
 				}).catch(function() { if (g === secGen) part.forEach(function(i) { lat[i] = { ok: false }; probeDone++; }); }).then(function() {
 					if (g !== secGen) return;
-					renderSub();
+					subFlush();
 					return nextChunk();
 				});
 			}
@@ -58062,16 +58006,8 @@ return view.extend({
 		panes.byp.appendChild(exclCard);
 		panes.byp.appendChild(xsetCard);
 		var flowEl = E('div', {}), FLOW_TXT = { hw: 'аппаратный', sw: 'программный' };
-		function flowApply() {
-			zm.toast('Применяем поправку для Steer', 'warning');
-			return zm.systemToggleSteerOffloadFix('on').then(function(r) {
-				if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); return; }
-				zm.toast(r.steer_offload_fix ? 'Поправка для Steer применена' : 'Поправка для Steer отключена', 'info');
-				flowCheck(false);
-			}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
-		}
 		function startSequence() {
-			var steps = [ function() { return flowCheck(true); } ];
+			var steps = [ function() { return flowCheck(); } ];
 			if (!data.blocker) {
 				steps.push(loadCustom);
 				steps.push(loadExcl);
@@ -58087,25 +58023,15 @@ return view.extend({
 				setTimeout(go, 30000);
 			})();
 		}
-		function flowCheck(ask) {
+				function flowCheck() {
 			if (!data.installed || data.blocker) { flowEl.innerHTML = ''; return null; }
 			return qcall(function() { return zm.systemStatus(); }).then(function(s) {
 				flowEl.innerHTML = '';
 				if (!s || s.error || !s.steer_installed || !FLOW_TXT[s.flow_mode] || s.steer_offload_fix || s.steer_offload_off || s.fw4_tpl === false) return;
-				if (!document.body.classList.contains('zmw-body')) flowEl.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, [
-					E('span', {}, 'Включён Flow Offloading (' + FLOW_TXT[s.flow_mode] + '), а поправка для Steer не применена — трафик секций Steer по кабелю может не идти.' + (data.torrent && data.torrent !== 'allow' ? ' Пока поправка не применена, режим «' + (data.torrent === 'block' ? 'Не пускать' : 'Напрямую') + '» для торрентов может не сработать.' : '')),
-					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': flowApply }, 'Применить поправку')
-				]));
-				if (!ask) return;
-				return zm.warnOnce('ask_steer_flow', function() { return zm.dialog({
-					title: 'Поправка для Steer не применена',
-					intro: 'На роутере включён Flow Offloading (' + FLOW_TXT[s.flow_mode] + '): установленные соединения ускоряются мимо правил роутера.',
-					blocks: [
-						{ type: 'note', kind: 'warn', text: 'Без поправки трафик секций Steer (VPN, WARP, туннели) по кабелю может перестать идти — сайты не откроются, хотя по Wi‑Fi всё будет работать.' },
-						{ type: 'note', text: 'Поправка не ускоряет только соединения Steer, остальной трафик ускоряется как раньше. Включить и отключить её можно и в разделе «Система».' }
-					],
-					okText: 'Применить поправку', cancelText: 'Оставить как есть'
-				}).then(function(v) { if (v) flowApply(); return true; }); });
+				if (document.body.classList.contains('zmw-body')) return;
+				var lines = [ 'Steer: трафик проходит через Steer не полностью.' ];
+				if (data.torrent && data.torrent !== 'allow') lines.push(E('br'), 'Торренты: режим применяется к трафику не полностью.');
+				flowEl.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, [ E('span', {}, lines) ]));
 			}).catch(function() {});
 		}
 		[ zm.rebootSlot(), mainCard, hostsWarn, flowEl, logEl, dnsCard, secCard, tabBar, panes.conn, panes.svc, panes.dev, panes.byp, panes.set ].forEach(function(n) { wrap.appendChild(n); });
@@ -63740,7 +63666,7 @@ function z2StratCard(view) {
 			var YT = {
 				'ws-disorder': 'включён: disorder (как в Flowseal)',
 				'ws-disorder2': 'включён: disorder 2',
-				'ws-fake': 'включён: fake',
+				'ws-fake': 'включён: fake (на роутере не заводится)',
 				'disabled': 'выключен'
 			};
 			var GF = { 'disabled': 'выключен', 'tcp': 'TCP', 'udp': 'UDP', 'all': 'TCP и UDP' };
@@ -68937,14 +68863,15 @@ var CREDITS = [
 	{ g: 'block', product: 'zapret, zapret2', author: 'bol-van', url: 'https://github.com/bol-van' },
 	{ g: 'block', product: 'zapret-openwrt', author: 'remittor', url: 'https://github.com/remittor/zapret-openwrt' },
 	{ g: 'block', product: 'Zapret2, сервер удалённого доступа', author: 'routerich', url: 'https://github.com/routerich' },
+	{ g: 'block', product: 'zapret2-openwrt (сборки пакетов)', author: 'alex0310', url: 'https://github.com/alex0310/zapret2-openwrt' },
 	{ g: 'block', product: 'стратегии Flowseal', author: 'Flowseal', url: 'https://github.com/Flowseal/zapret-discord-youtube' },
 	{ g: 'block', product: 'ByeDPI', author: 'hufrea', url: 'https://github.com/hufrea/byedpi' },
 	{ g: 'block', product: 'ByeDPI-OpenWrt', author: 'DPITrickster', url: 'https://github.com/DPITrickster/ByeDPI-OpenWrt' },
 	{ g: 'block', product: 'zapret4rocket (список РКН)', author: 'IndeecFOX', url: 'https://github.com/IndeecFOX/zapret4rocket' },
 	{ g: 'block', product: 'dpi-checkers', author: 'hyperion-cs', url: 'https://github.com/hyperion-cs/dpi-checkers' },
-	{ g: 'block', product: 'список доменов для теста YouTube', author: 'romanvht', url: 'https://github.com/romanvht' },
 	{ g: 'vpn', product: 'sTGWS, Steer, каталог списков', author: 'xyzmean', url: 'https://github.com/xyzmean' },
-	{ g: 'vpn', product: 'NetShift (основа Forkozz)', author: 'yandexru45', url: 'https://github.com/yandexru45/netshift' },
+	{ g: 'vpn', product: 'сборки Steer (репозиторий релизов)', author: 'splify2', url: 'https://github.com/splify2/releases' },
+	{ g: 'vpn', product: 'NetShift / Forkozz', author: 'yandexru45', url: 'https://github.com/yandexru45/netshift' },
 	{ g: 'vpn', product: 'sing-box', author: 'SagerNet', url: 'https://github.com/SagerNet/sing-box' },
 	{ g: 'vpn', product: 'sing-box-extended-lite', author: 'yandexru45', url: 'https://github.com/yandexru45/sing-box-extended-lite' },
 	{ g: 'vpn', product: 'Mixomo, GeoHideDNS', author: 'Internet-Helper', url: 'https://github.com/Internet-Helper' },
@@ -68960,8 +68887,6 @@ var CREDITS = [
 	{ g: 'vpn', product: 'TailSocks (клиент для Android)', author: 'bropines', url: 'https://github.com/bropines/tailsocks' },
 	{ g: 'vpn', product: 'awg-openwrt (пакеты AmneziaWG)', author: 'Slava-Shchipunov', url: 'https://github.com/Slava-Shchipunov/awg-openwrt' },
 	{ g: 'vpn', product: 'awg-openwrt (сборки)', author: '2Grey', url: 'https://github.com/2Grey/awg-openwrt' },
-	{ g: 'vpn', product: 'warpscout (разведка WARP)', author: 'vernette', url: 'https://github.com/vernette/warpscout' },
-	{ g: 'vpn', product: 'base-relay (реле регистрации WARP)', author: 'nellimonix', url: 'https://github.com/nellimonix/base-relay' },
 	{ g: 'vpn', product: 'генератор WARP для Mixomo', author: 'santa-atmo.ru', url: 'https://santa-atmo.ru' },
 	{ g: 'tg', product: 'tg-ws-proxy (список доменов Cloudflare)', author: 'Flowseal', url: 'https://github.com/Flowseal/tg-ws-proxy' },
 	{ g: 'tg', product: 'tg-ws-proxy-go (MTProto)', author: 'spatiumstas', url: 'https://github.com/spatiumstas/tg-ws-proxy-go' },
@@ -68990,12 +68915,10 @@ var CREDITS = [
 	{ g: 'dns', product: 'b4geoip-forkop (сборка для sing-box)', author: 'Greeg0ry', url: 'https://github.com/Greeg0ry/b4geoip-forkop' },
 	{ g: 'dns', product: 'Tachyon Lists (каталог списков для Steer и Forkozz)', author: 'Dushnilin', url: 'https://github.com/Dushnilin/tachyon-lists' },
 	{ g: 'dns', product: 'sing-box-supercell-ruleset', author: 'ushan0v', url: 'https://github.com/ushan0v/sing-box-supercell-ruleset' },
-	{ g: 'other', product: 'IP Geolocation by DB-IP (страны и регионы на карте)', author: 'DB-IP', url: 'https://db-ip.com' },
 	{ g: 'other', product: 'ttyd (терминал)', author: 'tsl0922', url: 'https://github.com/tsl0922/ttyd' },
 	{ g: 'other', product: 'hls.js (радио в формате HLS)', author: 'video-dev', url: 'https://github.com/video-dev/hls.js' },
 	{ g: 'other', product: 'шрифты тем оформления (Google Fonts)', author: 'Google', url: 'https://fonts.google.com' },
 	{ g: 'other', product: 'флаги стран (country-flag-emoji-polyfill)', author: 'TalkJS', url: 'https://github.com/talkjs/country-flag-emoji-polyfill' },
-	{ g: 'other', product: 'тема «Контраст» (палитра Hi-Contrast из luci-theme-footstrap)', author: 'VizzleTF', url: 'https://github.com/VizzleTF/luci-theme-footstrap' }
 ];
 var CREDIT_GROUPS = [
 	[ 'zm', 'Zapret Manager' ], [ 'block', 'Обход блокировок' ], [ 'vpn', 'VPN, прокси и туннели' ],
@@ -76048,13 +75971,14 @@ cat > '/www/luci-static/resources/view/zapret-manager/bytetube.js' << 'ZM_INSTAL
 'use strict';
 'require view';
 'require poll';
+'require rpc';
 'require zapret-manager.common as zm';
 'require bytetube.common as bt';
 'require bytetube.presets as presets';
 var E = (function(raw) { return function() { var a = Array.prototype.slice.call(arguments), i = a.length - 1; if (i >= 1 && (typeof a[i] === 'string' || typeof a[i] === 'number')) a[i] = [ String(a[i]) ]; return raw.apply(null, a); }; })(window.E);
 
-var callBytetubeInstalled = zm.declare({ object: 'zapret-manager', method: 'bytetube_installed', expect: {}, filter: function(r) { return typeof r === 'number' ? (r === 0 ? {} : { error: 'Роутер не ответил (ubus ' + r + ')' }) : (r == null ? {} : r); } });
-var callBytetubeAction = zm.declare({ object: 'zapret-manager', method: 'bytetube_action', params: [ 'action' ], expect: {}, filter: function(r) { return typeof r === 'number' ? (r === 0 ? {} : { error: 'Роутер не ответил (ubus ' + r + ')' }) : (r == null ? {} : r); } });
+var callBytetubeInstalled = rpc.declare({ object: 'zapret-manager', method: 'bytetube_installed', expect: {}, filter: function(r) { return typeof r === 'number' ? (r === 0 ? {} : { error: 'Роутер не ответил (ubus ' + r + ')' }) : (r == null ? {} : r); } });
+var callBytetubeAction = rpc.declare({ object: 'zapret-manager', method: 'bytetube_action', params: [ 'action' ], expect: {}, filter: function(r) { return typeof r === 'number' ? (r === 0 ? {} : { error: 'Роутер не ответил (ubus ' + r + ')' }) : (r == null ? {} : r); } });
 
 var TABS = [
 	{ id: 'main', label: 'ByeTube' },
@@ -77201,97 +77125,11 @@ function ubusMemo(obj, method, params) {
 	return p;
 }
 
-// --- «роутер занят»: единая обработка ответа code=busy ----------------------
-// См. common.js: у обеих панелей один и тот же бэкенд с одним локом, поэтому
-// поведение должно совпадать. Чтение и отмену задачи не придерживаем никогда.
-// Индикатор длительной операции: в отличие от toast() не исчезает сам. Установка
-// идёт минутами, а 15-секундный тост успевал бы исчезнуть задолго до конца.
-function busyToast(message, sub) {
-	var c = document.getElementById('zm-toast-container');
-	if (!c) { c = E('div', { id: 'zm-toast-container' }); document.body.appendChild(c); }
-	var textEl = E('span', { 'class': 'zm-toast-main' }), subEl = E('span', { 'class': 'zm-toast-sub' });
-	var el = E('div', { 'class': 'zm-toast zm-toast-busy', 'role': 'status' }, [
-		E('span', { 'class': 'zm-toast-spin', 'aria-hidden': 'true' }),
-		E('span', { 'class': 'zm-toast-text' }, [ textEl, subEl ])
-	]);
-	var closed = false;
-	function put(m, s2) {
-		textEl.textContent = String(m == null ? '' : m);
-		subEl.textContent = s2 ? String(s2) : '';
-		subEl.style.display = s2 ? '' : 'none';
-	}
-	put(message, sub);
-	c.appendChild(el);
-	if (window.zmToastFit) window.zmToastFit();
-	requestAnimationFrame(function () { el.classList.add('zm-toast-show'); });
-	return {
-		set: function (m, s2) {
-			if (closed) return;
-			put(m, s2);
-			if (!el.parentNode) { var box = document.getElementById('zm-toast-container'); if (box) box.appendChild(el); el.classList.add('zm-toast-show'); }
-		},
-		close: function () {
-			if (closed) return;
-			closed = true;
-			el.classList.remove('zm-toast-show');
-			setTimeout(function () { el.parentNode && el.parentNode.removeChild(el); }, 250);
-		}
-	};
-}
-var ZM_BUSY = { at: 0, probe: 0, method: '', toast: null };
-var ZM_BUSY_TTL = 600000;
-var ZM_BUSY_PROBE = 20000;
-var ZM_BUSY_RO = /^(status|system_info|health|versions|zm_update_status|lan_ip|bytetube_installed|job_status|log_tail|events|jobs_list|multi|[a-z0-9_]+_status|[a-z0-9_]+_get|[a-z0-9_]+_installed|strategy_list_[a-z0-9_]+|mixomo_proxies)$/;
-
-function zmBusyReply() {
-	var m = ZM_BUSY.method ? ' \u00ab' + ZM_BUSY.method + '\u00bb' : '';
-	return { error: '\u0418\u0434\u0451\u0442 \u043e\u043f\u0435\u0440\u0430\u0446\u0438\u044f' + m + ' \u2014 \u0434\u043e\u0436\u0434\u0438\u0442\u0435\u0441\u044c \u0435\u0451 \u043e\u043a\u043e\u043d\u0447\u0430\u043d\u0438\u044f', code: 'busy', busy: true, busy_method: ZM_BUSY.method };
-}
-
-function zmBusyHold(method) {
-	if (!ZM_BUSY.at) return false;
-	if (ZM_BUSY_RO.test(method) || method === 'jobs_cancel' || method === 'reboot_hint_clear') return false;
-	if (Date.now() - ZM_BUSY.at > ZM_BUSY_TTL) { zmBusyClear(); return false; }
-	if (Date.now() - ZM_BUSY.probe < ZM_BUSY_PROBE) return true;
-	ZM_BUSY.probe = Date.now();
-	return false;
-}
-
-function zmBusySet(method) {
-	var fresh = !ZM_BUSY.at;
-	if (method) ZM_BUSY.method = method;
-	ZM_BUSY.at = Date.now();
-	ZM_BUSY.probe = Date.now();
-	var main = 'Идёт операция' + (ZM_BUSY.method ? ' «' + ZM_BUSY.method + '»' : '');
-	var sub = 'Изменения подождут её окончания';
-	if (ZM_BUSY.toast) ZM_BUSY.toast.set(main, sub);
-	else if (typeof busyToast === 'function') ZM_BUSY.toast = busyToast(main, sub);
-	else if (fresh && typeof toast === 'function') toast(main + ' — ' + sub, 'warning', 15000);
-}
-
-function zmBusyClear() {
-	ZM_BUSY.at = 0; ZM_BUSY.probe = 0; ZM_BUSY.method = '';
-	if (ZM_BUSY.toast) { ZM_BUSY.toast.close(); ZM_BUSY.toast = null; }
-}
-
-function zmBusyNote(method, p) {
-	return p.then(function(v) {
-		if (v && typeof v === 'object') {
-			if (v.code === 'busy' || v.busy === true) zmBusySet(v.busy_method || '');
-			else if (!v.error && !ZM_BUSY_RO.test(method)) zmBusyClear();
-		}
-		if (method === 'jobs_cancel') zmBusyClear();
-		return v;
-	});
-}
-
 function declare(o) {
 	return function () {
 		var args = arguments, params = {};
 		(o.params || []).forEach(function (p, i) { if (args[i] !== undefined) params[p] = args[i]; });
-		// Пока идёт чужая операция, изменяющие вызовы не отправляем.
-		if (zmBusyHold(o.method)) return Promise.resolve(zmBusyReply());
-		return zmBusyNote(o.method, ubusMemo(o.object, o.method, params).then(function (res) {
+		return ubusMemo(o.object, o.method, params).then(function (res) {
 			var code = res[0];
 			var ret = res.length > 1 ? res[1] : res[0];
 			if (code !== 0) {
@@ -77311,7 +77149,7 @@ function declare(o) {
 			}
 			if (typeof o.filter === 'function') ret = o.filter(ret, params);
 			return ret;
-		}));
+		});
 	};
 }
 
@@ -82730,13 +82568,6 @@ html body.zmw-body .zm-toast { background: var(--toast-bg); color: var(--toast-f
 .zmw-body .zm-toast-error .zm-toast-icon { background: #d93b3b; }
 .zmw-body .zm-toast-warning .zm-toast-icon { background: #d08a00; }
 .zmw-body .zm-toast-busy { border-left-color: var(--a1, #7c5cff); }
-/* Геометрия спиннера: в app.css были только цвета, поэтому без этих строк
-   класс .zm-toast-spin рисовал невидимый элемент. */
-.zm-toast-spin { flex-shrink: 0; align-self: center; width: 18px; height: 18px; box-sizing: border-box; border-radius: 50%; border: 2px solid rgba(255,255,255,.25); border-top-color: #58b7ff; animation: zm-busy-spin .8s linear infinite; }
-@keyframes zm-busy-spin { to { transform: rotate(360deg); } }
-.zm-toast-main, .zm-toast-sub { display: block; }
-.zm-toast-sub { margin-top: 2px; font-size: .82em; font-weight: 500; opacity: .72; }
-.zm-toast-busy { cursor: default; }
 .zmw-body .zm-toast-spin { border-color: rgba(255,255,255,.24); border-top-color: #a9b6ff; }
 html.zm-theme-dark .zmw-body .zm-toast-spin, html.zm-theme-dark.zmw-body .zm-toast-spin { border-color: rgba(124,92,255,.25); border-top-color: var(--a1, #7c5cff); }
 
