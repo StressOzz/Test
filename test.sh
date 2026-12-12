@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.111
+# Version: 5.112
 ZM_VERSION_EOF
 set -e
 
@@ -1820,11 +1820,7 @@ _zm_pkg_unlock() {
 	return 0
 }
 
-# Ждёт, пока чужой opkg отпустит замок. opkg блокирует /var/lock/opkg.lock даже
-# на чтение, поэтому установка, запущенная во время любого другого запроса к opkg
-# (другая вкладка LuCI, cron панели), падает с
-# «opkg_conf_load: Could not lock /var/lock/opkg.lock: Resource temporarily unavailable».
-_zm_pkg_lock_wait() { # сколько секунд ждать
+_zm_pkg_lock_wait() {
 	local n="${1:-25}" i=0
 	while [ "$i" -lt "$n" ]; do
 		if ! pidof opkg >/dev/null 2>&1; then
@@ -2198,7 +2194,6 @@ _zm_sess_restore() {
 	return 1
 }
 
-# Перезапуск rpcd с сохранением сессий: иначе панель и LuCI выбрасывают на форму входа.
 _zm_rpcd_restart_keep() {
 	local kept=0
 	_zm_sess_snapshot && kept=1
@@ -6472,9 +6467,6 @@ STL_SEED_SPEC='{"version":2,"outputs":{"direct":{"kind":"direct"}}}'
 STL_MIN="2.0.0"
 STL_LEGACY="2.0.5"
 STL_PIN="$ST_DIR/engine.pin"
-# Минимум net1 берём из version.json (products.steer.net1_min), это запасное значение.
-# Выше того, что реально лежит в индексе плагинов, не пинить: net1 1.9.2 из 2.4.2 —
-# переиздание, индекс отдаёт 1.9.1, и запрос 1.9.2 гонял бы ensure на каждом прогоне.
 STL_NET1_VER="1.7.0"
 STL_NET1_CORE="2.3.0"
 STL_NET1_OK="$ST_DIR/net1.ok"
@@ -6536,22 +6528,12 @@ stl_v2() { _stl_ver_ok "$(stl_version)"; }
 _stl_mod_x() {
 	local d="$STL_PLUG/$1" b
 	[ -x "$STL_SBIN/steer-$1" ] && return 0
-	# Как в 5.105: наличия plugin.json достаточно. Проверка состояния через
-	# «steer plugin status» с таймаутом 15 с спавнила ядро до 9 раз за каждый
-	# запрос статуса — отсюда тормоза страницы и пустой список серверов.
 	[ -s "$d/plugin.json" ] && return 0
 	[ -e "$d/MANIFEST" ] && return 0
 	for b in "$d/bin"/*; do [ -e "$b" ] && return 0; done
 	return 1
 }
-# Состояние плагинов из /etc/steer/plugins/state.json. Отключённый или упавший плагин лежит на
-# месте — plugin.json и bin есть, — но ядро его не поднимет: `apply` такую спеку отвергает
-# («нужен плагин …»), проба узлов и nodes падают. Наличие файлов отвечает на «поставлен ли»,
-# а не на «работает ли».
-# Читаем state.json один раз за процесс: на MIPS девять форков на каждый вызов статуса — секунды.
 STL_STATE_J="$STL_ETC/plugins/state.json"
-# Держим список отключённых/упавших в переменной текущей оболочки: вызов в подоболочке
-# терял бы кэш и читал state.json заново на каждый протокол.
 _stl_off_load() {
 	[ -n "${_STL_OFF_SET:-}" ] && return 0
 	_STL_OFF_SET=1
@@ -6569,7 +6551,6 @@ _stl_off_load() {
 	return 0
 }
 
-# Плагин поставлен и ядро его поднимет.
 _stl_mod_on() {
 	_stl_mod_x "$1" || return 1
 	_stl_off_load
@@ -6577,9 +6558,6 @@ _stl_mod_on() {
 	return 0
 }
 
-# Зависимости плагинов из их манифестов (plugins/*/plugin.json, "requires.plugins"): vless,
-# hysteria2, proxy и xsteer живут поверх net1, warpbox — поверх net1 и awg. Без зависимости
-# `apply` отказывает, поэтому протокол не предлагаем и спеку с ним не собираем.
 _stl_dep_ok() {
 	case "$1" in
 		vless|hysteria2|proxy|xsteer) _stl_mod_on net1 ;;
@@ -6831,7 +6809,6 @@ BEGIN {
 				else if (cl == "идёт через обход") cl = "сервисы идут через обход блокировок"
 			}
 			if (v == "warn" && rest ~ / — группа .+ работает через /) {
-				# Steer 2.4.10: сохранить рабочий маршрут группы и причину от ядра.
 				sub(/^узел перестал отвечать/, "узел не отвечает", rest)
 			} else if (rest ~ /^узел перестал отвечать/) {
 				rest = "узел не отвечает"
@@ -6909,7 +6886,6 @@ stl_sub_fetch() {
 	fi
 	rm -f "$2"
 	STL_SUB_ERR="$(printf '%s' "$r" | jsonfilter -e '@.error' 2>/dev/null)"
-	# В ядре steer 2.1+ команды sub-fetch нет (она была только в 2.0.x) — качаем сами
 	if c="$(_zm_bin curl)"; then
 		_st_sub_curl "$c" "" "$1" "$2" "$3" && return 0
 	fi
@@ -9669,7 +9645,6 @@ yabs.yandex.ru
 redirect.appmetrica.yandex.com
 trk.mail.ru
 s.click.aliexpress.com
-# Виджеты Кинопоиска (трейлеры и оценки на сайте) — без них страницы ломаются
 widgets.kinopoisk.ru'
 
 _ab_get() {
@@ -11109,7 +11084,6 @@ _tg_rs_pkgs() {
 	[ -z "$miss" ] && return 0
 	echo "==> Для Rust-прокси не хватает пакетов:$miss — устанавливаем"
 	$UPDATE >&2
-	# shellcheck disable=SC2086
 	$INSTALL $miss >&2
 	for p in $miss; do
 		_pkg_is_installed "$p" || bad="$bad $p"
@@ -12178,7 +12152,6 @@ for zm_d in $(sed -n 's/^conf-dir=\([^,]*\).*/\1/p' /var/etc/dnsmasq.conf.* 2>/d
 done
 nft delete table inet zm_adblock_free >/dev/null 2>&1
 nft delete table inet zm_adblock_ip >/dev/null 2>&1
-# родительский контроль: при обновлении панели блокировка не прерывается, при удалении — снимается
 [ -z "$ZM_SAVE" ] && nft delete table inet zm_parental >/dev/null 2>&1
 [ -s /var/run/zm-adblock-free.pid ] && kill "$(cat /var/run/zm-adblock-free.pid)" 2>/dev/null
 rm -f /var/run/zm-adblock-free.pid /var/etc/zm-adblock-free.conf /var/etc/zm-adblock-free.conf.macs
@@ -14637,7 +14610,6 @@ _fk_fast_patch() {
 	grep -q '^comma_string_to_json_array() {' /usr/lib/netshift/helpers.sh || return 0
 	grep -q '^# zm-fast-begin' "$f" && sed -i '/^# zm-fast-begin/,/^# zm-fast-end$/d' "$f"
 	cat >> "$f" << 'ZM_FK_FAST_EOF'
-# zm-fast-begin 3
 _zm_fast_subnets() {
 	awk -v n="$2" '{ gsub(/\r/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); if ($0 == "") next
 		m = split($0, p, "/"); if (m > 2) next
@@ -14705,7 +14677,6 @@ nft_add_set_elements_from_file_chunked() {
 extract_ip_cidr_from_json_ruleset_to_file() {
 	jq -r '.rules[]? | .ip_cidr? // empty | if type == "array" then .[] else . end' "$1" > "$2" 2>/dev/null
 }
-# zm-fast-end
 ZM_FK_FAST_EOF
 	return 0
 }
@@ -14733,7 +14704,6 @@ _fk_ghdl_patch() {
 	fi
 	grep -q '^zm_download_to_file_raw() {$' "$f" || return 0
 	cat >> "$f" << 'ZM_FK_GHDL_EOF'
-# zm-ghdl-begin 4
 zm_download_to_file_gh() {
 	local zm_url="$1" zm_fp="$2" zm_m zm_h zm_n=0
 	case "$zm_url" in
@@ -14764,10 +14734,6 @@ zm_download_to_file_gh() {
 	done
 	return 1
 }
-# Zapret Manager: saved copies of the lists (RAM, /tmp/zm-fk-dl). While the panel applies a
-# change of the settings (/tmp/zm-fk-dlcache.on), a list downloaded less than 12 hours ago is
-# not downloaded again; otherwise a copy is reused only within 3 minutes (the same list asked
-# twice in one update). A list that does not download falls back to its copy (up to 3 days).
 zm_dlc_good() { [ -s "$1" ] && ! head -c 512 "$1" 2> /dev/null | grep -qiE '<(!doctype|html)'; }
 zm_dlc_age() {
 	local zm_t
@@ -14811,7 +14777,6 @@ download_to_file() {
 	fi
 	return 1
 }
-# zm-ghdl-end
 ZM_FK_GHDL_EOF
 	return 0
 }
@@ -14828,7 +14793,6 @@ _fk_updl_patch() {
 	fi
 	grep -q '^zm_updates_download_to_file_raw() {$' "$f" || return 0
 	cat >> "$f" << 'ZM_FK_UPDL_EOF'
-# zm-updl-begin 1
 updates_download_to_file() {
 	case "$1" in
 		https://github.com/*|https://raw.githubusercontent.com/*) ;;
@@ -14842,7 +14806,6 @@ updates_download_to_file() {
 	rm -f "$2" 2> /dev/null
 	command -v updates_download_via_mirrors > /dev/null 2>&1 && updates_download_via_mirrors "$1" "$2"
 }
-# zm-updl-end
 ZM_FK_UPDL_EOF
 	return 0
 }
@@ -14863,7 +14826,6 @@ _fk_subck_patch() {
 	fi
 	grep -q '^zm__wget_subscription_request_raw() {$' "$f" || { cat "$b" > "$f"; rm -f "$b"; return 0; }
 	cat >> "$f" << 'ZM_FK_SUBCK_EOF'
-# zm-subck-begin 1
 zm_subck_host() {
 	local h="${1#*://}"
 	h="${h%%/*}"; h="${h%%\?*}"; h="${h##*@}"
@@ -14909,7 +14871,6 @@ _wget_subscription_request() {
 	[ "$7" = /dev/null ] || : > "$7"
 	return "$zm_rc"
 }
-# zm-subck-end
 ZM_FK_SUBCK_EOF
 	if sh -n "$f" 2> /dev/null; then
 		rm -f "$b"
@@ -21052,10 +21013,6 @@ _z2_fetch_missing() {
 	_nochange_fetch "$@"
 }
 
-# Список исключений Zapret2 из репозитория автора — всегда с заменой файла.
-# Зовётся при установке Zapret2 и при каждой записи конфига (_z2c_put: смена
-# стратегии, блок стратегии, сброс). Пишем в stderr: _z2c_put печатает JSON
-# в stdout, и лишняя строка там сломает разбор ответа в панели.
 _z2_exclude_refresh() {
 	local f="/opt/zapret2/ipset/zapret_hosts_user_exclude.txt"
 	local tmp="$f.zm-new" bak="$f.zm-old"
@@ -21090,11 +21047,6 @@ _z2_exclude_refresh() {
 	return 1
 }
 
-# --- Zapret2 из GitHub: alex0310/zapret2-openwrt -------------------------------------
-# В релизах репозитория лежат готовые пакеты под каждую архитектуру и версию OpenWrt:
-#   zapret2-openwrt-<версия пакета>-<архитектура>-<версия OpenWrt>[-apk].zip
-# Внутри архива два файла — zapret2 и luci-app-zapret2. Никаких фидов и каталогов kmod
-# не нужно: пакет собран вместе с бинарником, а зависимости объявляет сам.
 Z2_GH_REPO="alex0310/zapret2-openwrt"
 Z2_GH_API="https://api.github.com/repos/$Z2_GH_REPO/releases/latest"
 Z2_GH_HTML="https://github.com/$Z2_GH_REPO/releases/expanded_assets"
@@ -21104,15 +21056,13 @@ Z2_STEP_LOG="${Z2_STEP_LOG:-/tmp/z2-step.log}"
 _z2_rel()    { awk -F\' '/DISTRIB_RELEASE/ {print $2}' /etc/openwrt_release 2>/dev/null; }
 _z2_branch() { _z2_rel | cut -d. -f1,2; }
 
-_z2_dur() { # секунды → «12 с», «1 мин 05 с»
+_z2_dur() {
 	local s="${1:-0}"
 	if [ "$s" -lt 60 ] 2>/dev/null; then printf '%s с' "$s"
 	else printf '%s мин %02d с' "$((s / 60))" "$((s % 60))"; fi
 }
 
-# Выполняет команду в фоне и раз в 15 секунд пишет «ещё работаем», чтобы при долгой
-# установке было видно, что процесс жив. Вывод команды печатается только при ошибке.
-_z2_beat() { # таймаут шаг описание команда...
+_z2_beat() {
 	local tmo="$1" step="$2" desc="$3" i=0 p rc=0 log="/tmp/z2-beat.$$"
 	shift 3
 	if [ -n "$step" ]; then printf '   → %s %s\n' "$step" "$desc"
@@ -21145,12 +21095,9 @@ _z2_beat() { # таймаут шаг описание команда...
 	return "$rc"
 }
 
-# Запуск init-скрипта: stdin отвязан. Без этого скрипт службы может ждать ввода
-# и висеть навсегда — снаружи это выглядит как «установка зависла».
 _z2_svc() { /etc/init.d/zapret2 "$@" </dev/null; }
 
-# Ждёт, пока служба поднимется, и пишет, сколько уже ждём. Возвращает 0, если поднялась.
-_z2_wait_up() { # секунд
+_z2_wait_up() {
 	local n="${1:-20}" i=0
 	while [ "$i" -lt "$n" ]; do
 		if _z2_run; then return 0; fi
@@ -21161,7 +21108,7 @@ _z2_wait_up() { # секунд
 	_z2_run
 }
 
-_z2_len() { # Content-Length, если сервер его отдаёт
+_z2_len() {
 	local n=""
 	if _zm_has curl; then
 		n="$(command curl -sSIL --connect-timeout 8 --max-time 25 "$1" 2>/dev/null | tr -d '\r' | awk 'tolower($1) == "content-length:" { v = $2 } END { if (v != "" && v != 0) print v }')"
@@ -21177,7 +21124,7 @@ _z2_sha_ok() {
 	return 1
 }
 
-_z2_dl() { # url файл размер сумма имя — качает с докачкой, показывает каждый шаг
+_z2_dl() {
 	local url="$1" out="$2" want="$3" sha="$4" nm="$5" i=0 have=0 rc=0 prev=""
 	case "$want" in ''|0|*[!0-9]*) want="" ;; esac
 	if [ -z "$want" ] && _zm_has curl; then
@@ -21202,8 +21149,6 @@ _z2_dl() { # url файл размер сумма имя — качает с д�
 		fi
 		rc=0
 		if _zm_has curl; then
-			# если сервер отдаёт меньше 1 КБ/с дольше 30 с — обрываемся и докачиваем,
-			# иначе curl висит до конца --max-time и это выглядит как зависание
 			if [ "$have" -gt 0 ] 2>/dev/null; then
 				command curl -fsSL --http1.1 -C - --connect-timeout 10 --max-time 120 --speed-limit 1024 --speed-time 30 -A "Mozilla/5.0" -o "$out" "$url" 2>/dev/null || rc=$?
 				if [ "$rc" = 33 ]; then rm -f "$out"; rc=0; fi
@@ -21224,7 +21169,6 @@ _z2_dl() { # url файл размер сумма имя — качает с д�
 		if [ -s "$out" ]; then have="$(wc -c < "$out" | tr -d ' ')"; fi
 		if [ -n "$want" ] && [ "$have" = "$want" ]; then break; fi
 		if [ -z "$want" ] && [ "$have" -gt 0 ] 2>/dev/null; then
-			# размер сервер не сообщил: curl без ошибок = передача дошла целиком
 			if [ "$rc" = 0 ]; then break; fi
 			prev="$have"
 		fi
@@ -21247,7 +21191,6 @@ _z2_dl() { # url файл размер сумма имя — качает с д�
 	return 0
 }
 
-# Тег последнего релиза. Сначала API, при лимите запросов — редирект страницы релиза.
 _z2_gh_tag() {
 	local tag="" loc
 	if _zm_fetch "$Z2_GH_API" "$JOBS_DIR/z2.rel.json" 30 2>/dev/null; then
@@ -21261,19 +21204,18 @@ _z2_gh_tag() {
 	return 1
 }
 
-# Файлы релиза. HTML-фрагмент со страницы отдаётся без ключа и без лимитов API.
 _z2_gh_files() {
 	_zm_fetch "$Z2_GH_HTML/$1" "$JOBS_DIR/z2.rel.html" 30 2>/dev/null || return 1
 	sed -n 's#.*releases/download/[^"]*/\([^"/]*\.zip\)".*#\1#p' "$JOBS_DIR/z2.rel.html" 2>/dev/null | sort -u
 }
 
-# Архитектуры релиза для этой платформы: сначала точная, затем совместимая.
 _z2_gh_arch_cands() {
 	local a="$1"
 	printf '%s\n' "$a"
 	case "$a" in
 		aarch64_cortex-a73|aarch64_cortex-a57|aarch64_cortex-a55|aarch64_cortex-a35|aarch64_cortex-a65)
 			printf '%s\n' aarch64_cortex-a53 ;;
+		mipsel_24kc) printf '%s\n' '@none' ;;
 	esac
 	case "$a" in
 		aarch64_*) printf '%s\n' aarch64_generic ;;
@@ -21283,31 +21225,38 @@ _z2_gh_arch_cands() {
 	return 0
 }
 
-# Подбор файла: «имя-файла архитектура». Формат (ipk/apk) берём от пакетного менеджера,
-# версию OpenWrt — из ветки прошивки, чтобы 24.10 не получил сборку для 25.12.
 _z2_gh_pick() {
-	local tag="$1" want="$2" ver files a f suf fmt rel best="" bsuf="" barch="" pri bpri=""
+	local tag="$1" want="$2" ver files a f suf pre lst lbl fmt rel best="" bsuf="" barch="" pri bpri=""
 	ver="${tag#v}"
 	rel="$(_z2_rel)"
 	files="$(_z2_gh_files "$tag")" || return 1
 	[ -n "$files" ] || return 1
 	case "$PKG" in apk) fmt=apk ;; *) fmt=ipk ;; esac
 	for a in $(_z2_gh_arch_cands "$want"); do
-		for f in $(printf '%s\n' "$files" | grep "^zapret2-openwrt-$ver-$a-"); do
-			suf="${f#zapret2-openwrt-$ver-$a-}"
+		case "$a" in
+			@none)
+				pre="zapret2-openwrt-$ver-"
+				lst="$(printf '%s\n' "$files" | grep "^$pre" | grep -Ev "^${pre}[A-Za-z]")"
+				lbl="$want" ;;
+			*)
+				pre="zapret2-openwrt-$ver-$a-"
+				lst="$(printf '%s\n' "$files" | grep "^$pre")"
+				lbl="$a" ;;
+		esac
+		for f in $lst; do
+			suf="${f#$pre}"
 			suf="${suf%.zip}"
 			case "$fmt" in
 				apk) case "$suf" in *-apk) ;; *) continue ;; esac ;;
 				*)   case "$suf" in *-apk) continue ;; esac ;;
 			esac
-			# отбрасываем хвост «-apk» и сверяем ветку: 24.10.x ↔ 24.10
 			case "${suf%-apk}" in "$(_z2_branch)"|"$(_z2_branch)".*) ;; *) continue ;; esac
 			if [ -n "$rel" ] && _z2_newer "${suf%-apk}" "$rel"; then pri=0; else pri=1; fi
 			if [ -z "$best" ]; then
-				best="$f"; bsuf="$suf"; barch="$a"; bpri="$pri"; continue
+				best="$f"; bsuf="$suf"; barch="$lbl"; bpri="$pri"; continue
 			fi
 			if [ "$pri" -lt "$bpri" ] || { [ "$pri" = "$bpri" ] && _z2_newer "${bsuf%-apk}" "${suf%-apk}"; }; then
-				best="$f"; bsuf="$suf"; barch="$a"; bpri="$pri"
+				best="$f"; bsuf="$suf"; barch="$lbl"; bpri="$pri"
 			fi
 		done
 		[ -n "$best" ] && break
@@ -21316,7 +21265,7 @@ _z2_gh_pick() {
 	printf '%s %s\n' "$best" "$barch"
 }
 
-_z2_one_file() { # каталог префикс расширение
+_z2_one_file() {
 	local d="$1" p="$2" e="$3" f
 	for f in "$d/$p"[-_]*."$e" "$d/$p"*."$e"; do
 		if [ -f "$f" ]; then printf '%s' "$f"; return 0; fi
@@ -21324,11 +21273,6 @@ _z2_one_file() { # каталог префикс расширение
 	return 1
 }
 
-# Ставит один файл. Если пакет требует то, чего на роутере нет (ncat, kmod-nft-queue,
-# luajit и прочее из его Depends), обычная установка обрывается — повторяем без проверки,
-# иначе Zapret2 не поставить вообще.
-# Отличает «замок занят» от настоящей ошибки установки: второе лечится
-# --force-depends, первое — только ожиданием.
 _z2_pkg_locked() { grep -qiE 'opkg[.]lock|could not lock|resource temporarily unavailable' "$Z2_STEP_LOG" 2>/dev/null; }
 
 _z2_install_pkg() {
@@ -21475,8 +21419,6 @@ _do_install_zapret2_core() {
 		_z2_svc enable >/dev/null 2>&1 || true
 	fi
 
-	# Стратегия из GitHub ссылается на blob_* — это файлы-заглушки (fake), без них
-	# nfqws2 не стартует. Проверка ниже докачивает недостающие сама, как в карточке «Блобы».
 	echo "==> Проверяем блобы под эту стратегию"
 	_z2_blob_verify "$JOBS_DIR/z2_blobs.json"
 
@@ -21486,8 +21428,6 @@ _do_install_zapret2_core() {
 	else
 		echo "   → Запускаем службу"
 	fi
-	# Код возврата init-скрипта тут ничего не значит: штатный restart отдаёт ненулевой
-	# статус, хотя служба поднимается. Реальное состояние проверяет _z2_run ниже.
 	_z2_svc restart >/dev/null 2>&1 || true
 	run=0
 	_z2_wait_up 25 && run=1
@@ -21511,8 +21451,6 @@ _do_install_zapret2_core() {
 		echo "      после догрузки нажмите «Перезапустить»"
 	fi
 
-	# Пункт меню в LuCI появляется после сброса кэша меню. rpcd здесь НЕ перезапускаем:
-	# его рестарт стирает сессии и выбрасывает из панели на форму входа.
 	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
 	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1
 
@@ -21566,8 +21504,6 @@ _z2c_valid() {
 
 _z2c_up() { _z2_run; }
 
-# Перезапуск Zapret2 с проверкой: мало поймать процесс сразу после старта — он может
-# умереть на разборе конфига. Ждём и требуем два подряд успешных опроса с интервалом.
 _z2c_apply() {
 	local i=0 ok=0
 	/etc/init.d/zapret2 restart >/dev/null 2>&1
@@ -21585,29 +21521,10 @@ _z2c_apply() {
 	return 1
 }
 
-# ---------------------------------------------------------------- YouTube WS: починка готового конфига
-# Секцию GooglevideoWS рождает конвертер .bat, и он приводит её к виду, который на
-# роутере не работает. Flowseal в теме #19421 (комментарий 20158452) перечислил, что
-# именно нужно поправить, и здесь ровно этот список:
-#   · --ipcache-hostname=1 в начале скрипта — без него wssize не срабатывает;
-#   · list filter_l7 'tls' убрать — без него заметно стабильнее;
-#   · ip_id=zero заменить на ip_id=seq:ip_id_conn (на роутере ведёт себя иначе);
-#   · вместо хостлиста list_hosts_youtube — только домен googlevideo.com.
-# Последний пункт — причина, по которой конвертер .bat сам по себе не годится: он
-# вырезает --hostlist-domains= из скрипта и уносит домен в отдельный список. Секция
-# остаётся с list hostlist, а профилю нужен один домен, поэтому строку снимаем, а
-# домен возвращаем в скрипт (он обязан стоять выше desync-правил).
-# Правим уже записанный конфиг, поэтому починка доезжает и до тех, кто
-# импортировал стратегии раньше. Возврат 0 — файл изменён, 1 — править нечего.
 _ws_normalize() {
 	local src="$1" dst="$2" sect="${WS_SEC:-GooglevideoWS}" ws rc
 	[ -f "$src" ] || return 1
 	[ -n "$dst" ] || return 1
-	# Проход 1: какие секции стратегий — наши. Имя секции приходит из .bat и может
-	# быть любым, поэтому смотрим ещё и на профиль внутри скрипта (--name=GooglevideoWS).
-	# ip — есть --ipcache-hostname, dom — домен записан прямо в скрипте, nm — есть --name=,
-	# sc — в секции вообще есть option script (без него домен вписать некуда),
-	# ml — option script многострочный (кавычка не закрыта на той же строке).
 	ws="$(awk -v S="$sect" '
 		function secname(l,   n) {
 			n = l; sub(/^config strategy[ \t]+/, "", n); gsub(/[\047"]/, "", n); return n
@@ -21626,22 +21543,11 @@ _ws_normalize() {
 		END { for (i = 1; i <= idx; i++) if (mine[i]) printf "%d %d %d %d %d %d,", i, ip[i], dom[i], nm[i], sc[i], ml[i] }
 	' "$src" 2>/dev/null)"
 	[ -n "$ws" ] || return 1
-	# Проход 2: чистим только эти секции. Правила — ровно из рабочих стратегий Flowseal:
-	#   · list filter_l7 'tls' убираем: без него заметно стабильнее;
-	#   · list hostlist убираем: профилю нужен не весь список YouTube, а только домен
-	#     googlevideo.com, и он должен стоять в самом скрипте (--hostlist-domains=);
-	#   · домен дописываем в начало скрипта, если его там нет — иначе профиль накрыл бы
-	#     весь TCP/443 на IPv4 (правило действует на всё, что идёт ниже него);
-	#   · ip_id=zero на роутере ведёт себя иначе — правим на seq:ip_id_conn;
-	#   · --ipcache-hostname=1 обязателен и тоже ставится в начало: без него wssize
-	#     не срабатывает.
 	awk -v WS="$ws" -v D="--hostlist-domains=googlevideo.com" '
 		BEGIN {
 			n = split(WS, a, ",")
 			for (i = 1; i <= n; i++) {
 				if (a[i] == "") continue
-				# b[1] — секция, b[2] — ipcache, b[3] — домен в скрипте,
-				# b[4] — --name=, b[5] — option script, b[6] — многострочный script
 				split(a[i], b, " ")
 				insec[b[1]] = 1; hasip[b[1]] = b[2]; indom[b[1]] = b[3]
 				hasnm[b[1]] = b[4]; hassc[b[1]] = b[5]; multi[b[1]] = b[6]
@@ -21652,8 +21558,6 @@ _ws_normalize() {
 		{
 			if (!inws) { print; next }
 			if ($0 ~ /^[ \t]*list[ \t]+filter_l7[ \t]/) { ch = 1; next }
-			# hostlist снимаем только когда есть куда вписать домен, иначе секция
-			# осталась бы вообще без ограничения по домену
 			if ($0 ~ /^[ \t]*list[ \t]+hostlist[ \t]/) {
 				if (indom[idx] == 1 || hassc[idx] == 1) { ch = 1; next }
 				print; next
@@ -21668,16 +21572,11 @@ _ws_normalize() {
 				if (!addip && !adddm) { print; next }
 				ch = 1
 				if (multi[idx] == 1) {
-					# многострочный script: дописываем строками сразу после первого
-					# токена, чтобы новые правила стояли выше desync-правил
 					print
 					if (addip) print "--ipcache-hostname=1"
 					if (adddm) print D
 					next
 				}
-				# однострочный: вписываем внутрь кавычек, сразу после первого токена —
-				# иначе пустая первая строка значения, а в конец нельзя: домен обязан
-				# стоять выше desync-правил
 				if (adddm) sub(/script[ \t]+[\047"][^ \t\047"]*/, "&\n" D)
 				if (addip) sub(/script[ \t]+[\047"][^ \t\047"]*/, "&\n--ipcache-hostname=1")
 				print; next
@@ -21695,13 +21594,11 @@ _ws_normalize() {
 _z2c_put() {
 	local src="$1" prev="$ZM_STATE_DIR/zapret2.prev" run=false wsfix=""
 	mkdir -p "$ZM_STATE_DIR"
-	# Чиним секцию WS-профиля до записи: иначе в конфиг уедет то, с чем видео не грузится.
 	wsfix="$ZM_STATE_DIR/zapret2.ws"
 	if _ws_normalize "$src" "$wsfix"; then
 		src="$wsfix"
 		echo "   · секция WS-профиля приведена к рабочему виду Flowseal (ipcache-hostname=1 и домен googlevideo.com в начале, без filter_l7 и без list_hosts_youtube, ip_id=seq:ip_id_conn)" >&2
 	fi
-	# Список исключений держим свежим на каждой смене стратегии.
 	_z2_exclude_refresh || true
 	_z2c_up && run=true
 	cp "$Z2_CONF" "$prev" 2>/dev/null || { echo '{"error":"не удалось сохранить резервную копию"}'; return 1; }
@@ -21713,7 +21610,6 @@ _z2c_put() {
 		echo '{"error":"Zapret2 не запустился с новым файлом — вернул предыдущую версию"}'
 		return 1
 	fi
-	# Файл для nftables нужен только пока WS-стратегия включена — приводим к этому.
 	_ws_nft_sync "$Z2_CONF" >/dev/null 2>&1 || true
 	printf '{"ok":true,"running":%s,"blobs":%s}\n' "$run" "$(cat "$JOBS_DIR/z2_blobs.json" 2>/dev/null || echo '{}')"
 }
@@ -24081,64 +23977,29 @@ FS2_ALISTS="https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/ma
 FS2_REPO="Flowseal/zapret-discord-youtube"
 FS2_BRANCH="main"
 
-# Игровой фильтр — как -gf в конвертере F2N: disabled | tcp | udp | all.
-# Диапазон по умолчанию 1024-65535, ровно как в gamePortsOf().
 FS2_GF_DEF="disabled"
 FS2_GF_PORTS="1024-65535"
 
-# ACTIVE_GAME_UDP / ACTIVE_DISCORD_UDP — в zapret1 это были переменные, которые
-# правили в строке запуска. Здесь то же самое выбирается в карточке: какой файл
-# из bin/ подставить вместо псевдонима.
-# По умолчанию: game → quic_initial_4pda_to, discord → quic_initial_www_google_com.
-# Сами псевдонимы ACTIVE_* в списке выбора не показываем: подставлять ACTIVE_* вместо ACTIVE_*
-# бессмысленно, а рядом с ними на роутере должны лежать настоящие файлы QUIC-инициализаторов.
 FS2_FAKE_GAME_DEF="quic_initial_4pda_to.bin"
 FS2_FAKE_DISC_DEF="quic_initial_www_google_com.bin"
 FS2_OVRG="${FS2_OVRG:-}"
 FS2_OVRD="${FS2_OVRD:-}"
 
-# Какая lua-функция из какого файла. Так же выбирает конвертер F2N: по имени
-# desync-функции, а не только по --lua-init. Иначе блок с quic_upgrade без
-# объявленного lua-init уедет на роутер без своего lua и молча не сработает.
 FS2_LUAMAP="quic_upgrade|quic-upgrade.lua
 wssize_compensate|wssize-compensate.lua
 wssize_first_retry|wssize-retry.lua
 wssize_retry|wssize-retry.lua"
 
-# YouTube WS — профиль GooglevideoWS из service.bat Flowseal 2.0.
-# Режимы те же, что у f2n (-ytws): disabled|ws-fake|ws-disorder|ws-disorder2.
-# В батнике на этом месте стоят заглушки %YoutubeWSOptions% и %YoutubeWSProfile%.
-#
-# Перенос на роутер отличается от винды, поэтому профиль собран по разбору
-# Flowseal (обсуждение Flowseal/zapret-discord-youtube#19421, комментарий
-# 20158452) и правкам из темы. Что важно именно здесь:
-#   · --ipcache-hostname=1 обязателен: без него nfqws2 не сопоставляет имя
-#     googlevideo.com до расшифровки TLS, и правило wssize не срабатывает —
-#     ютуб открывается, а видео не грузится;
-#   · ip_id=zero на роутере ведёт себя иначе, нужен ip_id=seq:ip_id_conn
-#     (у fake — rnd);
-#   · filter_l7 'tls' в секции WS-профиля только мешает;
-#   · хостлист list_hosts_youtube не нужен: профилю нужен только домен googlevideo.com.
-#     Конвертер .bat ставит хостлист сам, перенося туда домен, поэтому строку снимаем,
-#     а домен возвращаем в скрипт — в _ws_normalize, уже на готовом конфиге.
 FS2_YTWS_DEF="ws-disorder"
 FS2_YTWS_OPTS='--lua-init=@"..\lua\wssize-compensate.lua" --lua-init=@"..\lua\wssize-retry.lua"'
 FS2_YTWS_BASE='--name=GooglevideoWS --ipcache-hostname=1 --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello'
 
-# Файлы, которые уже лежат в пакете nfqws2 и подключаются им самим
-# (zapret2/init.d/openwrt/zapret2: LUAOPT=--lua-init=@.../{zapret-lib,zapret-antidpi,zapret-auto}.lua).
-# blobs.lua не переносим: его работу делают секции blob.
 
-# Роли списков: файл Flowseal -> роль -> секция uci и файл на роутере.
-# Списки доменов роутера — ровно те четыре, что заведены в Zapret2.
-# Других не создаём: имена секций и пути должны совпадать с панелью один в один.
 FS2_ROLES="user|list_hosts_user|zapret_hosts_user.txt
 user_exclude|list_hosts_user_exclude|zapret_hosts_user_exclude.txt
 youtube|list_hosts_youtube|zapret_hosts_youtube.txt
 discord|list_hosts_discord|zapret_hosts_discord.txt"
 
-# Эти lua-файлы не переносим: blobs.lua заменяется секциями blob, а
-# zapret-lib/zapret-antidpi уже лежат в пакете nfqws2 на роутере.
 FS2_LUASKIP=" blobs.lua zapret-lib.lua zapret-antidpi.lua "
 
 FS2_ALIST="general.bat
@@ -24166,10 +24027,6 @@ general (SIMPLE FAKE).bat
 general (SIMPLE FAKE ALT).bat
 general (SIMPLE FAKE ALT2).bat"
 
-# ---------------------------------------------------------------- разбор .bat
-# Выход — строки "блок<TAB>ключ<TAB>значение". Ключи:
-#   NAME PORT PROTO L7 HL HX IPX BLOB LUA LUACODE INLBLOB GAME SKIP NOTE SC
-#   WF (строка 0) — порты захвата из --wf-tcp-out/--wf-udp-out.
 FS2_AWK='
 function tokenize(s,   i, n, c, cur, q) {
 	n = 0; cur = ""; q = ""
@@ -24190,7 +24047,6 @@ function tokenize(s,   i, n, c, cur, q) {
 	return n
 }
 
-# имя файла из пути Flowseal: %LISTS%list-general.txt -> list-general.txt
 function base(v,   x) {
 	x = v
 	sub(/^%[A-Za-z]+%/, "", x)
@@ -24208,7 +24064,6 @@ function role(v,   f) {
 	return ""
 }
 
-# Блобы, встроенные в nfqws2: объявлять секцию не нужно.
 function builtin(f,   x) {
 	x = f
 	sub(/\.bin$/, "", x)
@@ -24217,8 +24072,6 @@ function builtin(f,   x) {
 	return 0
 }
 
-# Имя секции blob: как в пакете — имя секции = имя, на которое ссылается
-# стратегия (uci2config отдаёт --blob=$section:@$path).
 function blobsec(alias,   bare, file, s) {
 	bare = alias
 	sub(/^blob_/, "", bare)
@@ -24235,7 +24088,6 @@ function blobsec(alias,   bare, file, s) {
 	return s
 }
 
-# blob=alias -> blob=<секция>; live_tls получает fallback, как в flowseal.js.
 function rewrite(t,   out, pre, alias, key, val, sec) {
 	out = ""
 	while (match(t, /blob=[A-Za-z0-9_.]+/)) {
@@ -24266,7 +24118,6 @@ function rewrite(t,   out, pre, alias, key, val, sec) {
 	return out t
 }
 
-# Символ -> два hex-разряда (печатаемый ASCII).
 function ch2hex(s,   i, out) {
 	out = ""
 	for (i = 1; i <= length(s); i++) {
@@ -24278,7 +24129,6 @@ function ch2hex(s,   i, out) {
 	return out
 }
 
-# Инлайновый lua вида zero256=string.rep(string.char(0),256) -> hex-содержимое.
 function expr2hex(ex,   inner, pos, arg, cnt, unit, out, i, n) {
 	if (ex ~ /^string\.rep\(/) {
 		inner = substr(ex, 12)
@@ -24314,9 +24164,6 @@ function addord(map, list, n, v) {
 	return n
 }
 
-# --import=ИМЯ подставляет профиль-шаблон на место своего вызова.
-# st — с какого токена начинать: у шаблона всё, что стоит ДО --template=ИМЯ,
-# относится к общим аргументам запуска, а не к блоку.
 function expand(b, st,   k, t, nm) {
 	for (k = st; k <= cnt[b]; k++) {
 		t = tk[b, k]
@@ -24402,7 +24249,6 @@ function proc(t, si,   v, a, k, i, r, nm, val) {
 		if (v != "") print si "\tIPSET\t" v
 		return
 	}
-	# --blob=ИМЯ:0xДАННЫЕ — блоб, объявленный прямо в батнике
 	if (t ~ /^--blob=/) {
 		v = substr(t, 8)
 		if (index(v, ":")) {
@@ -24436,7 +24282,6 @@ function proc(t, si,   v, a, k, i, r, nm, val) {
 			sub(/^[^=]*=/, "", ex)
 			hx = expr2hex(ex)
 			if (hx != "") {
-				# имя -> настоящий блоб, как --blob=ИМЯ:0x...
 				if (nm != "") print si "\tINLBLOB\t" nm "\t0x" hx
 				return
 			}
@@ -24478,7 +24323,6 @@ BEGIN {
 	line = $0
 	gsub(/\r/, "", line)
 	sub(/[ \t]+$/, "", line)
-	# перенос строки в .bat — символ ^ в конце
 	if (line ~ /\^[ \t]*$/) {
 		pend = pend substr(line, 1, length(line) - 1) " "
 		next
@@ -24528,7 +24372,6 @@ END {
 		if (tok[i] == "--new") { nb++; cnt[nb] = 0; continue }
 		tk[nb, ++cnt[nb]] = tok[i]
 	}
-	# профили-шаблоны (--template=ИМЯ без --name)
 	for (i = 1; i <= nb; i++) {
 		hn = 0; tn = ""
 		toff = 1
@@ -24541,8 +24384,6 @@ END {
 		else if (hn) hasname[i] = 1
 	}
 
-	# Общие аргументы запуска: всё, что стоит до первого --template=ИМЯ.
-	# Именно здесь лежат --blob=ИМЯ:0x... и --lua-init, они действуют на весь запуск.
 	for (b = 1; b <= nb; b++) {
 		if (b in hasname) continue
 		for (k = 1; k <= cnt[b]; k++) {
@@ -24579,7 +24420,6 @@ END {
 		}
 	}
 
-	# что объявлено прямо в батнике: --blob=ИМЯ:0x... и --lua-init=ИМЯ=...
 	for (b = 1; b <= nb; b++) {
 		for (k = 1; k <= cnt[b]; k++) {
 			t = tk[b, k]
@@ -24626,25 +24466,17 @@ _fs2_enc() {
 	printf '%s' "$1" | sed 's/ /%20/g; s/(/%28/g; s/)/%29/g'
 }
 
-# Действие режима YouTube WS — ровно как в youtubeWSModes конвертера.
 _fs2_ytws_act() {
 	case "$1" in
 		ws-fake)
-			# fake на роутере не заводится: Flowseal в теме 19421 предполагает, что фейк
-			# не «проходит» с ip_id=rnd и tcp_seq/tcp_ack, и советует disorder. Режим
-			# оставлен для опытов, но рабочим не считается.
 			printf '%s' '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=rnd:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=rnd' ;;
 		ws-disorder2)
 			printf '%s' '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=seq:ip_id_conn' ;;
 		*)
-			# ip_id=zero на роутере ведёт себя иначе, чем на винде: нужен seq:ip_id_conn
 			printf '%s' '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=seq:ip_id_conn' ;;
 	esac
 }
 
-# Подставляет заглушки в батнике и печатает путь к копии.
-# Пустая подстановка %YoutubeWSProfile% безопасна: предыдущий профиль уже закрыт
-# строкой --new, поэтому следующий --name начинает новый блок.
 _fs2_ytws_prep() {
 	local src="$1" dst="$ZM_STATE_DIR/fs2.pre.$$" opts="" prof=""
 	mkdir -p "$ZM_STATE_DIR" 2>/dev/null
@@ -24662,7 +24494,6 @@ _fs2_ytws_prep() {
 	printf '%s' "$dst"
 }
 
-# Пустое значение = режим по умолчанию, как у Flowseal 2.0.
 _fs2_ytws_set() {
 	case "$1" in
 		disabled|ws-fake|ws-disorder|ws-disorder2) FS2_YTWS="$1" ;;
@@ -24670,31 +24501,13 @@ _fs2_ytws_set() {
 	esac
 }
 
-# ---------------------------------------------------------------- YouTube WS: мастер-выключатель
-# Флаг лежит вне /etc/config/zapret2 и вне $FS2_DIR/last: переживает замену
-# стратегии, восстановление штатного конфига и обновление панели.
-# Профиль при выключении не выбрасывается из конфига, а гаснет через
-# enabled='0' -- включить обратно можно, не переписывая стратегию заново.
 WS_OFF_FLAG="${WS_OFF_FLAG:-/opt/zapret-manager-luci/ws_off}"
 WS_SEC="GooglevideoWS"
 
-# ---------------------------------------------------------------- YouTube WS: скрипт для nftables
-# Без него wssize на роутере не работает. Идея: nfqws2 подменяет окно в SYN на 1,
-# и соединение надо держать в очереди до конца, а вот уже установленные потоки
-# googlevideo трогать нельзя. Скрипт помечает ct mark битом прошедшего SYN
-# (0x02000000) и битом нужной компенсации (0x01000000) и ставит в очередь только
-# помеченные. Взят дословно из ответа Flowseal в обсуждении
-# Flowseal/zapret-discord-youtube#19421 (комментарий 20158452). Дословно — потому
-# что любая правка здесь означает непроверенные правила файрвола.
 WS_NFT="/opt/zapret2/init.d/openwrt/custom.d/50-wssize.sh"
 
 _ws_nft_write() {
 	cat > "$1" <<'ZM_WSSIZE_EOF'
-# Selective full-flow queueing for SYNs rewritten to Window=1 / WS=1.
-# Called by zapret2's stock OpenWrt custom firewall runner (nftables, POSTNAT).
-# 0x02000000: this flow's SYN passed the classifier.
-# 0x01000000: that SYN required ongoing window compensation.
-# Existing flows without the seen bit retain the old full-flow treatment.
 
 z2_wssize_delete_commands()
 {
@@ -24785,7 +24598,6 @@ _ws_nft_remove() {
 	return 0
 }
 
-# Включена ли секция профиля (option enabled '1').
 _ws_enabled() {
 	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
 	awk -v S="$WS_SEC" '
@@ -24798,9 +24610,6 @@ _ws_enabled() {
 	' "$f" 2>/dev/null | grep -q 1
 }
 
-# Держим файл в согласии с конфигом: включена WS — файл есть, выключена — нет.
-# Пока стратегия не включена, скрипт в custom.d не нужен: он подменяет штатную
-# постановку 443 в очередь, а без WS это ни к чему.
 _ws_nft_sync() {
 	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
 	_ws_present "$f" || return 0
@@ -24809,7 +24618,6 @@ _ws_nft_sync() {
 
 _ws_off() { [ -e "$WS_OFF_FLAG" ]; }
 
-# Есть ли секция профиля. Кавычки в конфиге бывают и одинарные, и двойные.
 _ws_present() {
 	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
 	[ -f "$f" ] || return 1
@@ -24823,9 +24631,6 @@ _ws_present() {
 		END { exit(found ? 0 : 1) }' "$f" 2>/dev/null
 }
 
-# Ставит option enabled в секции профиля. Строку всегда пишем сразу после
-# заголовка, старые option enabled из секции выбрасываем: результат одинаков
-# при любом исходном форматировании, а правка выходит ровно в одну строку.
 _ws_set_enabled() {
 	local f="$1" v="$2" tmp mode
 	[ -f "$f" ] || return 1
@@ -24851,8 +24656,6 @@ _ws_set_enabled() {
 	return 0
 }
 
-# Виден ли профиль в запущенном nfqws2. Это подсказка: если служба стоит,
-# false ничего не значит и не должно считаться ошибкой.
 _ws_live() {
 	local p
 	p="$(pidof nfqws2 2>/dev/null)" || return 1
@@ -24877,7 +24680,6 @@ ws_toggle() {
 	mkdir -p "$ZM_STATE_DIR" "${WS_OFF_FLAG%/*}" 2>/dev/null
 	_ws_present "$conf" && have=1
 
-	# включать нечего: профиля нет, вернуть его можно только заменой
 	if [ "$on" = 1 ] && [ "$have" = 0 ]; then
 		printf '{"error":"%s","present":0}\n' "$(esc "в конфиге нет профиля $WS_SEC — замените стратегию Flowseal, чтобы он появился")"
 		return 1
@@ -24889,7 +24691,6 @@ ws_toggle() {
 		: > "$WS_OFF_FLAG"
 	fi
 
-	# конфиг правим только если секция есть
 	if [ "$have" = 1 ]; then
 		if ! cp "$conf" "$bak" 2>/dev/null; then
 			printf '{"error":"%s"}\n' "$(esc "не удалось сохранить копию $conf перед правкой")"
@@ -24900,7 +24701,6 @@ ws_toggle() {
 			printf '{"error":"%s"}\n' "$(esc "не удалось изменить $conf — вернул как было")"
 			return 1
 		fi
-		# та же проверка, что делает панель перед записью конфига
 		if command -v _z2c_valid >/dev/null 2>&1 && ! _z2c_valid "$conf"; then
 			cp "$bak" "$conf" 2>/dev/null
 			printf '{"error":"%s"}\n' "$(esc "собранный конфиг не прошёл проверку — вернул предыдущую версию")"
@@ -24908,7 +24708,6 @@ ws_toggle() {
 		fi
 	fi
 
-	# перезапуск и ожидание: только если служба реально работала
 	pidof nfqws2 >/dev/null 2>&1 && was=1
 	[ -x /etc/init.d/zapret2 ] && /etc/init.d/zapret2 restart >/dev/null 2>&1
 	if [ "$was" = 1 ]; then
@@ -24926,15 +24725,11 @@ ws_toggle() {
 	return 0
 }
 
-# ------------------------------------------- пользовательский список в Domain_TLS
 FS2_ULIST_SEC="Domain_TLS"
 FS2_ULIST_LIST="list_hosts_user"
-# исключающий список пользователя: в конфиге он живёт только в Domain_TLS.
-# Из остальных стратегий строка вырезается — в батнике Flowseal она стоит сразу в нескольких.
 FS2_ULEX_ROLE="user_exclude"
 FS2_ULEX_SEC="list_hosts_user_exclude"
 
-# 1 — в блоке Domain_TLS уже есть list hostlist 'list_hosts_user'
 _fs2_ulist_cur() {
 	local v
 	v="$(tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v S="$FS2_ULIST_SEC" '
@@ -24944,11 +24739,8 @@ _fs2_ulist_cur() {
 	printf '%s' "${v:-0}"
 }
 
-# Текст конфига с добавленной или убранной строкой списка. $2 = on|off.
 _fs2_ulist_filter() {
 	awk -v M="$2" -v S="$FS2_ULIST_SEC" -v Q="'" '
-		# секция собирается целиком и правится один раз — так строка встаёт на место,
-		# а не после многострочного option script
 		function flush(   k, found, last) {
 			if (!ins) return
 			found = 0
@@ -24979,7 +24771,6 @@ _fs2_ulist_filter() {
 		END { flush() }' "$1"
 }
 
-# Переключатель в карточке: сразу пишет конфиг и перезапускает Zapret2.
 fs2_ulist() {
 	local on=0 mode=off tmp out rc
 	case "$1" in 1|on|true|yes) on=1; mode=on ;; esac
@@ -25013,7 +24804,6 @@ _fs2_parse() {
 	awk "$FS2_AWK" "$4" 2>/dev/null
 }
 
-# Разбор с подстановкой заглушек YouTube WS. Копию убираем сразу после awk.
 _fs2_parse_ytws() {
 	local src="$4" prep=""
 	if grep -q '%YoutubeWS' "$src" 2>/dev/null; then
@@ -25051,11 +24841,7 @@ _fs2_last_json() {
 		"$(esc "$p")" "$(esc "$n")" "$(esc "$g")" "$(esc "$y")" "$(esc "$gm")" "$(esc "$d")" "$(esc "$t")" "$(esc "$u")"
 }
 
-# Стоит ли сейчас ровно то, что записала последняя замена: имена секций сверяем с конфигом.
-# 1 — все блоки на месте и включены, 0 — конфиг поменяли в другом месте (или блоки удалили).
 
-# Отпечаток блока стратегий — ровно того, что заменяет _fs2_put. Порты, блобы и списки
-# лежат в других секциях, поэтому их правка отпечаток не сдвигает, а подмена конфига — да.
 _fs2_region_fp() {
 	local sec h
 	[ -f "$Z2_CONF" ] || return 1
@@ -25064,14 +24850,12 @@ _fs2_region_fp() {
 		!ins { next }
 		/^config / && !/^config strategy / { ins = 0; next }
 		{ print }')"
-	# Пустой блок не хэшируем: у пустой строки тоже есть хэш, и он «совпал» бы сам с собой.
 	[ -n "$sec" ] || return 1
 	h="$(printf '%s' "$sec" | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else md5sum; fi } | awk '{ print $1 }')"
 	[ -n "$h" ] || return 1
 	printf '%s' "$h"
 }
 
-# Чем залит конфиг: пишем один раз после успешной записи, читаем при каждом открытии.
 _fs2_stamp_put() {
 	local origin="$1" name="$2" fp
 	fp="$(_fs2_region_fp)" || return 1
@@ -25080,12 +24864,6 @@ _fs2_stamp_put() {
 	printf '%s\n%s\n%s\n%s\n' "$origin" "$name" "$fp" "$(date +%s)" > "$FS2_DIR/applied" 2>/dev/null
 }
 
-# Что стоит на самом деле:
-#   flowseal — стоит именно установленный файл Flowseal (отпечаток совпал);
-#   default  — штатный конфиг Zapret2;
-#   changed  — после установки конфиг заменили или переписали мимо панели;
-#   none     — не знаем, ничего не утверждаем.
-# Имена секций у Flowseal и штатного конфига совпадают, поэтому решает содержимое, а не имена.
 _fs2_stamp_state() {
 	local origin fp now
 	[ -s "$FS2_DIR/applied" ] || { printf 'none'; return 0; }
@@ -25097,7 +24875,6 @@ _fs2_stamp_state() {
 	if [ "$fp" = "$now" ]; then printf '%s' "$origin"; else printf 'changed'; fi
 }
 
-# Порты захвата из живого конфига — для файла состояния, записанного прошлой версией.
 _fs2_conf_ports() {
 	local k="nfqws_ports_$1"
 	[ -f "$Z2_CONF" ] || return 0
@@ -25105,15 +24882,10 @@ _fs2_conf_ports() {
 		$1 == "option" && $2 == K { v = $3; gsub(/[\047"]/, "", v); printf "%s", v; exit }'
 }
 
-# Фрагмент JSON для fs2_list: какая стратегия Flowseal стоит сейчас. Пусто — замены через карточку не было.
-# Фрагмент JSON для fs2_list: что стоит сейчас. Пусто — данных нет.
-# Решает отпечаток, а не last: last переживает переустановку конфига и врёт после неё.
 _fs2_cur_json() {
 	local p n g m y gm d t u c pt pu st fp at
 	st="$(_fs2_stamp_state)"
 	if [ "$st" = none ]; then
-		# Штампа нет — панель обновили поверх старой установки. Доказать нечего,
-		# но последний установленный файл знаем: показываем его как «ставилось ранее».
 		[ -s "$FS2_DIR/last" ] || return 0
 		m="$(sed -n 2p "$FS2_DIR/last" 2>/dev/null)"
 		[ -n "$m" ] || return 0
@@ -25124,8 +24896,6 @@ _fs2_cur_json() {
 	fp="$(sed -n 3p "$FS2_DIR/applied" 2>/dev/null)"
 	at="$(sed -n 4p "$FS2_DIR/applied" 2>/dev/null)"
 	if [ "$st" != flowseal ]; then
-		# Штатный конфиг или правка мимо панели: параметров Flowseal тут нет,
-		# но порты захвата видно из живого конфига — показываем их.
 		printf '"cur":{"origin":"%s","name":"","was":"%s","path":"","gf":"","ytws":"","game":"","discord":"","gf_tcp":"","gf_udp":"","ports_tcp":"%s","ports_udp":"%s","blocks":0,"live":false,"fp":"%s","at":%s},' \
 			"$st" "$(esc "$(sed -n 2p "$FS2_DIR/applied" 2>/dev/null)")" \
 			"$(esc "$(_fs2_conf_ports tcp)")" "$(esc "$(_fs2_conf_ports udp)")" "$fp" "${at:-0}"
@@ -25142,13 +24912,10 @@ _fs2_cur_json() {
 	t="$(sed -n 7p "$FS2_DIR/last" 2>/dev/null)"
 	u="$(sed -n 8p "$FS2_DIR/last" 2>/dev/null)"
 	c="$(sed -n 9p "$FS2_DIR/last" 2>/dev/null)"
-	# файл от версии без списка секций — состояние неизвестно, ничего не утверждаем
 	[ -n "$(sed -n 11p "$FS2_DIR/last" 2>/dev/null)" ] || return 0
 	pt="$(sed -n 12p "$FS2_DIR/last" 2>/dev/null)"
 	pu="$(sed -n 13p "$FS2_DIR/last" 2>/dev/null)"
 	[ -n "$pt" ] && [ -n "$pu" ] || { pt="$(_fs2_conf_ports tcp)"; pu="$(_fs2_conf_ports udp)"; }
-	# Отпечаток совпал — значит в конфиге лежит именно этот файл. Сверка имён секций
-	# тут ничего не доказывает: у штатного конфига Zapret2 они те же самые.
 	printf '"cur":{"origin":"flowseal","path":"%s","name":"%s","was":"%s","gf":"%s","ytws":"%s","game":"%s","discord":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","blocks":%s,"live":true,"fp":"%s","at":%s},' \
 		"$(esc "$p")" "$(esc "$n")" "$(esc "$n")" "$(esc "$g")" "$(esc "$y")" "$(esc "$gm")" "$(esc "$d")" \
 		"$(esc "$t")" "$(esc "$u")" "$(esc "$pt")" "$(esc "$pu")" "${c:-0}" "$fp" "${at:-0}"
@@ -25163,7 +24930,6 @@ _fs2_cur() {
 		END { if (n != "") print n, e }' | awk '$2 == "1" { print $1; exit }'
 }
 
-# ---------------------------------------------------------------- списки
 _fs2_list_map() {
 	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk '
 		/^config list / { n = $0; sub(/^config list /, "", n); gsub(/\047/, "", n); gsub(/"/, "", n); nm = n; next }
@@ -25193,10 +24959,8 @@ _fs2_add_list() {
 	mv -f "$tmp" "$Z2_CONF"
 }
 
-# Секция есть?
 _fs2_sec_exists() { grep -qxF "config list '$1'" "$Z2_CONF" 2>/dev/null; }
 
-# Заводит секцию списка с указанным путём, если её ещё нет.
 
 _fs2_ensure_list() {
 	local role="$1" want_sec want_file cur
@@ -25229,8 +24993,6 @@ _fs2_list_file() {
 		rm -f "$f.zmdl" 2>/dev/null
 		[ -f "$f" ] || : > "$f" 2>/dev/null
 	}
-	# У Flowseal часть доменов лежит во втором файле (*-user.txt).
-	# На роутере список один, поэтому дописываем недостающее.
 	if [ -n "$ex" ] && [ -s "$f" ]; then
 		t="$f.zmex"
 		if _zm_fetch "$FS2_ALISTS/$ex" "$t" 20; then
@@ -25244,10 +25006,6 @@ _fs2_list_file() {
 	return 0
 }
 
-# ---------------------------------------------------------------- порты
-# Ровно как в F2N: порты берутся из --wf-tcp-out/--wf-udp-out, метка
-# %GameFilter*% либо разворачивается в диапазон, либо вырезается.
-# Слияния с прежним конфигом нет — иначе в фильтре остаются чужие порты.
 _fs2_ports_calc() {
 	printf '%s\n' "$1" | awk -F'\t' -v P="$2" '
 		function add(s,   i, n, a, b, p) {
@@ -25297,9 +25055,7 @@ _fs2_ports_write() {
 	return 0
 }
 
-# ---------------------------------------------------------------- блобы
 
-# Таблица имён из lua/blobs.lua самого Flowseal (кэш на неделю).
 _fs2_blobmap() {
 	local f="$FS2_DIR/blobs.lua" now age
 	FS2_BLMAPF=""
@@ -25334,8 +25090,6 @@ _fs2_blobmap() {
 	return 0
 }
 
-# Данные блоба, объявленные в батнике (--blob=ИМЯ:0x...), раскладываем в файл:
-# uci-инициализатор умеет только --blob=секция:@путь.
 _fs2_inline_blob() {
 	local name="${1%.bin}" val="$2" f h esc
 	case "$name" in ''|*/*) return 1 ;; esac
@@ -25347,7 +25101,6 @@ _fs2_inline_blob() {
 			h="$(printf '%s' "$val" | sed 's/^0[xX]//')"
 			case "$h" in ''|*[!0-9A-Fa-f]*) return 1 ;; esac
 			[ $(( ${#h} % 2 )) -eq 0 ] || h="${h}0"
-			# hex -> восьмеричные escape-последовательности -> байты
 			esc="$(printf '%s' "$h" | awk -v H="0123456789abcdef" '
 				{
 					for (i = 1; i < length($0); i += 2) {
@@ -25366,7 +25119,6 @@ _fs2_inline_blob() {
 	return 0
 }
 
-# Путь к файлу блоба: пакет -> наш кэш -> скачивание из Flowseal bin/.
 _fs2_blob_path() {
 	local b="$1" f u
 	f="$FS2_FAKE/$b"
@@ -25401,7 +25153,6 @@ _fs2_blob_path() {
 
 _fs2_has_blob() { grep -qxF "config blob '$1'" "$Z2_CONF" 2>/dev/null; }
 
-# "<включён> <путь>" для секции blob
 _fs2_blob_meta() {
 	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v H="config blob '$1'" '
 		$0 == H { f = 1; en = 0; p = ""; next }
@@ -25411,8 +25162,6 @@ _fs2_blob_meta() {
 		END { print en + 0, (p == "" ? "-" : p) }'
 }
 
-# Приводит секцию к рабочему виду: есть путь, файл на месте, enabled=1.
-# Печатает: added | enabled | repointed | skip
 _fs2_blob_ensure() {
 	local sec="$1" p="$2" meta en cur
 	if ! _fs2_has_blob "$sec"; then
@@ -25460,9 +25209,7 @@ _fs2_del_sec() {
 	mv -f "$tmp" "$Z2_CONF"
 }
 
-# Убираем только свои секции: те, чей path ведёт в наш каталог.
 _fs2_prune() {
-	# mode = "prefix" — считать $2 началом пути файла, а не каталогом
 	local kind="$1" dir="$2" keep="$3" mode="$4" sec tmp="$ZM_STATE_DIR/fs2.pr.$$"
 	[ "$mode" = "prefix" ] || dir="$dir/"
 	tr -d '\r' < "$Z2_CONF" | awk -v K="$kind" -v D="$dir" -v L="$keep" '
@@ -25484,8 +25231,6 @@ _fs2_prune() {
 	return 0
 }
 
-# ---------------------------------------------------------------- lua
-# --lua-init=@файл. Скачиваем в свой кэш; файлы из пакета не трогаем.
 _fs2_lua_fetch() {
 	local name="$1" f u
 	case "$name" in ''|*/*) return 1 ;; esac
@@ -25535,15 +25280,11 @@ _fs2_add_luascript() {
 	mv -f "$tmp" "$Z2_CONF"
 }
 
-# Имена функций, которые объявляет lua-файл: по ним выкидываем вызовы,
-# если файл не удалось достать.
 _fs2_lua_fns() {
 	grep -oE '^[[:space:]]*function[[:space:]]+[A-Za-z0-9_]+' "$1" 2>/dev/null |
 		awk '{ print $2 }' | sort -u
 }
 
-# ------------------------------------------------------------- журнал
-# Живой журнал операции: строки пишутся по ходу, панель их дочитывает.
 _fs2_job_reset() {
 	mkdir -p "$FS2_DIR" 2>/dev/null || return 0
 	: > "$FS2_DIR/job.log"
@@ -25578,8 +25319,6 @@ fs2_job() {
 		"${pct:-0}" "$([ "$done" = 1 ] && echo true || echo false)" "$lines" "$result"
 }
 
-# ------------------------------------------------------------- список bin
-# Что вообще можно подставить вместо ACTIVE_GAME_UDP / ACTIVE_DISCORD_UDP.
 FS2_BINS="quic_initial_4pda_to.bin
 quic_initial_5ka_ru.bin
 quic_initial_lemana_pro.bin
@@ -25622,7 +25361,6 @@ fs2_bins() {
 		fi
 	fi
 	[ -s "$f" ] || printf '%s\n' "$FS2_BINS" > "$f"
-	# псевдонимы ACTIVE_* — заглушки из батника, а не фейки: в списке выбора их быть не должно
 	printf '{"ok":true,"game":"%s","discord":"%s","items":[' \
 		"$(esc "${FS2_OVRG:-$FS2_FAKE_GAME_DEF}")" "$(esc "${FS2_OVRD:-$FS2_FAKE_DISC_DEF}")"
 	while IFS= read -r n; do
@@ -25634,10 +25372,6 @@ fs2_bins() {
 	printf ']}\n'
 }
 
-# ------------------------------------------------------------- проверка
-# Разбор конфига: blob / luascript / какие функции desync реально используются.
-# Секции списков, которые заводили прошлые версии модуля. На роутере
-# списков ровно четыре, поэтому лишние убираем вместе с их файлами.
 _fs2_drop_legacy() {
 	local secs
 	secs="$(tr -d '\r' < "$Z2_CONF" 2>/dev/null | sed -n "s/^config list '\(.*\)'$/\1/p" |
@@ -25695,7 +25429,6 @@ _fs2_scan() {
 		}'
 }
 
-# Проверка «как Журнал проверки»: каждая строка — в job.log, панель их показывает.
 fs2_check() {
 	local scan="$ZM_STATE_DIR/fs2.chk.$$" need=0 on=0 have=0 probs=0 lneed=0 lon=0 srv=0
 	local kind a b c d f bin lst nm
@@ -25703,7 +25436,6 @@ fs2_check() {
 	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
 	_fs2_log 12 "==> Проверка блобов и lua Zapret2"
 	_fs2_scan > "$scan"
-	# поля скана: kind name path enabled used
 	while IFS="$FS2_TAB" read -r kind a b c d; do
 		[ "$kind" = "blob" ] || continue
 		[ "$d" = 1 ] || continue
@@ -25722,7 +25454,6 @@ fs2_check() {
 			_fs2_log 40 "   !! $bin — не найден по пути $b"
 		fi
 	done < "$scan"
-	# lua: что нужно по функциям desync
 	while IFS="$FS2_TAB" read -r kind a b c d; do
 		[ "$kind" = "fn" ] || continue
 		nm="$(printf '%s\n' "$FS2_LUAMAP" | awk -F'|' -v F="$a" '$1 == F { print $2; exit }')"
@@ -25754,13 +25485,12 @@ fs2_check() {
 		[ "$srv" = 1 ] || _fs2_log 97 "   ! при этом Zapret2 не запущен — включите службу"
 		_fs2_job_done "{\"ok\":true,\"problems\":0,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0},\"running\":$srv}"
 	else
-		_fs2_log 96 "==> Есть проблемы: не хватает файлов или выключено — $probs. Нажмите «Заменить», чтобы починить"
+		_fs2_log 96 "==> Есть проблемы: не хватает файлов или выключено — $probs. Нажмите «Применить стратегию», чтобы починить"
 		_fs2_job_done "{\"ok\":true,\"problems\":$probs,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0},\"running\":$srv}"
 	fi
 	fs2_job
 }
 
-# enabled + путь у секции luascript
 _fs2_blob_meta_lua() {
 	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v H="config luascript '$1'" '
 		$0 == H { f = 1; en = 0; p = ""; next }
@@ -25770,7 +25500,6 @@ _fs2_blob_meta_lua() {
 		END { print (p == "" ? "-" : p) }'
 }
 
-# ------------------------------------------------------------- служебное
 fs2_list() {
 	local tmp="$JOBS_DIR/fs2.tree.$$" now age n sep=""
 	mkdir -p "$FS2_BAT" || return 1
@@ -25832,7 +25561,6 @@ _fs2_get() {
 	return 1
 }
 
-# Таблицы ролей списков для вывода
 _fs2_roles_json() {
 	local rmf="$1" out="" r sec
 	for r in user user_exclude youtube discord; do
@@ -25946,7 +25674,6 @@ _fs2_put() {
 		{ if (started && !done) { printf "%s", ins; done = 1 } print }
 		END { if (!done) printf "\n%s", ins }' > "$tmp" ||
 		{ rm -f "$tmp"; printf '{"error":"%s"}\n' "$(esc "не удалось собрать конфиг")"; return 1; }
-	# YouTube WS выключен мастер-флагом: профиль остаётся, но гаснет
 	_ws_off && _ws_set_enabled "$tmp" 0
 	_z2c_valid "$tmp" || {
 		rm -f "$tmp"
@@ -25962,7 +25689,6 @@ _fs2_put() {
 	return 0
 }
 
-# Ошибка в операции: пишем в журнал и закрываем его, иначе панель ждёт вечно.
 _fs2_err() {
 	local m="$1" j
 	j="$(printf '{"error":"%s"}' "$(esc "$m")")"
@@ -25987,12 +25713,9 @@ fs2_replace() {
 	_fs2_ports_ok "$gft" || gft="$FS2_GF_PORTS"
 	_fs2_ports_ok "$gfu" || gfu="$FS2_GF_PORTS"
 	FS2_GF="$gf"; FS2_GF_TCP="$gft"; FS2_GF_UDP="$gfu"
-	# пусто — значит выбран фейк по умолчанию, а не псевдоним ACTIVE_*
 	case "$ovg" in ''|*[!A-Za-z0-9._-]*) ovg="$FS2_FAKE_GAME_DEF" ;; esac
 	case "$ovd" in ''|*[!A-Za-z0-9._-]*) ovd="$FS2_FAKE_DISC_DEF" ;; esac
 	FS2_OVRG="$ovg"; FS2_OVRD="$ovd"
-	# переключатель «Пользовательский список» приходит вместе с заменой: до нажатия
-	# «Заменить» конфиг не трогаем вообще — ни чтением стратегий, ни записью настроек.
 	mkdir -p "$FS2_DIR" 2>/dev/null
 	case "$ul" in 0|1) printf '%s\n' "$ul" > "$FS2_DIR/ulist" ;; esac
 
@@ -26016,7 +25739,6 @@ fs2_replace() {
 	: > "$need"; : > "$role_map"; : > "$drop"; : > "$dmap"; : > "$dxmap"; : > "$imap"
 	missing_bl=""; missing_lua=""
 
-	# 1) блобы, объявленные в батнике hex'ом (--blob=ИМЯ:0x...)
 	printf '%s\n' "$out" | awk -F'\t' '$2 == "INLBLOB" { print $3 "\t" $4 }' |
 		while IFS="$FS2_TAB" read -r bl sec; do
 			[ -n "$bl" ] || continue
@@ -26024,7 +25746,6 @@ fs2_replace() {
 		done
 	_fs2_log 22 "   ✓ блобы из батника разложены в файлы"
 
-	# 2) отбираем блоки, для которых есть аргументы
 	printf '%s\n' "$out" | awk -F'\t' '
 		function slug(s,  r) {
 			r = s
@@ -26055,7 +25776,6 @@ fs2_replace() {
 		return 1
 	}
 
-	# 3) списки доменов по ролям
 	while IFS= read -r role; do
 		[ -n "$role" ] || continue
 		sec="$(_fs2_ensure_list "$role")" || {
@@ -26070,8 +25790,6 @@ $(printf '%s\n' "$out" | awk -F'\t' '$2 == "HL" || $2 == "HX" || $2 == "IPX" { p
 E
 	_fs2_log 30 "   ✓ списки доменов и IP подготовлены"
 
-	# 3b) Домены, записанные прямо в стратегии (--hostlist-domains),
-	# дописываем в подходящий из четырёх списков и ссылаемся на него.
 	_dom_role() {
 		case "$1" in
 			*discord*) printf 'discord' ;;
@@ -26114,11 +25832,8 @@ E
 	domn="$(wc -l < "$dmap" 2>/dev/null)"
 	_fs2_log 34 "   ✓ домены по спискам: ${domn:-0}"
 
-	# 3c) ipset-all.txt в набор списков не входит. Блоки, которые держались
-	# только на нём, пропускаются на шаге 6 — иначе они накрыли бы весь порт.
 	ipf="$FS2_IPSET/ipset-all.txt"
 
-	# 4) блобы: файл ищем, секцию доводим до рабочего вида
 
 	for bl in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "BLOB" { print $3 }' | sort -u); do
 		case "$bl" in ''|*/*) continue ;; esac
@@ -26142,7 +25857,6 @@ E
 	done
 	_fs2_log 52 "   ✓ блобы: новых $badded, включено $benabled, скачано $bdl, уже было $bskip"
 
-	# 5) lua: по --lua-init и по именам desync-функций
 	lp="$ZM_STATE_DIR/fs2.luakeep.$$"
 	: > "$lp"
 	for lname in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "LUA" { print $3 }' | sort -u); do
@@ -26164,7 +25878,6 @@ E
 	done
 	_fs2_log 58 "   ✓ lua: подключено файлов $ladded"
 
-	# 6) тело конфига
 	body="$ZM_STATE_DIR/fs2.body.$$"
 	ipsf="$ZM_STATE_DIR/fs2.ips.$$"
 	gmf="$ZM_STATE_DIR/fs2.game.$$"
@@ -26197,8 +25910,6 @@ E
 			if (k == "PORT") port[i] = v
 			else if (k == "PROTO") proto[i] = proto[i] (proto[i] == "" ? "" : ",") v
 			else if (k == "L7") l7[i] = l7[i] (l7[i] == "" ? "" : ",") v
-			# list_hostlist 'list_hosts_user' — только в блоке Domain_TLS: в батнике Flowseal он стоит
-			# сразу в нескольких блоках (Domain_Quic и т.д.), и оттуда его надо вырезать.
 			else if (k == "HL") { if (v in role && !(role[v] == UL && tolower(sec[i]) != tolower(XS))) hl[i] = hl[i] role[v] "\n" }
 			else if (k == "HX") { if (v in role) { hx[i] = hx[i] role[v] "\n"; if (role[v] == XR) seenx = 1 } }
 			else if (k == "IPX") { if (v in role) ipx[i] = ipx[i] role[v] "\n" }
@@ -26219,8 +25930,6 @@ E
 			for (o = 1; o <= m; o++) {
 				i = ord[o]
 				if (sc[i] == "" || ds[i] == 0) continue
-				# игровой фильтр ставим по портам, а не по ipset-all: списка IP на роутере нет,
-				# без этого блока в конфиге не появлялось ни одной игровой стратегии
 				if (needip[i]) {
 					if (i in game) print sec[i] >> GAMEF
 					else { print sec[i] >> IPF; continue }
@@ -26237,13 +25946,11 @@ E
 					t = split(l7[i], a, ",")
 					for (x = 1; x <= t; x++) if (a[x] != "") printf "\tlist filter_l7 %s%s%s\n", Q, a[x], Q
 				}
-				# один и тот же список не должен попасть в блок дважды
 				split("", uu)
 				t = split(hl[i], a, "\n")
 				for (x = 1; x <= t; x++) if (a[x] != "" && !(a[x] in uu)) { uu[a[x]] = 1; printf "\tlist hostlist %s%s%s\n", Q, a[x], Q }
 				split("", uu)
 				t = split(hx[i], a, "\n")
-				# исключающий список пользователя — только в Domain_TLS, в остальных блоках его нет
 				for (x = 1; x <= t; x++) if (a[x] != "" && !(a[x] in uu)) {
 					if (a[x] == XR && sec[i] != XS) continue
 					uu[a[x]] = 1; printf "\tlist hostlist_exclude %s%s%s\n", Q, a[x], Q
@@ -26259,16 +25966,13 @@ E
 			}
 		}' > "$body"
 
-	# видно, куда встал исключающий список: в других стратегиях его нет
 	if grep -q "list hostlist_exclude '$FS2_ULEX_SEC'" "$body" 2>/dev/null; then
 		_fs2_log 62 "   ✓ hostlist_exclude $FS2_ULEX_SEC — только в $FS2_ULIST_SEC"
 	fi
 
-	# 7) порты, запись, проверка, уборка
 	tcp="$(_fs2_ports_calc "$out" tcp)"
 	udp="$(_fs2_ports_calc "$out" udp)"
 	[ -n "$tcp" ] && [ -n "$udp" ] && _fs2_ports_write "$tcp" "$udp"
-	# Порты — результат разбора, а не шаг: показываем их только в блоке итога.
 
 	if [ ! -s "$body" ]; then
 		[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$gmf" "$lp" "$body"
@@ -26276,9 +25980,6 @@ E
 		return 1
 	fi
 
-	# переключатель «Пользовательский список» помним между установками:
-	# 1 — добавить list_hosts_user в Domain_TLS, 0 или файла нет — убрать.
-	# по умолчанию список ВЫКЛЮЧЕН, даже если он есть в файле стратегии Flowseal
 	ulw="$(cat "$FS2_DIR/ulist" 2>/dev/null)"
 	ulm=off
 	if [ "$ulw" = 1 ]; then ulm=on; fi
@@ -26305,8 +26006,6 @@ E
 		_fs2_job_done '{"error":"конфиг не прошёл проверку — файл не тронут"}'
 		return 1
 	fi
-	# Доказательство установки: отпечаток блока стратегий, записанного этим вызовом.
-	# Без него карточка не отличит Flowseal от штатного конфига — имена секций общие.
 	_fs2_stamp_put flowseal "$(_fs2_short "$path")"
 	fpnow="$(sed -n 3p "$FS2_DIR/applied" 2>/dev/null)"
 
@@ -26327,8 +26026,6 @@ E
 
 	_fs2_prune blob "$FS2_BLOB" "$need"
 	_fs2_prune luascript "$FS2_LUA" "$lp"
-	# Списки доменов из --hostlist-domains тоже не должны копиться:
-	# секция ищется по тому же хешу, но при смене набора старые остаются висеть.
 	dkeep="$ZM_STATE_DIR/fs2.dkeep.$$"
 	{ cut -f2 "$dmap" 2>/dev/null; cut -f2 "$dxmap" 2>/dev/null; } | grep -v '^$' > "$dkeep"
 	[ "$(wc -l < "$dkeep")" -gt 0 ] && {
@@ -26338,7 +26035,6 @@ E
 	rm -f "$dkeep"
 	_fs2_log 88 "   ✓ неиспользуемые секции убраны"
 
-	# контроль: каждый нужный блоб включён, файл читается
 	bad=0
 	while IFS= read -r vsec; do
 		[ -n "$vsec" ] || continue
@@ -26359,8 +26055,6 @@ E
 		_fs2_log 92 "   ! проблемных блобов или lua: $bad"
 	fi
 
-	# Перезапуск — последнее действие. Сообщаем о нём, когда всё остальное уже доделано:
-	# иначе шаги после него читаются как «работа, которая ещё идёт».
 	if [ "$FS2_RUN" = true ]; then
 		_fs2_log 92 "   ✓ Zapret2 перезапущен и проверен: служба работает"
 	else
@@ -26379,8 +26073,6 @@ E
 	secs="$(cut -f2 "$map" 2>/dev/null | awk 'NF' | tr '\n' ' ')"
 	[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$gmf" "$lp" "$body"
 	mkdir -p "$FS2_DIR"
-	# состояние для карточки: «сейчас используется» берётся отсюда, повторно стратегию не разбираем.
-	# 9-я строка — сколько блоков встало, 11-я — их секции: по ним и сверяемся с конфигом.
 	printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
 		"$path" "$(_fs2_short "$path")" "$gf" "$FS2_YTWS" \
 		"$ovg" "$ovd" "$gft" "$gfu" "${n:-0}" "$(date +%s)" "$secs" "$tcp" "$udp" > "$FS2_DIR/last"
@@ -26395,7 +26087,6 @@ E
 	_fs2_job_done "$res_json"
 }
 
-# Штатный конфиг целиком — файл из репозитория Zapret-Manager.
 fs2_default() {
 	local url="$FS2_DEF_URL" tmp="$ZM_STATE_DIR/fs2.def.$$" n out rc res_json
 	_fs2_job_reset
@@ -26430,7 +26121,6 @@ fs2_default() {
 	n="$(grep -c '^config strategy ' "$tmp" 2>/dev/null)"
 	rm -f "$tmp"
 	rm -f "$FS2_DIR/last"
-	# Штатный конфиг тоже помечаем: иначе карточка не отличит его от Flowseal.
 	_fs2_stamp_put default ""
 	_fs2_log 95 "Готово: стратегий $n"
 	res_json="$(printf '{"ok":true,"installed":%s,"ports_tcp":"%s","ports_udp":"%s","running":%s}' \
@@ -32708,9 +32398,6 @@ _stl_spec() {
 		: > "$STL_TMP/drop.$$"
 		rules="$(printf '%s' "$rules" | awk -v o="$outs" -v D="$STL_TMP/drop.$$" '
 		{
-			# Режем по литералу "},{" через index(): в busybox awk (OpenWrt) третий
-			# аргумент split() — регулярка, и "},{" там не компилируется
-			# («bad regex»), из-за чего список правил выходил пустым.
 			n = 0; s = $0; sep = "},{"
 			while ((k = index(s, sep)) > 0) { p[++n] = substr(s, 1, k - 1); s = substr(s, k + 3) }
 			p[++n] = s
@@ -32722,8 +32409,6 @@ _stl_spec() {
 				}
 				r = r (r == "" ? "" : "},{") p[i]
 			}
-			# Склейка после split("},{") теряет краевые скобки: восстанавливаем их,
-			# иначе при отбросе хвостовых правил JSON ломается (нет закрывающей "фигурной").
 			if (r != "") {
 				if (substr(r, 1, 1) != "{") r = "{" r
 				if (substr(r, length(r), 1) != "}") r = r "}"
@@ -33589,9 +33274,6 @@ _st_warp_ports() {
 		t="$(date -r "$f" +%s 2>/dev/null || echo 0)"
 		chk="$f.chk"
 		if [ $(( $(date +%s) - t )) -lt "$ST_WARP_PORTS_TTL" ]; then
-			# Порты, которые были открыты 12 часов назад, могли закрыть: возраст файла
-			# ничего не говорит о том, что живы UDP-порты. Проверяем кеш дешёвым
-			# рукопожатием, но не чаще раза в 10 минут — иначе лишняя задержка.
 			if [ -z "$3" ] || { [ -f "$chk" ] && [ -z "$(find "$chk" -mmin +10 2>/dev/null)" ]; }; then
 				cat "$f"; return 0
 			fi
@@ -34438,7 +34120,6 @@ _st_tch_build() {
 			G["ai"] = "ИИ и нейросети"; G["media"] = "Видео, музыка и кино"; G["social"] = "Соцсети и мессенджеры"; G["gaming"] = "Игры"
 			G["tech"] = "Технологии и разработка"; G["infra"] = "Хостинги и CDN"; G["regional"] = "Регионы и блокировки"; G["other"] = "Разное"
 			split("ai media social gaming tech infra regional other", ord, " ")
-			# одноимённые со встроенными сервисами списки — тоже отдельными плитками, с пометкой «(Tachyon)»
 			EN["twitter"] = "x"
 			SEP["meta"] = "Meta целиком"; SEP["russia_inside"] = "Россия внутри (сводный)"
 			NM["ru_blocked"] = "Заблокированные в РФ"
@@ -36443,13 +36124,6 @@ _st_dom_norm() {
 _st_srs_dump() {
 	local j="$2.json.$$"
 	if command -v steer >/dev/null 2>&1; then
-		# Один вызов, а не «без meta, потом с meta». Набор бывает сужен по протоколу или
-		# портам, и тогда srs-read без --meta-out отказывает кодом 2 (srsread.c:
-		# «нужен --meta-out, иначе сужение потеряется, а подсети уедут в туннель
-		# целиком»). Первый вызов в такой сборке — гарантенный холостой запуск ядра;
-		# второй даёт тот же результат, что и первый на несуженном наборе. Meta-файл
-		# нужен только чтобы ядро не отказало: сужение всё равно некуда положить
-		# (обвязка proto/ports в спеку не пишет), поэтому он сразу удаляется.
 		if steer srs-read "$1" --out "$2" --prefixes-out "$3" --meta-out "$2.meta.$$" >/dev/null 2>&1; then
 			rm -f "$2.meta.$$"
 			return 0
@@ -37085,7 +36759,6 @@ _st_grp_ids() {
 					if (lk[i] == "" || lk[i] != x || gs[i] || ar[i]) continue
 					if (mp != "" && pa[i] != "" && mp != pa[i]) continue
 					if (ms != "" && sa[i] != "" && ms != sa[i]) continue
-					# При равенстве берём сервер с собственным именем, а не строку с именем группы
 					cnt++; sc = ((mp != "" && mp == pa[i]) * 2 + (ms != "" && ms == sa[i])) * 2 + !gn[i]
 					if (sc > bs) { bs = sc; best = i }
 				}
@@ -37121,7 +36794,6 @@ _st_happ_miss() {
 				if (w[i] in K) hit = 1
 				split(w[i], q, "|"); if (q[2] !~ /^(127\.|localhost$|0\.0\.0\.0$|::1?$|\[::1\]$)/) real = 1
 			}
-			# Заглушка провайдера на 127.0.0.1 («Торренты запрещены», «Подключитесь через Happ») — не сервер
 			if (real && !hit) { S[$1] = 1; printf "%s\"%s\"", (c++ ? "," : ""), j($1) }
 		}' "$ST_SUB_GRPS.all"
 }
@@ -37178,7 +36850,6 @@ _st_grps_json() {
 			for (i = 1; i <= n; i++) if (index(p[i], k "=") == 1) return pdec(substr(p[i], length(k) + 2))
 			return ""
 		}
-		# Состав группы (при повторе имени побеждает последняя строка, как и раньше)
 		function ids_of(gname,    nm, j, z, x, mp, ms, best, bs, cnt, sc, i, out) {
 			if (gname in CACHE) return CACHE[gname]
 			nm = split(GW[gname], W, " ")
@@ -63571,6 +63242,7 @@ function z2StratCard(view) {
 					load(true);
 					if (view.z2EditorLoad) view.z2EditorLoad();
 					if (view.z2BlobLoad) view.z2BlobLoad();
+					if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
 					return true;
 				}, function() { fail(); return false; });
 			}
@@ -63616,6 +63288,7 @@ function z2StratCard(view) {
 					load(true);
 					if (view.z2EditorLoad) view.z2EditorLoad();
 					if (view.z2BlobLoad) view.z2BlobLoad();
+					if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
 					return true;
 				}, function() { fail(); return false; });
 			}
@@ -63656,10 +63329,10 @@ function z2StratCard(view) {
 			var tcpWrap = E('span', { 'class': 'zm-fs2-tag' }, 'TCP');
 			var udpWrap = E('span', { 'class': 'zm-fs2-tag' }, 'UDP');
 			// Панель «что стоит сейчас»: имя набора и его характеристики из последней замены.
-			// Стратегии при смене полей не читаем — разбор только по кнопке «Заменить».
+			// Стратегии при смене полей не читаем — разбор только по кнопке «Применить стратегию».
 			var curBox = E('div', { 'class': 'zm-fs2-cur', 'style': 'display:none' });
 			var ulBox = E('div', {});
-			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Заменить');
+			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Применить стратегию');
 			var checkB = E('button', { 'class': 'cbi-button', 'click': function() { runCheck(); } }, 'Проверить');
 			var note = E('p', { 'class': 'zm-hint zm-fs2-note', 'style': 'margin:8px 0 0' });
 			var logEl = E('pre', { 'class': 'zm-log' });
@@ -63884,7 +63557,7 @@ function z2StratCard(view) {
 				}).catch(function() {});
 			}
 
-			// Один запрос при открытии вкладки: список файлов + что стоит сейчас. Дальше — только по «Заменить».
+			// Один запрос при открытии вкладки: список файлов + что стоит сейчас. Дальше — только по «Применить стратегию».
 			function loadFiles() {
 				if (!fileSel.options.length) say('Спрашиваем список стратегий у GitHub…');
 				return zm.fs2List().then(function(res) {
@@ -63921,7 +63594,7 @@ function z2StratCard(view) {
 				}).catch(function(e) { say(why(e), true); });
 			}
 
-			// первые ~секунду после «Заменить» может прилететь ещё результат прошлой операции:
+			// первые ~секунду после «Применить стратегию» может прилететь ещё результат прошлой операции:
 			// его не показываем и не даём ему остановить опрос.
 			function drawJob(j) {
 				if (!j || !j.ok) return;
@@ -63977,6 +63650,7 @@ function z2StratCard(view) {
 				zm.changed({ svc: 'zapret2' });
 				if (view.z2StratLoad) view.z2StratLoad();
 				if (view.z2BlobLoad) view.z2BlobLoad();
+				if (view.z2InfoRefresh) view.z2InfoRefresh(2500);
 			}
 
 			function apply() {
@@ -64048,7 +63722,7 @@ function z2StratCard(view) {
 				E('h3', {}, 'Стратегии Flowseal'),
 				E('p', { 'class': 'zm-hint' },
 					'Стратегия из Flowseal/zapret-discord-youtube встаёт вместо всех текущих блоков Zapret2. ' +
-					'Сначала выставьте, что нужно, и нажмите «Заменить» — файл читается и применяется только в этот момент. ' +
+					'Сначала выставьте, что нужно, и нажмите «Применить стратегию» — файл читается и применяется только в этот момент. ' +
 					'Порты захвата, списки, домены, ipset, блобы и lua подставляются из файла и доскачиваются сами.'),
 				curBox,
 				// Все поля в одном блоке: подписи одной колонкой, поля одной ширины.
@@ -64295,6 +63969,7 @@ function z2StratCard(view) {
           zm.changed({ svc: 'zapret2' });
           if (view.z2StratLoad) view.z2StratLoad();
           if (view.z2BlobLoad) view.z2BlobLoad();
+          if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
           return true;
         }, function() { fail(); return false; });
       }
@@ -64342,6 +64017,85 @@ function z2StratCard(view) {
 			view.z2EditorLoad = function() { if (!bar.dirty()) load(true); };
 			return panel;
 		}
+
+		// Сводка «что применено» для карточки Zapret2 — как в карточке Zapret:
+		// стратегия из конфига и включённые блоки. Один запрос при открытии вкладки,
+		// дальше кэш: карточка перерисовывается на каждый переключатель и статус.
+		var z2InfoCache = { at: 0, data: null }, z2InfoBox = null;
+
+		function z2InfoLoad() {
+			if (z2InfoCache.data && Date.now() - z2InfoCache.at < 20000) return Promise.resolve(z2InfoCache.data);
+			function ask(fn) {
+				try {
+					return fn().then(function(r) { return (r && !r.error) ? r : null; }, function() { return null; });
+				} catch (e) { return Promise.resolve(null); }
+			}
+			return Promise.all([ ask(zm.fs2List), ask(zm.z2StratGet) ]).then(function(r) {
+				var o = { cur: (r[0] && r[0].cur) || {}, items: (r[1] && r[1].items) || [] };
+				z2InfoCache = { at: Date.now(), data: o };
+				return o;
+			}, function() { return { cur: {}, items: [] }; });
+		}
+
+		function z2InfoFill(box, o) {
+			box.innerHTML = '';
+			var cur = o.cur || {}, list = o.items || [], on = [], rows = [], i, v;
+			var face = function(x) { return String(x || '').replace(/\.bin$/, ''); };
+			var chip = function(cls, text, title) {
+				return E('span', { 'class': 'zm-badge ' + cls, 'title': title || '' }, [ E('span', { 'class': 'zm-dot' }), text ]);
+			};
+			var part = function(text, title) { return E('span', { 'class': 'zm-zc-part', 'title': title || '' }, text); };
+			var row = function(label, vals) {
+				return E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, label),
+					E('span', { 'style': 'display:inline-flex; gap:8px; flex-wrap:wrap; align-items:center' }, vals) ]);
+			};
+			for (i = 0; i < list.length; i++) if (list[i].on) on.push(face(list[i].name));
+			// Стратегия: подтверждённая Flowseal, штатная из пакета или не подтверждённая
+			var org = String(cur.origin || ''), name = face(cur.name || cur.was);
+			if (org === 'default') name = 'штатная Zapret2';
+			if (name) {
+				v = [ E('b', {}, name) ];
+				if (org === 'flowseal') v.push(chip('zm-ok', 'применена', 'Конфиг совпадает с набором, записанным при применении'));
+				else if (org === 'default') v.push(chip('zm-sx-info', 'из пакета', 'Стоит штатный конфиг Zapret2 — свой набор не применяли'));
+				else v.push(chip('zm-warn', 'не подтверждена', 'Нет отпечатка: конфиг правили вручную или снаружи'));
+				rows.push(row('Стратегия', v));
+			}
+			// Включённые блоки — секции config strategy с option enabled '1'
+			if (list.length) {
+				v = [];
+				if (!on.length) v.push(chip('zm-off', 'блоки не включены', 'Все секции config strategy выключены — Zapret2 не обрабатывает трафик'));
+				else {
+					v.push(chip('zm-ok', 'блоков ' + on.length, 'Включено секций config strategy: ' + on.length + ' из ' + list.length));
+					for (i = 0; i < on.length && i < 8; i++) v.push(part(on[i]));
+					if (on.length > 8) v.push(part('+' + (on.length - 8), on.slice(8).join(' ')));
+				}
+				rows.push(row('Включено', v));
+			}
+			// Параметры применённого набора: порты, игровой фильтр, фейки, YouTube
+			v = [];
+			if (cur.ports_tcp) v.push(part('TCP ' + cur.ports_tcp));
+			if (cur.ports_udp) v.push(part('UDP ' + cur.ports_udp));
+			if (cur.gf && cur.gf !== 'disabled') {
+				var gt = String(cur.gf_tcp || '—'), gu = String(cur.gf_udp || '—');
+				v.push(part('игровой фильтр ' + (gt === gu ? gt : 'TCP ' + gt + ' · UDP ' + gu)));
+			}
+			if (cur.game) v.push(part('фейк game ' + face(cur.game)));
+			if (cur.discord) v.push(part('фейк discord ' + face(cur.discord)));
+			if (cur.ytws && cur.ytws !== 'disabled') v.push(part('YouTube ' + String(cur.ytws).replace(/^ws-/, '')));
+			if (v.length) rows.push(row('Параметры', v));
+			for (i = 0; i < rows.length; i++) box.appendChild(rows[i]);
+			box.style.display = rows.length ? '' : 'none';
+		}
+
+		function z2InfoRefresh(delay) {
+			z2InfoCache = { at: 0, data: null };
+			if (!z2InfoBox) return;
+			var box = z2InfoBox;
+			setTimeout(function() {
+				z2InfoLoad().then(function(o) { z2InfoFill(box, o); }, function() {});
+			}, delay || 0);
+		}
+		view.z2InfoRefresh = z2InfoRefresh;
 
 		function renderCards(d) {
 			cards.innerHTML = '';
@@ -64442,6 +64196,10 @@ function z2StratCard(view) {
 							renderCards(res);
 						}).catch(function() { view.vsBusy = false; zm.toast('Роутер не ответил', 'error'); renderCards(d); });
 					}, !!(view.busy2 || view.vsBusy)));
+				// Что применено сейчас: строки заполняются, когда роутер ответит
+				z2InfoBox = E('div', { 'style': 'display:none' });
+				z2Card.appendChild(z2InfoBox);
+				(function(box) { z2InfoLoad().then(function(o) { z2InfoFill(box, o); }, function() {}); })(z2InfoBox);
 			}
 
 			var z2Container = E('div', {});
