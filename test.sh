@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.111
+# Version: 5.112
 ZM_VERSION_EOF
 set -e
 
@@ -24769,6 +24769,154 @@ _ws_enabled() {
 	' "$f" 2>/dev/null | grep -q 1
 }
 
+# --- WS стратегия GooglevideoWS -------------------------------------------------
+# Раньше секция ожидалась из внешнего файла: FS2_YTWS_BASE подставлялся вместо
+# плейсхолдеров %YoutubeWSProfile% / %YoutubeWSOptions%. Ни один файл Flowseal
+# (.bat в репозитории и в Flowseal_str.zip) и ни один штатный конфиг этих
+# плейсхолдеров не содержит, поэтому секция не создавалась никогда — ни один
+# WS-профиль не включался, а 50-wssize.sh не устанавливался. Теперь секция
+# пишется самим патчем ровно в том виде, который подтверждён Flowseal.
+
+_ws_lua_ready() {
+	local n hit
+	for n in wssize-retry.lua wssize-compensate.lua; do
+		hit=""
+		if command -v _fs2_lua_fetch >/dev/null 2>&1 && _fs2_lua_fetch "$n"; then
+			hit="$FS2_LUA_HIT"
+		elif [ -s "/opt/zapret2/lua/$n" ]; then
+			hit="/opt/zapret2/lua/$n"
+		elif [ -n "${FS2_LUA:-}" ] && [ -s "$FS2_LUA/$n" ]; then
+			hit="$FS2_LUA/$n"
+		fi
+		[ -n "$hit" ] || return 1
+		case "$n" in
+			wssize-retry.lua) WS_LUA_RETRY="$hit" ;;
+			wssize-compensate.lua) WS_LUA_COMP="$hit" ;;
+		esac
+	done
+	[ -n "$WS_LUA_RETRY" ] && [ -n "$WS_LUA_COMP" ]
+}
+
+_ws_script_lines() {
+	case "$1" in
+		ws-disorder2)
+			printf '%s\n' \
+				'--name=GooglevideoWS' \
+				'--ipcache-hostname=1' \
+				'--hostlist-domains=googlevideo.com' \
+				'--payload=all' \
+				'--in-range=-s1' \
+				'--lua-desync=wssize_first_retry' \
+				'--lua-desync=wssize_compensate' \
+				'--in-range=x' \
+				'--lua-desync=wssize:wsize=1:scale=1' \
+				'--payload=tls_client_hello' \
+				'--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=seq:ip_id_conn' ;;
+		ws-fake)
+			printf '%s\n' \
+				'--name=GooglevideoWS' \
+				'--ipcache-hostname=1' \
+				'--hostlist-domains=googlevideo.com' \
+				'--payload=all' \
+				'--in-range=-s1' \
+				'--lua-desync=wssize_first_retry' \
+				'--lua-desync=wssize_compensate' \
+				'--in-range=x' \
+				'--lua-desync=wssize:wsize=1:scale=1' \
+				'--payload=tls_client_hello' \
+				'--blob=gz:0x00000000' \
+				'--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=rnd:repeats=5' \
+				'--lua-desync=multidisorder:pos=1,midsld:ip_id=rnd' ;;
+		*)
+			printf '%s\n' \
+				'--name=GooglevideoWS' \
+				'--ipcache-hostname=1' \
+				'--hostlist-domains=googlevideo.com' \
+				'--payload=all' \
+				'--in-range=-s1' \
+				'--lua-desync=wssize_first_retry' \
+				'--lua-desync=wssize_compensate' \
+				'--in-range=x' \
+				'--lua-desync=wssize:wsize=1:scale=1' \
+				'--payload=tls_client_hello' \
+				'--lua-desync=multidisorder:pos=1,midsld-1:ip_id=seq:ip_id_conn' ;;
+	esac
+}
+
+# переписать секцию GooglevideoWS в каноническом виде (убрать старые блоки)
+_ws_section_write() {
+	local f="$1" v="$2" tmp script
+	[ -f "$f" ] || return 1
+	script="$(_ws_script_lines "$v")" || return 1
+	[ -n "$script" ] || return 1
+	tmp="$f.wsw.$$"
+	WSSEC="$script" WSLR="${WS_LUA_RETRY:-}" WSLC="${WS_LUA_COMP:-}" awk '
+		function q(s) { gsub(/\047/, "", s); gsub(/"/, "", s); return s }
+		BEGIN {
+			n = split(ENVIRON["WSSEC"], L, "\n")
+			sec = "config strategy \047GooglevideoWS\047\n"
+			sec = sec "\toption enabled \0471\047\n"
+			sec = sec "\toption port \047443\047\n"
+			sec = sec "\tlist filter_l3 \047ipv4\047\n"
+			sec = sec "\tlist protocol \047tcp\047\n"
+			sec = sec "\toption script \047"
+			for (i = 1; i <= n; i++) sec = sec (i > 1 ? "\n" : "") L[i]
+			sec = sec "\047\n\n"
+			full = ""
+			if (ENVIRON["WSLR"] != "")
+				full = full "config luascript \047lua_wssize_retry\047\n\toption path \047" ENVIRON["WSLR"] "\047\n\toption enabled \0471\047\n\n"
+			if (ENVIRON["WSLC"] != "")
+				full = full "config luascript \047lua_wssize_compensate\047\n\toption path \047" ENVIRON["WSLC"] "\047\n\toption enabled \0471\047\n\n"
+			full = full sec
+		}
+		/^config / {
+			kill = 0; nm = q($0)
+			if ($0 ~ /^config strategy /) { sub(/^config strategy /, "", nm); if (nm == "GooglevideoWS") kill = 1 }
+			else if ($0 ~ /^config luascript /) { sub(/^config luascript /, "", nm); if (nm == "lua_wssize_retry" || nm == "lua_wssize_compensate") kill = 1 }
+			skip = kill
+			if (skip) next
+		}
+		skip { next }
+		!ins && /^config strategy / { printf "%s", full; ins = 1 }
+		{ print }
+		END { if (!ins) printf "%s%s", (NR ? "\n" : ""), full }
+	' "$f" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+	[ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$f" 2>/dev/null || { rm -f "$tmp"; return 1; }
+	return 0
+}
+
+_ws_section_ensure() {
+	local f="$1" v="$2"
+	[ -f "$f" ] || return 1
+	if ! _ws_lua_ready; then
+		echo "   · WS-профиль пропущен: не удалось получить wssize-retry.lua / wssize-compensate.lua" >&2
+		return 0
+	fi
+	_ws_section_write "$f" "$v"
+}
+
+_ws_section_drop() {
+	local f="$1" tmp
+	[ -f "$f" ] || return 0
+	tmp="$f.wsd.$$"
+	WSLR="${WS_LUA_RETRY:-}" WSLC="${WS_LUA_COMP:-}" awk '
+		function q(s) { gsub(/\047/, "", s); gsub(/"/, "", s); return s }
+		/^config / {
+			kill = 0; nm = q($0)
+			if ($0 ~ /^config strategy /) { sub(/^config strategy /, "", nm); if (nm == "GooglevideoWS") kill = 1 }
+			else if ($0 ~ /^config luascript /) { sub(/^config luascript /, "", nm); if (nm == "lua_wssize_retry" || nm == "lua_wssize_compensate") kill = 1 }
+			skip = kill
+			if (skip) next
+		}
+		skip { next }
+		{ print }
+	' "$f" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+	[ -s "$tmp" ] && mv -f "$tmp" "$f" 2>/dev/null
+	rm -f "$tmp" 2>/dev/null
+	return 0
+}
+
 _ws_nft_sync() {
 	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
 	if [ -f "$f" ] && _ws_present "$f" && _ws_enabled "$f"; then
@@ -25838,6 +25986,12 @@ _fs2_put() {
 		{ if (started && !done) { printf "%s", ins; done = 1 } print }
 		END { if (!done) printf "\n%s", ins }' > "$tmp" ||
 		{ rm -f "$tmp"; printf '{"error":"%s"}\n' "$(esc "не удалось собрать конфиг")"; return 1; }
+	# WS-профиль пишется здесь, до проверки и записи конфига.
+	if [ "${FS2_YTWS:-}" = disabled ]; then
+		_ws_section_drop "$tmp"
+	else
+		_ws_section_ensure "$tmp" "${FS2_YTWS:-$FS2_YTWS_DEF}"
+	fi
 	_ws_off && _ws_set_enabled "$tmp" 0
 	_z2c_valid "$tmp" || {
 		rm -f "$tmp"
