@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.123
+# Version: 5.124
 ZM_VERSION_EOF
 set -e
 
@@ -22,13 +22,23 @@ _zmi_say() { echo -e "${CYAN}==>${NC} $*"; }
 _zmi_ok() { echo -e "   ${GREEN}✓${NC} $*"; }
 _zmi_step() { echo -e "   → $*"; }
 _zmi_warn() { echo -e "   ${YELLOW}!${NC} $*"; }
-if ! command -v uci >/dev/null 2>&1 || { ! command -v apk >/dev/null 2>&1 && ! command -v opkg >/dev/null 2>&1; }; then
-    printf '%s\n' 'Нужны OpenWrt, uci и пакетный менеджер apk или opkg.' >&2; exit 1
+_zm_pm_which() {
+	if [ -f /lib/apk/db/installed ] && command -v apk >/dev/null 2>&1; then echo apk; return 0; fi
+	if command -v opkg >/dev/null 2>&1 && [ -f /usr/lib/opkg/status ]; then echo opkg; return 0; fi
+	if command -v apk >/dev/null 2>&1; then echo apk; return 0; fi
+	if command -v opkg >/dev/null 2>&1; then echo opkg; return 0; fi
+	echo ""
+}
+if ! command -v uci >/dev/null 2>&1 || [ -z "$(_zm_pm_which)" ]; then
+	printf '%s\n' 'Нужны OpenWrt, uci и пакетный менеджер apk или opkg.' >&2; exit 1
 fi
-if command -v apk >/dev/null 2>&1; then PM="apk"; INSTALL="apk add"
-else PM="opkg"; INSTALL="opkg install"; fi
+PM="$(_zm_pm_which)"
+if [ "$PM" = apk ]; then INSTALL="apk add"
+else INSTALL="opkg install"; fi
 _zmi_has() {
-	if [ "$PM" = apk ]; then apk info -e "$1" >/dev/null 2>&1
+	if [ "$PM" = apk ]; then
+		[ -f /lib/apk/db/installed ] && awk -v p="$1" '$0 == "P:" p { f = 1; exit } END { exit !f }' /lib/apk/db/installed && return 0
+		apk info -e "$1" >/dev/null 2>&1
 	else opkg list-installed 2>/dev/null | grep -q "^$1 "; fi
 }
 _zmi_pkg() {
@@ -632,12 +642,23 @@ PORTS_UDP="88,1024-2407,2409-4499,4502-19293,19345-49999,50101-65535"
 PORTS_TCP="2099,2802,2302,2502,3478-3480,3724,6000-8000,8085,8090,8100,8903,8904,25565,27015-27030,27036-27037,35500-35600,50001,60442"
 { [ -d "$JOBS_DIR" ] && [ -d "$ZM_STATE_DIR" ]; } || mkdir -p "$JOBS_DIR" "$ZM_STATE_DIR" 2>/dev/null
 
-if command -v opkg >/dev/null 2>&1; then
-	PKG="opkg"; PKG_ADD="opkg install"; PKG_DEL="opkg remove"; PKG_UPD="opkg update"
-	RAZ="ipk"
-else
+# Единый выбор пакетного менеджера, тот же, что в установщике. Раньше установщик смотрел
+# на наличие apk, backend — на наличие opkg, а модуль podkop — на файл /etc/apk/repositories,
+# которого на OpenWrt 25.12 нет (фиды лежат в /etc/apk/repositories.d/). Из-за этого панель
+# на apk-системе звала несуществующий opkg. Теперь решает база установленных пакетов.
+_zm_pm_which() {
+	if [ -f /lib/apk/db/installed ] && command -v apk >/dev/null 2>&1; then echo apk; return 0; fi
+	if command -v opkg >/dev/null 2>&1 && [ -f /usr/lib/opkg/status ]; then echo opkg; return 0; fi
+	if command -v apk >/dev/null 2>&1; then echo apk; return 0; fi
+	if command -v opkg >/dev/null 2>&1; then echo opkg; return 0; fi
+	echo ""
+}
+if [ "$(_zm_pm_which)" = apk ]; then
 	PKG="apk"; PKG_ADD="apk add --allow-untrusted"; PKG_DEL="apk del"; PKG_UPD="apk update"
 	RAZ="apk"
+else
+	PKG="opkg"; PKG_ADD="opkg install"; PKG_DEL="opkg remove"; PKG_UPD="opkg update"
+	RAZ="ipk"
 fi
 
 _ZM_CTL="$(printf '[\001-\037]')"
@@ -1777,7 +1798,7 @@ _zm_px_foreign() {
 }
 _apk_ver() {
 	local v=""
-	if [ -s /lib/apk/db/installed ]; then v="$(awk -v p="$1" '/^P:/ { x = (substr($0, 3) == p) } x && /^V:/ { print substr($0, 3); exit }' /lib/apk/db/installed)"
+	if [ -f /lib/apk/db/installed ]; then v="$(awk -v p="$1" '/^P:/ { x = (substr($0, 3) == p) } x && /^V:/ { print substr($0, 3); exit }' /lib/apk/db/installed)"
 	else v="$(apk info -v 2>/dev/null | sed -n "s/^$1-\([0-9][^ ]*\)\$/\1/p" | head -n1)"; fi
 	[ -n "$v" ] && printf '%s\n' "$v"
 }
@@ -28479,13 +28500,19 @@ _pkx_style() {
 _pkx_jesc() { printf '%s' "$1" | tr '\n\t\r' '   ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 
 _pkx_pm() {
-	if [ -f /etc/apk/repositories ] && command -v apk > /dev/null 2>&1; then echo apk; else echo opkg; fi
+	# Было: [ -f /etc/apk/repositories ] — на OpenWrt 25.12 такого файла нет, фиды в
+	# /etc/apk/repositories.d/distfeeds.list, и панель считала систему opkg-овой.
+	if command -v _zm_pm_which > /dev/null 2>&1; then _zm_pm_which; return 0; fi
+	if [ -f /lib/apk/db/installed ] && command -v apk > /dev/null 2>&1; then echo apk; return 0; fi
+	if command -v opkg > /dev/null 2>&1; then echo opkg; return 0; fi
+	if command -v apk > /dev/null 2>&1; then echo apk; return 0; fi
+	echo ""
 }
 
 _pkx_ver() {
-	local v=""
-	[ -f /usr/lib/opkg/status ] && v="$(sed -n '/^Package: podkop-exp$/,/^$/p' /usr/lib/opkg/status 2> /dev/null | sed -n 's/^Version: //p' | head -n1)"
-	[ -n "$v" ] || v="$(apk info -v podkop-exp 2> /dev/null | head -n1 | sed 's/^podkop-exp-//')"
+	local v
+	v="$(_pkx_pkg_ver podkop-exp)"
+	[ "$v" = "?" ] && v=""
 	printf '%s' "$v" | sed 's/-r[0-9][0-9]*$//'
 }
 
@@ -28493,7 +28520,12 @@ _pkx_running() { pidof podkop > /dev/null 2>&1; }
 
 _pkx_auto() { ls /etc/rc.d/S*podkop > /dev/null 2>&1 && echo 1 || echo 0; }
 
-_pkx_installed() { [ -x "$PKX_BIN" ] || [ -n "$(_pkx_ver)" ]; }
+_pkx_installed() {
+	[ -n "$(_pkx_pkg_ver podkop-exp)" ] && return 0
+	[ -n "$(_pkx_pkg_ver luci-app-podkop-exp)" ] && return 0
+	[ -x "$PKX_BIN" ] && return 0
+	return 1
+}
 
 _pkx_sget() { uci -q get "podkop.settings.$1" 2> /dev/null; }
 
@@ -28515,11 +28547,29 @@ _pkx_latest_fetch() {
 	printf '%s' "$t"
 }
 
+_pkx_pkg_ver() {
+	# Версия установленного пакета из базы: apk (P:/V:) или opkg (Package:/Version:).
+	local p="$1" v=""
+	if [ -f /lib/apk/db/installed ]; then
+		v="$(awk -v p="$p" '/^P:/ { x = (substr($0, 3) == p) } x && /^V:/ { print substr($0, 3); exit }' /lib/apk/db/installed 2> /dev/null)"
+	fi
+	if [ -z "$v" ] && [ -f /usr/lib/opkg/status ]; then
+		v="$(awk -v p="$p" '$1 == "Package:" { x = ($2 == p) } x && $1 == "Version:" { print $2; exit }' /usr/lib/opkg/status 2> /dev/null)"
+	fi
+	if [ -z "$v" ] && command -v apk > /dev/null 2>&1 && apk info -e "$p" > /dev/null 2>&1; then
+		v="?"
+	fi
+	printf '%s' "$v"
+}
+
 _pkx_conflicts() {
-	local out=""
-	[ -f /usr/lib/opkg/status ] && out="$(sed -n 's/^Package: \(sing-box[^ ]*\|xray[^ ]*\|podkop\)$/\1/p' /usr/lib/opkg/status 2> /dev/null | grep -v '^podkop-exp$' | head -n5 | tr '\n' ' ')"
-	[ -n "$out" ] || out="$(apk info -e sing-box sing-box-tiny xray-core 2> /dev/null | tr '\n' ' ')"
-	printf '%s' "$out" | sed 's/ *$//'
+	# Что мешает podkop-exp. Раньше на apk-системе список выходил пустым: apk info -e
+	# ничего не печатает, только возвращает код.
+	local out="" p
+	for p in sing-box sing-box-tiny sing-box-extended xray-core xray podkop podkop-plus podkop-engine podkop-engine-full; do
+		[ -n "$(_pkx_pkg_ver "$p")" ] && out="$out $p"
+	done
+	printf '%s' "$out" | sed 's/^ *//; s/ *$//'
 }
 
 # ---- запись настроек -------------------------------------------------------
@@ -28817,35 +28867,85 @@ _pkx_do_install() {
 	return 1
 }
 
+_pkx_family() {
+	# Порядок — от фронтендов к движку. apk не удалит podkop-engine, пока стоит podkop:
+	# podkop от него зависит (объявляет PROVIDES: sing-box). Поэтому одной транзакцией,
+	# но в списке сначала страницы и podkop, в конце движок.
+	printf '%s\n' luci-i18n-podkop-exp-ru luci-i18n-podkop-ru \
+		luci-app-podkop-exp podkop-exp luci-app-podkop podkop \
+		podkop-engine podkop-engine-full
+}
+
+_pkx_apk_del() {
+	local list="$1"
+	[ -n "$list" ] || return 0
+	apk del $list 2>&1 && return 0
+	apk del --force-broken-world $list 2>&1 && return 0
+	apk del --force-broken-world --force-non-repository $list 2>&1 && return 0
+	return 1
+}
+
+_pkx_left() {
+	local out="" p
+	for p in "$@"; do
+		[ -n "$(_pkx_pkg_ver "$p")" ] && out="$out $p"
+	done
+	printf '%s' "$out" | sed 's/^ *//'
+}
+
 _pkx_do_remove() {
-	local pm f t left
+	local pm f p left="" had="" proc
 	pm="$(_pkx_pm)"
 
 	_pkx_say "Удаляем Podkop Exp"
-	if [ -x "$PKX_SVC" ]; then
-		"$PKX_SVC" stop > /dev/null 2>&1
-		"$PKX_SVC" disable > /dev/null 2>&1
-	fi
+	_pkx_step "Пакетный менеджер роутера: $pm"
+
+	for f in "$PKX_SVC" /etc/init.d/podkop-engine; do
+		[ -x "$f" ] && { "$f" stop > /dev/null 2>&1; "$f" disable > /dev/null 2>&1; }
+	done
 	[ -x "$PKX_EARLY" ] && "$PKX_EARLY" disable > /dev/null 2>&1
 	_pkx_ok "Служба остановлена, автозапуск выключен"
 
-	_pkx_step "Убираем пакеты: podkop-exp, luci-app-podkop-exp, luci-i18n-podkop-exp-ru"
-	if [ "$pm" = apk ]; then
-		apk del podkop-exp luci-app-podkop-exp luci-i18n-podkop-exp-ru 2>&1 | _pkx_style
+	for p in $(_pkx_family); do
+		[ -n "$(_pkx_pkg_ver "$p")" ] && had="$had $p"
+	done
+	had="$(_pkx_left $had)"
+	if [ -n "$had" ]; then
+		_pkx_step "Убираем семейство podkop целиком: $(printf '%s' "$had" | tr ' ' ',')"
+		_pkx_step "podkop и podkop-engine тоже: рядом с podkop-exp они не работают"
 	else
-		opkg remove podkop-exp luci-app-podkop-exp luci-i18n-podkop-exp-ru 2>&1 | _pkx_style
+		_pkx_step "Пакетов podkop в базе нет — убираем только хвосты"
 	fi
-	if _pkx_installed; then
-		_pkx_warn "С первого раза не ушло — пробуем с --force-depends"
+
+	if [ -n "$had" ]; then
 		if [ "$pm" = apk ]; then
-			apk del podkop-exp 2>&1 | _pkx_style
+			_pkx_apk_del "$had" | _pkx_style
 		else
-			opkg remove --force-depends podkop-exp luci-app-podkop-exp 2>&1 | _pkx_style
+			opkg remove --force-depends $had 2>&1 | _pkx_style
 		fi
 	fi
-	if _pkx_installed; then
-		_pkx_err "Пакет остался на месте: $(_pkx_ver)"
-		_pkx_step "Проверьте вывод $pm выше: обычно мешает занятый файл"
+
+	left="$(_pkx_left $had)"
+	if [ -n "$left" ]; then
+		_pkx_warn "С первого раза не ушло: $(printf '%s' "$left" | tr ' ' ',') — пробуем принудительно"
+		if [ "$pm" = apk ]; then
+			_pkx_apk_del "$left" | _pkx_style
+		else
+			opkg remove --force-depends --force-remove $left 2>&1 | _pkx_style
+		fi
+	fi
+
+	left="$(_pkx_left $had)"
+	if [ -n "$left" ]; then
+		_pkx_err "Пакет остался на месте: $(printf '%s' "$left" | tr ' ' ',')"
+		if [ "$pm" = apk ]; then
+			_pkx_step "Причина обычно в зависимости: podkop держится за podkop-engine. Сначала podkop, потом движок"
+			_pkx_step "Вручную: apk del --force-broken-world $left"
+			_pkx_step "Заменить движок на штатный sing-box: apk add sing-box '!podkop-engine'"
+		else
+			_pkx_step "Причина обычно в зависимости: сначала podkop, потом podkop-engine"
+			_pkx_step "Вручную: opkg remove --force-depends $left"
+		fi
 		return 1
 	fi
 	_pkx_ok "Пакеты удалены"
@@ -28856,30 +28956,36 @@ _pkx_do_remove() {
 		rm -f "$PKX_CONF" 2> /dev/null
 		[ -f "$PKX_CONF.removed" ] && _pkx_step "Копия настроек: $PKX_CONF.removed"
 	fi
-	for f in /etc/config/podkop-opkg /etc/config/podkop.apk-new /etc/config/podkop.pre-0.8.8; do
+	for f in /etc/config/podkop-opkg /etc/config/podkop.apk-new; do
 		rm -f "$f" 2> /dev/null
 	done
-	for f in "$PKX_SVC" "$PKX_EARLY"; do rm -f "$f" 2> /dev/null; done
-	for f in /etc/rc.d/S*podkop /etc/rc.d/K*podkop; do rm -f "$f" 2> /dev/null; done
-	rm -rf /tmp/podkop /tmp/podkop-exp /var/etc/podkop "$PKX_PAGE" 2> /dev/null
-	for f in /usr/share/rpcd/acl.d/*podkop*; do rm -f "$f" 2> /dev/null; done
+	# Настройки прежнего podkop 0.7 (podkop.pre-0.8.8) — это бэкап, а не мусор: уносим в /root.
+	for f in /etc/config/podkop.pre-0.8.8 /etc/config/podkop.pre-0.8.8-*; do
+		[ -e "$f" ] || continue
+		mv -f "$f" "/root/$(basename "$f").zm-keep" 2> /dev/null &&
+			_pkx_step "Настройки прежнего podkop сохранены: /root/$(basename "$f").zm-keep"
+	done
+	for f in "$PKX_SVC" "$PKX_EARLY" /etc/init.d/podkop-engine; do rm -f "$f" 2> /dev/null; done
+	for f in /etc/rc.d/S*podkop /etc/rc.d/K*podkop /etc/rc.d/*podkop-engine; do rm -f "$f" 2> /dev/null; done
+	rm -rf /tmp/podkop /tmp/podkop-exp /var/etc/podkop /usr/libexec/podkop-engine "$PKX_PAGE" 2> /dev/null
+	for f in /usr/share/rpcd/acl.d/*podkop* /usr/share/luci/menu.d/*podkop*; do rm -f "$f" 2> /dev/null; done
 	_pkx_ok "Настройки, служба и файлы страницы убраны"
 
 	_pkx_step "Возвращаем сеть и DNS"
 	if command -v nft > /dev/null 2>&1; then
-		for t in $(nft list tables 2> /dev/null | awk '{ print $2 " " $3 }' | grep -i podkop); do
-			nft delete table $t > /dev/null 2>&1 && _pkx_step "Правила firewall убраны: $t"
+		for f in $(nft list tables 2> /dev/null | awk '{ print $2 " " $3 }' | grep -i podkop); do
+			nft delete table $f > /dev/null 2>&1 && _pkx_step "Правила firewall убраны: $f"
 		done
 	fi
-	[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq restart > /dev/null 2>&1 && _pkx_step "dnsmasq перезапущен — DNS провайдера снова в силе"
+	[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq restart > /dev/null 2>&1 &&
+		_pkx_step "dnsmasq перезапущен — DNS провайдера снова в силе"
 	[ -x /etc/init.d/network ] && /etc/init.d/network reload > /dev/null 2>&1
 	_pkx_ok "Сеть и DNS возвращены как были"
 
-	left="$(pidof podkop 2> /dev/null)"
-	[ -n "$left" ] && { pkill -f /usr/bin/podkop > /dev/null 2>&1; _pkx_step "Снят оставшийся процесс podkop"; }
+	proc="$(pidof podkop 2> /dev/null)"
+	[ -n "$proc" ] && { pkill -f /usr/bin/podkop > /dev/null 2>&1; _pkx_step "Снят оставшийся процесс podkop"; }
 
 	_pkx_ok "Podkop Exp удалён с роутера"
-	_pkx_step "sing-box и xray не тронуты: их используют Forkozz и Steer"
 	_pkx_step "Вернуть настройки: mv $PKX_CONF.removed $PKX_CONF"
 	return 0
 }
