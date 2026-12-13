@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.127
+# Version: 5.128
 ZM_VERSION_EOF
 set -e
 
@@ -28534,6 +28534,8 @@ _pkx_style() {
 		-e "s/${esc}\[31;1m/   ✗ /g" \
 		-e "s/${esc}\[[0-9;]*[A-Za-z]//g" \
 		-e 's/\r$//' \
+		-e 's/^[[:space:]]*\* Command failed: ubus call service delete.*/   . Служба уже была остановлена — это норма, идём дальше/' \
+		-e '/^[[:space:]]*Executing .*deinstall$/d' \
 		-e 's/[[:space:]]*$//' |
 	awk 'NF {
 		if (substr($0, 1, 4) == "==> ") { print; fflush(); next }
@@ -29228,7 +29230,7 @@ _pkx_do_remove() {
 	pm="$(_pkx_pm)"
 
 	_pkx_say "Удаляем Podkop Exp"
-	_pkx_step "Пакетный менеджер роутера: $pm"
+	_pkx_step "Ставим пакеты на удаление — обычно 10–30 секунд, страницу можно не закрывать"
 
 	for f in "$PKX_SVC" /etc/init.d/podkop-engine; do
 		[ -x "$f" ] && { "$f" stop > /dev/null 2>&1; "$f" disable > /dev/null 2>&1; }
@@ -29241,8 +29243,8 @@ _pkx_do_remove() {
 	done
 	had="$(_pkx_left $had)"
 	if [ -n "$had" ]; then
-		_pkx_step "Убираем семейство podkop целиком: $(printf '%s' "$had" | tr ' ' ',')"
-		_pkx_step "podkop и podkop-engine тоже: рядом с podkop-exp они не работают"
+		_pkx_step "Удаляем пакеты: $(printf '%s' "$had" | tr ' ' ',')"
+		_pkx_step "Вместе с ними уйдут podkop и podkop-engine — вдвоём они не работают"
 	else
 		_pkx_step "Пакетов podkop в базе нет — убираем только хвосты"
 	fi
@@ -29284,29 +29286,18 @@ _pkx_do_remove() {
 	# Копию настроек кладём в /root: в /etc/config не должно остаться ничего с именем
 	# podkop. Файл .removed uci не читает, а в каталоге выглядит как недоделанное
 	# удаление — на него и была жалоба.
+	# Копий в /root не делаем: после удаления на роутере не должно оставаться ничего.
+	# Кому нужна подписка на будущее — её сохраняют ссылкой, а не файлом в корне.
 	PKX_KEEP=""
-	if [ -f "$PKX_CONF" ] || [ -f "$PKX_CONF.removed" ]; then
-		PKX_KEEP="/root/podkop-config-$(date +%Y%m%d-%H%M%S)"
-		{
-			[ -f "$PKX_CONF" ] && cat "$PKX_CONF"
-			[ -f "$PKX_CONF.removed" ] && cat "$PKX_CONF.removed"
-		} > "$PKX_KEEP" 2> /dev/null
-		if [ -s "$PKX_KEEP" ]; then
-			_pkx_step "Копия настроек: $PKX_KEEP"
-		else
-			PKX_KEEP=""
-		fi
-	fi
 	for f in "$PKX_CONF" "$PKX_CONF.removed" /etc/config/podkop-opkg /etc/config/podkop.apk-new \
 		/etc/config/podkop.bak /etc/config/podkop-exp /etc/config/podkop-engine \
 		/etc/config/podkop-engine.removed; do
 		rm -f "$f" 2> /dev/null
 	done
-	# Настройки прежнего podkop 0.7 (podkop.pre-0.8.8) — это бэкап, а не мусор: уносим в /root.
+	# Настройки прежнего podkop 0.7 (podkop.pre-0.8.8) — тоже под нож, копий не оставляем.
 	for f in /etc/config/podkop.pre-0.8.8 /etc/config/podkop.pre-0.8.8-*; do
 		[ -e "$f" ] || continue
-		mv -f "$f" "/root/$(basename "$f").zm-keep" 2> /dev/null &&
-			_pkx_step "Настройки прежнего podkop сохранены: /root/$(basename "$f").zm-keep"
+		rm -f "$f" 2> /dev/null
 	done
 	for f in "$PKX_SVC" "$PKX_EARLY" /etc/init.d/podkop-engine; do rm -f "$f" 2> /dev/null; done
 	for f in /etc/rc.d/S*podkop /etc/rc.d/K*podkop /etc/rc.d/*podkop-engine; do rm -f "$f" 2> /dev/null; done
@@ -29351,11 +29342,7 @@ _pkx_do_remove() {
 	[ -n "$proc" ] && { pkill -f /usr/bin/podkop > /dev/null 2>&1; _pkx_step "Снят оставшийся процесс podkop"; }
 
 	_pkx_ok "Podkop Exp удалён с роутера"
-	if [ -n "$PKX_KEEP" ]; then
-		_pkx_step "Вернуть настройки: cp $PKX_KEEP $PKX_CONF"
-	else
-		_pkx_step "Настроек для возврата нет — конфига podkop на роутере не было"
-	fi
+	_pkx_step "Копий настроек не осталось — в /root и /etc/config пусто"
 	return 0
 }
 
@@ -29971,11 +29958,13 @@ podkopexp_merge() {
 
 _pkx_do_apply() {
 	_pkx_say "Применяем настройки Podkop"
+	_pkx_step "Перезапускаем движок — обычно 5–15 секунд"
 	"$PKX_BIN" reload
 }
 
 _pkx_do_sub_update() {
 	_pkx_say "Обновляем подписку"
+	_pkx_step "Скачиваем список серверов — обычно 5–20 секунд"
 	"$PKX_BIN" subscription_update
 }
 
@@ -61819,15 +61808,15 @@ var RI_ALLOWED = {
 // Подписи говорят о результате, а не о внутреннем механизме: у sing-box нет
 // балансировки, есть только порог переключения urltest_tolerance.
 var CHOICES = [
-	{ id: 'fastest', label: 'Скорость' },
-	{ id: 'balance', label: 'Ровно' },
-	{ id: 'loss', label: 'Стабильность' }
+	{ id: 'fastest', label: 'Быстрый' },
+	{ id: 'balance', label: 'Обычный' },
+	{ id: 'loss', label: 'Надёжный' }
 ];
 
 var CHOICE_HINT = {
-	fastest: 'Сервер с наименьшей задержкой. Меняется при любом выигрыше в пинге — самый отзывчивый и самый «дёрганый» вариант.',
-	balance: 'Меняется только при выигрыше больше 250 мс. Обычный выбор: быстро и без лишних переключений.',
-	loss: 'Держит один сервер, пока тот отвечает. Переключается, только если сервер фактически отвалился — минимум обрывов.'
+	fastest: 'Самая высокая скорость. Сервер может меняться часто.',
+	balance: 'Скорость и стабильность поровну. Подходит для всего.',
+	loss: 'Меньше переключений и обрывов. Скорость ниже.'
 };
 
 function choiceLabel(v) {
@@ -62011,21 +62000,44 @@ function dnsFromStatus(s) {
 return view.extend({
 	load: function () {
 		zm.injectCss();
-		return Promise.all([
-			zm.podkopExpStatus().catch(function (e) {
-				return { __failed: true, __why: (e && e.message) ? e.message : 'ответ не пришёл' };
-			}),
-			zm.podkopExpProxies().catch(function () { return null; }),
-			zm.podkopExpSubs().catch(function () { return null; })
-		]);
+		var KEY = 'zm.podkopexp.cache.v1';
+		var saved = null;
+		try { saved = JSON.parse(window.localStorage.getItem(KEY) || 'null'); } catch (e) { saved = null; }
+		// Опрос состояния — это десятки вызовов uci на роутере: на слабом железе это секунды.
+		// Поэтому страница открывается из прошлого снимка (он почти всегда верный),
+		// а свежее состояние подтягивается фоном поверх уже нарисованной страницы.
+		window.__zmPkFetch = function () {
+			return Promise.all([
+				zm.podkopExpStatus().catch(function (e) {
+					return { __failed: true, __why: (e && e.message) ? e.message : 'ответ не пришёл' };
+				}),
+				zm.podkopExpProxies().catch(function () { return null; }),
+				zm.podkopExpSubs().catch(function () { return null; })
+			]).then(function (all) {
+				if (all[0] && !all[0].__failed && all[0].installed !== undefined) {
+					try { window.localStorage.setItem(KEY, JSON.stringify({ t: Date.now(), d: all[0], px: all[1], sb: all[2] })); } catch (e) {}
+				}
+				return all;
+			});
+		};
+		window.__zmPkStale = false;
+		if (saved && saved.d && saved.d.installed !== undefined) {
+			if (!saved.t || (Date.now() - saved.t) > 60000) window.__zmPkStale = true;
+			return Promise.resolve([ saved.d, saved.px || null, saved.sb || null ]);
+		}
+		// Снимка ещё нет: страницу всё равно показываем сразу, а состояние приходит поверх.
+		window.__zmPkFirst = window.__zmPkFetch();
+		return Promise.resolve([ { __loading: true }, null, null ]);
 	},
 
 	render: function (all) {
 		var d0 = all[0];
 		// пустой ответ и ответ с ошибкой — это «роутер не сказал», а не «не установлено»
-		var statusFailed = !d0 || typeof d0 !== 'object' || !!d0.__failed || !!d0.error || d0.installed === undefined;
+		// загрузка — это не ошибка: страница рисуется сразу, данные приезжают сверху
+		var loading = !!(d0 && d0.__loading);
+		var statusFailed = !loading && (!d0 || typeof d0 !== 'object' || !!d0.__failed || !!d0.error || d0.installed === undefined);
 		var statusWhy = (d0 && (d0.__why || d0.error)) || '';
-		var d = statusFailed ? {} : d0;
+		var d = loading ? { __loading: true } : statusFailed ? {} : d0;
 		var px = all[1], sb = all[2];
 
 		var wrap = E('div', { 'class': 'zm-wrap' });
@@ -62220,7 +62232,7 @@ return view.extend({
 
 		// Долгие операции роутера идут отдельной задачей, а показываются в том же
 		// журнале zm-log, что и в остальных разделах: со сворачиванием и цветом.
-		function runJob(call, label) {
+		function runJob(call, label, after) {
 			if (busy) { zm.toast('Дождитесь конца текущей операции', 'warning'); return; }
 			busy = true;
 			drawAll();
@@ -62239,6 +62251,7 @@ return view.extend({
 					busy = false;
 					say(label + (ok ? ' — готово' : ' — не вышло, причина в журнале'), ok ? 'info' : 'warning');
 					refresh();
+					if (ok && typeof after === 'function') setTimeout(function () { try { after(); } catch (e) {} }, 300);
 				});
 			}).catch(function (e) {
 				busy = false;
@@ -62347,7 +62360,7 @@ return view.extend({
 					runJob(function () { return zm.podkopExpJob('check'); }, 'Проверка соединения');
 				}));
 				acts.appendChild(btn('Удалить', 'cbi-button-negative', function () {
-					askThen('Удалить Podkop Exp с роутера?\n\nУйдут пакеты, служба и настройки, DNS вернётся к провайдеру. Копия настроек уйдёт в /root/podkop-config-<дата>, в /etc/config ничего не останется.',
+					askThen('Удалить Podkop Exp с роутера?\n\nУйдут пакеты, служба и настройки, DNS вернётся к провайдеру. На диске ничего не останется — копий не делаем. Ссылку на подписку лучше сохранить заранее.',
 						function () { runJob(function () { return zm.podkopExpAction('remove'); }, 'Удаление'); });
 				}));
 			}
@@ -62366,16 +62379,19 @@ return view.extend({
 					btn('Сохранить и применить', 'cbi-button-positive', function () {
 						var v = input.value.trim();
 						if (!v) { say('Вставьте ссылку на подписку', 'warning'); return; }
+						if (busy) { say('Дождитесь конца текущей операции', 'warning'); return; }
 						busy = true;
-						say('Сохраняю подписку…', 'busy');
+						drawAll();
+						zm.renderLog(logEl, '==> Подписка\n   → Сохраняю ссылку');
+						say('Сохраняю ссылку…', 'busy');
 						zm.podkopExpSub(v).then(function (r) {
-							if (r && r.ok === false) { busy = false; say(r.message || 'Не сохранилось', 'warning'); return; }
-							return refresh().then(function () {
-								busy = false;
-								say('Подписка сохранена', 'info');
-								runJob(function () { return zm.podkopExpJob('apply'); }, 'Применение настроек');
-							});
-						}).catch(function (e) { busy = false; say('Не сохранилось: ' + (e && e.message ? e.message : e), 'warning'); });
+							if (r && r.ok === false) throw new Error(r.message || 'ссылка не сохранилась');
+							say('Ссылка сохранена. Роутер скачивает серверы — обычно 5–20 секунд, страницу можно не трогать…', 'busy');
+							return refresh();
+						}).then(function () {
+							busy = false;
+							runJob(function () { return zm.podkopExpJob('apply'); }, 'Применение настроек', function () { doPing(); });
+						}).catch(function (e) { busy = false; say('Не сохранилось: ' + (e && e.message ? e.message : e), 'warning'); drawAll(); });
 					}),
 					linkBtn('Страница Podkop', '/cgi-bin/luci/admin/services/podkop')
 				]));
@@ -62441,7 +62457,7 @@ return view.extend({
 				srvCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 					btn('Обновить', 'cbi-button-positive', function () { refresh(); }),
 					btn('Обновить подписку', '', function () {
-						runJob(function () { return zm.podkopExpJob('sub'); }, 'Обновление подписки');
+						runJob(function () { return zm.podkopExpJob('sub'); }, 'Обновление подписки', function () { doPing(); });
 					})
 				]));
 				return;
@@ -62476,7 +62492,7 @@ return view.extend({
 			srvCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 				btn(ping.busy ? 'Проверяю…' : 'Проверить пинг', 'cbi-button-positive', doPing, ping.busy || !testTag(p)),
 				btn('Обновить подписку', '', function () {
-					runJob(function () { return zm.podkopExpJob('sub'); }, 'Обновление подписки');
+					runJob(function () { return zm.podkopExpJob('sub'); }, 'Обновление подписки', function () { doPing(); });
 				}),
 				btn('Обновить', '', function () { refresh(); })
 			]));
@@ -62497,21 +62513,23 @@ return view.extend({
 			list.forEach(function (s) {
 				var grp = pinGroup(p, s.tag);
 				var isCur = s.tag === cur;
-				var top = E('div', { 'class': 'zm-pkx-tile-top' }, [ pingBadge(msOf(s), !!ping.at) ]);
-				if (isCur) top.appendChild(E('span', { 'class': 'zm-chip zm-chip-ok' }, 'сейчас'));
-				var tile = E('div', { 'class': 'zm-pkx-tile' + (isCur ? ' zm-pkx-cur' : '') }, [
-					top,
-					E('div', { 'class': 'zm-pkx-tile-name' }, s.name),
-					E('div', { 'class': 'zm-pkx-tile-sub' }, srcLabel(s.source) + (s.type ? ' · ' + s.type : ''))
+				var tile = E('div', {
+					'class': 'zm-pkx-tile' + (isCur ? ' zm-pkx-cur' : '') + (!isCur && grp ? ' zm-pkx-pick' : ''),
+					'title': s.name + (s.type ? ' · ' + s.type : '')
+				}, [
+					E('div', { 'class': 'zm-pkx-tile-side' }, [ pingBadge(msOf(s), !!ping.at) ]),
+					E('div', { 'class': 'zm-pkx-tile-body' }, [
+						E('div', { 'class': 'zm-pkx-tile-name' }, s.name),
+						E('div', { 'class': 'zm-pkx-tile-sub' }, srcLabel(s.source) + (s.type ? ' · ' + s.type : ''))
+					])
 				]);
-				if (!isCur && grp) {
-					tile.appendChild(E('button', {
-						'class': 'cbi-button zm-pkx-tile-btn',
-						'click': function (ev) {
-							ev.preventDefault();
-							act(function () { return zm.podkopExpPin(grp, s.tag); }, 'Выбран ' + s.name);
-						}
-					}, 'Выбрать'));
+				if (isCur) tile.appendChild(E('span', { 'class': 'zm-pkx-tile-cur' }, 'сейчас'));
+				else if (grp) {
+					tile.appendChild(E('span', { 'class': 'zm-pkx-tile-go' }, '›'));
+					tile.addEventListener('click', function (ev) {
+						ev.preventDefault();
+						act(function () { return zm.podkopExpPin(grp, s.tag); }, 'Выбран ' + s.name);
+					});
 				}
 				box.appendChild(tile);
 			});
@@ -62880,6 +62898,19 @@ return view.extend({
 		}
 
 		function drawAll() {
+			if (d && d.__loading) {
+				activeTab = 'main';
+				mainCard.innerHTML = '';
+				mainCard.appendChild(E('h3', {}, 'Podkop Exp'));
+				mainCard.appendChild(E('div', { 'class': 'zm-pkx-wait' }, [
+					E('i', {}),
+					E('span', {}, 'Читаем состояние роутера…')
+				]));
+				mainCard.appendChild(E('p', { 'class': 'zm-hint' },
+					'Первый заход после установки панели — 2–5 секунд. Дальше страница открывается сразу, из своего снимка.'));
+				drawTabs();
+				return;
+			}
 			if (d.installed !== true && activeTab !== 'main') activeTab = 'main';
 			drawMain();
 			drawTabs();
@@ -62912,6 +62943,33 @@ return view.extend({
 
 		drawNote();
 		drawAll();
+		// снимок был из кэша — догружаем свежее состояние фоном, страница уже видна
+		if (window.__zmPkStale) {
+			window.__zmPkStale = false;
+			setTimeout(function () { refresh().catch(function () {}); }, 80);
+		}
+		// снимка не было: страница уже на экране, состояние приходит сюда
+		if (d && d.__loading) {
+			(window.__zmPkFirst || window.__zmPkFetch()).then(function (all) {
+				var ok0 = all && all[0] && !all[0].__failed && all[0].installed !== undefined;
+				d = ok0 ? all[0] : {};
+				px = all ? all[1] : null;
+				sb = all ? all[2] : null;
+				if (ok0) {
+					if (!dns.dirty) dns = dnsFromStatus(d.settings || {});
+					statusFailed = false;
+				} else {
+					statusFailed = true;
+					statusWhy = (all && all[0] && (all[0].__why || all[0].error)) || 'роутер не ответил';
+				}
+				drawAll();
+			}).catch(function (e) {
+				statusFailed = true;
+				statusWhy = (e && e.message) ? e.message : 'роутер не ответил';
+				d = {};
+				drawAll();
+			});
+		}
 		// последнюю версию спрашиваем уже после отрисовки: состояние должно отвечать сразу
 		if (d.installed === true) setTimeout(function () {
 			zm.podkopExpMeta().then(function (r) {
@@ -70866,21 +70924,30 @@ body:not(.zmw-body) .zm-node.zm-node-live:not(.zm-active)::after {
 /* ---- Podkop Exp: колонки ровные, значения по одной линии ---- */
 .zm-pkx-ms { justify-content: center; white-space: nowrap; }
 /* серверы плитками: одна ширина у всех, кнопка всегда внизу карточки */
-.zm-pkx-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr)); gap: 10px; margin-top: 12px; align-items: stretch; }
+.zm-pkx-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(228px, 1fr)); gap: 8px; margin-top: 10px; align-items: stretch; }
 .zm-pkx-tile {
-	display: flex; flex-direction: column; gap: 6px; min-width: 0;
-	padding: 10px 12px 12px; border-radius: 12px;
+	display: flex; align-items: center; gap: 9px; min-width: 0; min-height: 52px;
+	padding: 7px 10px; border-radius: 10px;
 	border: 1px solid rgba(128,128,128,.22);
 	background: rgba(128,128,128,.035);
+	transition: border-color .12s, background .12s;
 }
 html.zm-theme-dark .zm-pkx-tile { background: rgba(255,255,255,.03); border-color: rgba(255,255,255,.11); }
-.zm-pkx-tile:hover { border-color: rgba(46,160,67,.45); }
-.zm-pkx-tile.zm-pkx-cur { border-color: rgba(46,160,67,.6); background: rgba(46,160,67,.08); box-shadow: inset 0 0 0 1px rgba(46,160,67,.22); }
+.zm-pkx-tile.zm-pkx-pick { cursor: pointer; }
+.zm-pkx-tile.zm-pkx-pick:hover { border-color: rgba(46,160,67,.55); background: rgba(46,160,67,.06); }
+.zm-pkx-tile.zm-pkx-cur { border-color: rgba(46,160,67,.6); background: rgba(46,160,67,.08); box-shadow: inset 3px 0 0 0 rgba(46,160,67,.75); }
 html.zm-theme-dark .zm-pkx-tile.zm-pkx-cur { background: rgba(46,160,67,.12); }
-.zm-pkx-tile-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 22px; }
-.zm-pkx-tile-name { font-weight: 600; font-size: 13px; line-height: 1.3; overflow-wrap: anywhere; }
-.zm-pkx-tile-sub { font-size: 11.5px; opacity: .55; overflow-wrap: anywhere; }
-.zm-pkx-tile-btn { margin: auto 0 0; width: 100%; }
+.zm-pkx-tile-side { flex: 0 0 auto; display: flex; align-items: center; }
+.zm-pkx-tile-body { flex: 1 1 auto; min-width: 0; }
+.zm-pkx-tile-name { font-weight: 600; font-size: 12.5px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.zm-pkx-tile-sub { font-size: 11px; line-height: 1.3; opacity: .5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.zm-pkx-tile-cur { flex: 0 0 auto; font-size: 10.5px; font-weight: 700; letter-spacing: .02em; text-transform: uppercase; color: #1a7f37; }
+html.zm-theme-dark .zm-pkx-tile-cur { color: #3fb950; }
+.zm-pkx-tile-go { flex: 0 0 auto; font-size: 17px; line-height: 1; opacity: .28; }
+.zm-pkx-tile.zm-pkx-pick:hover .zm-pkx-tile-go { opacity: .9; }
+.zm-pkx-wait { display: flex; align-items: center; gap: 9px; padding: 8px 2px; font-size: 13px; }
+.zm-pkx-wait i { width: 9px; height: 9px; border-radius: 50%; background: #2ea043; animation: zm-pkx-blink 1s ease-in-out infinite; }
+@keyframes zm-pkx-blink { 0%, 100% { opacity: .2; } 50% { opacity: 1; } }
 /* готовые DNS: одинаковые «таблетки», перенос по строкам без дырок */
 .zm-pkx-presets { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; padding: 2px 0; }
 .zm-pkx-preset {
