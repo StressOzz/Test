@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.124
+# Version: 5.125
 ZM_VERSION_EOF
 set -e
 
@@ -1297,11 +1297,25 @@ mixomo_subscription_set() { _zmL mixomo && mixomo_subscription_set "$@"; }
 mixomo_magitrickle_list_set() { _zmL mixomo && mixomo_magitrickle_list_set "$@"; }
 mixomo_autorestart_set() { _zmL mixomo && mixomo_autorestart_set "$@"; }
 mixomo_ui_action() { _zmL mixomo && mixomo_ui_action "$@"; }
+# Каждый вызов rpcd-плагина — это новый процесс backend.sh, и модуль mod/podkopexp.sh
+# в нём ещё не загружен. Модуль подтягивает только обёртка _zmL, поэтому она нужна у ВСЕХ
+# методов из диспетчера ниже. Без обёртки метод не найден, бэкенд отдаёт пустой ответ,
+# и LuCI показывает «нет данных» (ubus, код 5 UBUS_STATUS_NO_DATA).
 podkopexp_status() { _zmL podkopexp && podkopexp_status "$@"; }
 podkopexp_action() { _zmL podkopexp && podkopexp_action "$@"; }
 podkopexp_set() { _zmL podkopexp && podkopexp_set "$@"; }
 podkopexp_src() { _zmL podkopexp && podkopexp_src "$@"; }
 podkopexp_rule() { _zmL podkopexp && podkopexp_rule "$@"; }
+podkopexp_proxies() { _zmL podkopexp && podkopexp_proxies "$@"; }
+podkopexp_subs() { _zmL podkopexp && podkopexp_subs "$@"; }
+podkopexp_ping() { _zmL podkopexp && podkopexp_ping "$@"; }
+podkopexp_pin() { _zmL podkopexp && podkopexp_pin "$@"; }
+podkopexp_sub() { _zmL podkopexp && podkopexp_sub "$@"; }
+podkopexp_merge() { _zmL podkopexp && podkopexp_merge "$@"; }
+podkopexp_job() { _zmL podkopexp && podkopexp_job "$@"; }
+podkopexp_dns() { _zmL podkopexp && podkopexp_dns "$@"; }
+podkopexp_opts() { _zmL podkopexp && podkopexp_opts "$@"; }
+podkopexp_meta() { _zmL podkopexp && podkopexp_meta "$@"; }
 mixomo_warp_status() { _zmL mixomo && mixomo_warp_status "$@"; }
 mixomo_warp_config_set() { _zmL mixomo && mixomo_warp_config_set "$@"; }
 mixomo_warp_action() { _zmL mixomo && mixomo_warp_action "$@"; }
@@ -28893,6 +28907,37 @@ _pkx_left() {
 	printf '%s' "$out" | sed 's/^ *//'
 }
 
+_pkx_dns_clean() {
+	# Podkop забирает DNS: noresolv=1 и loopback-серверы в /etc/config/dhcp. Если это
+	# оставить, после удаления резолвера на 53 порту DNS умирает до ручной правки.
+	local s v ch=0 lb=0 nr=0
+	for s in $(uci -q show dhcp 2> /dev/null | sed -n 's/^dhcp\.\([^.=]*\)=dnsmasq$/\1/p'); do
+		for v in $(uci -q get "dhcp.$s.server" 2> /dev/null); do
+			case "$v" in
+				127.0.0.1|127.0.0.1#*|127.0.0.1:*|127.0.0.42|127.0.0.42#*|127.0.0.42:*|localhost#*|localhost:*)
+					uci -q del_list "dhcp.$s.server=$v" 2> /dev/null
+					ch=1
+					lb=1
+					;;
+			esac
+			done
+		# noresolv снимаем только если в секции не осталось НИ ОДНОГО своего сервера:
+		# у DoH-схемы (/dns-query) и у серверов провайдера noresolv нужен.
+		if [ -z "$(uci -q get "dhcp.$s.server" 2> /dev/null)" ] &&
+			[ "$(uci -q get "dhcp.$s.noresolv" 2> /dev/null)" = 1 ]; then
+			uci -q delete "dhcp.$s.noresolv" 2> /dev/null
+			ch=1
+			nr=1
+		fi
+	done
+	if [ "$ch" = 1 ]; then
+		uci -q commit dhcp 2> /dev/null
+		[ "$lb" = 1 ] && _pkx_step "Из dhcp убраны loopback-серверы Podkop"
+		[ "$nr" = 1 ] && _pkx_step "Снят noresolv — dnsmasq снова берёт DNS провайдера"
+	fi
+	return 0
+}
+
 _pkx_do_remove() {
 	local pm f p left="" had="" proc
 	pm="$(_pkx_pm)"
@@ -28903,7 +28948,7 @@ _pkx_do_remove() {
 	for f in "$PKX_SVC" /etc/init.d/podkop-engine; do
 		[ -x "$f" ] && { "$f" stop > /dev/null 2>&1; "$f" disable > /dev/null 2>&1; }
 	done
-	[ -x "$PKX_EARLY" ] && "$PKX_EARLY" disable > /dev/null 2>&1
+	[ -x "$PKX_EARLY" ] && { "$PKX_EARLY" stop > /dev/null 2>&1; "$PKX_EARLY" disable > /dev/null 2>&1; }
 	_pkx_ok "Служба остановлена, автозапуск выключен"
 
 	for p in $(_pkx_family); do
@@ -28951,12 +28996,25 @@ _pkx_do_remove() {
 	_pkx_ok "Пакеты удалены"
 
 	_pkx_step "Убираем то, что осталось от настроек и службы"
-	if [ -f "$PKX_CONF" ]; then
-		cp -p "$PKX_CONF" "$PKX_CONF.removed" 2> /dev/null
-		rm -f "$PKX_CONF" 2> /dev/null
-		[ -f "$PKX_CONF.removed" ] && _pkx_step "Копия настроек: $PKX_CONF.removed"
+	# Копию настроек кладём в /root: в /etc/config не должно остаться ничего с именем
+	# podkop. Файл .removed uci не читает, а в каталоге выглядит как недоделанное
+	# удаление — на него и была жалоба.
+	PKX_KEEP=""
+	if [ -f "$PKX_CONF" ] || [ -f "$PKX_CONF.removed" ]; then
+		PKX_KEEP="/root/podkop-config-$(date +%Y%m%d-%H%M%S)"
+		{
+			[ -f "$PKX_CONF" ] && cat "$PKX_CONF"
+			[ -f "$PKX_CONF.removed" ] && cat "$PKX_CONF.removed"
+		} > "$PKX_KEEP" 2> /dev/null
+		if [ -s "$PKX_KEEP" ]; then
+			_pkx_step "Копия настроек: $PKX_KEEP"
+		else
+			PKX_KEEP=""
+		fi
 	fi
-	for f in /etc/config/podkop-opkg /etc/config/podkop.apk-new; do
+	for f in "$PKX_CONF" "$PKX_CONF.removed" /etc/config/podkop-opkg /etc/config/podkop.apk-new \
+		/etc/config/podkop.bak /etc/config/podkop-exp /etc/config/podkop-engine \
+		/etc/config/podkop-engine.removed; do
 		rm -f "$f" 2> /dev/null
 	done
 	# Настройки прежнего podkop 0.7 (podkop.pre-0.8.8) — это бэкап, а не мусор: уносим в /root.
@@ -28967,8 +29025,29 @@ _pkx_do_remove() {
 	done
 	for f in "$PKX_SVC" "$PKX_EARLY" /etc/init.d/podkop-engine; do rm -f "$f" 2> /dev/null; done
 	for f in /etc/rc.d/S*podkop /etc/rc.d/K*podkop /etc/rc.d/*podkop-engine; do rm -f "$f" 2> /dev/null; done
-	rm -rf /tmp/podkop /tmp/podkop-exp /var/etc/podkop /usr/libexec/podkop-engine "$PKX_PAGE" 2> /dev/null
-	for f in /usr/share/rpcd/acl.d/*podkop* /usr/share/luci/menu.d/*podkop*; do rm -f "$f" 2> /dev/null; done
+	# Всё, что podkop и podkop-engine держат вне /etc/config.
+	rm -rf /tmp/podkop /tmp/podkop-exp /tmp/etc/podkop /tmp/etc/podkop-exp \
+		/var/etc/podkop /var/etc/podkop-exp /var/run/podkop /var/run/podkop.pid \
+		/var/log/podkop /var/log/podkop.log \
+		/usr/share/podkop /usr/share/podkop-exp /usr/share/podkop-engine \
+		/etc/podkop /etc/podkop-exp /etc/podkop-engine \
+		/usr/libexec/podkop /usr/libexec/podkop-engine /usr/lib/podkop \
+		/usr/bin/podkop /usr/sbin/podkop "$PKX_PAGE" 2> /dev/null
+	for f in /tmp/dnsmasq.d/*podkop* /etc/hotplug.d/iface/*podkop* /etc/hotplug.d/net/*podkop* \
+		/etc/nftables.d/*podkop* /etc/firewall.d/*podkop* /etc/uci-defaults/*podkop*; do
+		rm -f "$f" 2> /dev/null
+	done
+	if [ -f /etc/sysupgrade.conf ] && grep -q podkop /etc/sysupgrade.conf 2> /dev/null; then
+		sed -i '/podkop/d' /etc/sysupgrade.conf 2> /dev/null
+	fi
+	if [ -f /etc/crontabs/root ] && grep -q podkop /etc/crontabs/root 2> /dev/null; then
+		sed -i '/podkop/d' /etc/crontabs/root 2> /dev/null
+		[ -x /etc/init.d/cron ] && /etc/init.d/cron reload > /dev/null 2>&1
+	fi
+	for f in /usr/share/rpcd/acl.d/*podkop* /usr/share/luci/menu.d/*podkop* \
+		/usr/share/rpcd/ucode/podkop* /usr/share/ucitrack/luci-app-podkop.json; do
+		rm -f "$f" 2> /dev/null
+	done
 	_pkx_ok "Настройки, служба и файлы страницы убраны"
 
 	_pkx_step "Возвращаем сеть и DNS"
@@ -28977,6 +29056,7 @@ _pkx_do_remove() {
 			nft delete table $f > /dev/null 2>&1 && _pkx_step "Правила firewall убраны: $f"
 		done
 	fi
+	_pkx_dns_clean
 	[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq restart > /dev/null 2>&1 &&
 		_pkx_step "dnsmasq перезапущен — DNS провайдера снова в силе"
 	[ -x /etc/init.d/network ] && /etc/init.d/network reload > /dev/null 2>&1
@@ -28986,7 +29066,11 @@ _pkx_do_remove() {
 	[ -n "$proc" ] && { pkill -f /usr/bin/podkop > /dev/null 2>&1; _pkx_step "Снят оставшийся процесс podkop"; }
 
 	_pkx_ok "Podkop Exp удалён с роутера"
-	_pkx_step "Вернуть настройки: mv $PKX_CONF.removed $PKX_CONF"
+	if [ -n "$PKX_KEEP" ]; then
+		_pkx_step "Вернуть настройки: cp $PKX_KEEP $PKX_CONF"
+	else
+		_pkx_step "Настроек для возврата нет — конфига podkop на роутере не было"
+	fi
 	return 0
 }
 
@@ -61910,7 +61994,7 @@ return view.extend({
 					runJob(function () { return zm.podkopExpJob('check'); }, 'Проверка соединения');
 				}));
 				acts.appendChild(btn('Удалить', 'cbi-button-negative', function () {
-					askThen('Удалить Podkop Exp с роутера?\n\nУйдут пакеты, служба и настройки, DNS вернётся к провайдеру. Копия настроек останется в /etc/config/podkop.removed.',
+					askThen('Удалить Podkop Exp с роутера?\n\nУйдут пакеты, служба и настройки, DNS вернётся к провайдеру. Копия настроек уйдёт в /root/podkop-config-<дата>, в /etc/config ничего не останется.',
 						function () { runJob(function () { return zm.podkopExpAction('remove'); }, 'Удаление'); });
 				}));
 			}
