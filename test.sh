@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.128
+# Version: 5.129
 ZM_VERSION_EOF
 set -e
 
@@ -28713,7 +28713,11 @@ _pkx_addfeed() {  # <пакет из фидов OpenWrt>
 _pkx_ver() {
 	local v
 	v="$(_pkx_pkg_ver podkop-exp)"
+	[ -z "$v" ] && v="$(_pkx_pkg_ver "$(_pkx_pkg_name)")"
 	[ "$v" = "?" ] && v=""
+	if [ -z "$v" ] && [ -x "$PKX_BIN" ]; then
+		v="$("$PKX_BIN" --version 2> /dev/null | head -n1 | grep -o '[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*' | head -n1)"
+	fi
 	# v0.8.25-r1 -> 0.8.25: та же запись, что и у метки релиза, иначе страница
 	# вечно показывает «есть 0.8.25» при уже установленной 0.8.25
 	printf '%s' "$v" | sed 's/^[vV]//; s/-r[0-9][0-9]*$//'
@@ -28723,10 +28727,33 @@ _pkx_running() { pidof podkop > /dev/null 2>&1; }
 
 _pkx_auto() { ls /etc/rc.d/S*podkop > /dev/null 2>&1 && echo 1 || echo 0; }
 
+# Имя установленного пакета семейства podkop, кроме движка: в apk и opkg пакет может
+# называться иначе, чем файл в релизе (podkop-exp / podkop / podkop-plus).
+_pkx_pkg_name() {
+	local n=""
+	if [ -f /lib/apk/db/installed ]; then
+		n="$(awk '/^P:podkop/ { p = substr($0, 3); if (p != "podkop-engine" && p != "podkop-engine-full") { print p; exit } }' \
+			/lib/apk/db/installed 2> /dev/null)"
+	fi
+	if [ -z "$n" ] && [ -f /usr/lib/opkg/status ]; then
+		n="$(awk '$1 == "Package:" { p = $2 } $1 == "Status:" && $4 == "installed" &&
+			p ~ /^podkop/ && p != "podkop-engine" && p != "podkop-engine-full" { print p; exit }' \
+			/usr/lib/opkg/status 2> /dev/null)"
+	fi
+	printf '%s' "$n"
+}
+
 _pkx_installed() {
+	local f
 	[ -n "$(_pkx_pkg_ver podkop-exp)" ] && return 0
 	[ -n "$(_pkx_pkg_ver luci-app-podkop-exp)" ] && return 0
-	[ -x "$PKX_BIN" ] && return 0
+	[ -n "$(_pkx_pkg_name)" ] && return 0
+	# Имя пакета в apk/opkg может отличаться от релизного, а файлы при этом на месте —
+	# наличие файлов и есть настоящий признак установки.
+	for f in "$PKX_BIN" /usr/bin/podkop-exp /usr/libexec/podkop /usr/libexec/podkop-engine; do
+		[ -x "$f" ] && return 0
+	done
+	[ -x "$PKX_SVC" ] && return 0
 	return 1
 }
 
@@ -28758,6 +28785,10 @@ _pkx_pkg_ver() {
 	fi
 	if [ -z "$v" ] && [ -f /usr/lib/opkg/status ]; then
 		v="$(awk -v p="$p" '$1 == "Package:" { x = ($2 == p) } x && $1 == "Version:" { print $2; exit }' /usr/lib/opkg/status 2> /dev/null)"
+	fi
+	if [ -z "$v" ] && command -v apk > /dev/null 2>&1; then
+		# apk info -v печатает «имя-версия описание»: берём строку с нашим именем
+		v="$(apk info -v "$p" 2> /dev/null | head -n1 | sed -n "s/^$p-\([0-9][^ ]*\) .*/\1/p")"
 	fi
 	if [ -z "$v" ] && command -v apk > /dev/null 2>&1 && apk info -e "$p" > /dev/null 2>&1; then
 		v="?"
@@ -28902,7 +28933,7 @@ podkopexp_status() {
 	local sources="" rules="" n=0 i=0
 	local sid stype url iface nlink hj l
 	local rid label en choice lists
-	local free ram conflict
+	local free ram conflict engine
 	local dns_type dns_server boot logl updi quic ipv6 bt ntp mask ifs dns_row dns_rows sub_src sub_url
 	local dns_list dns_mode yacd dname dtype
 	local dns_ttl dns_addr dns_other rdns_type rdns_server dhcp utls cipher yifs
@@ -28985,8 +29016,12 @@ podkopexp_status() {
 	mask="$(_pkx_sget mask_list)"
 	ifs="$(uci -q get podkop.settings.source_network_interfaces 2> /dev/null)"
 
-	printf '{"installed":%s,"version":"%s","latest":"%s","running":%s,"autostart":%s,' \
-		"$inst" "$(_pkx_jesc "$ver")" "$(_pkx_jesc "$latest")" "$running" "$auto"
+	engine="embedded"
+	[ -n "$(_pkx_pkg_ver podkop-engine-full)" ] && engine="full"
+	[ "$engine" = "embedded" ] && [ -n "$(_pkx_pkg_ver podkop-engine)" ] && engine="base"
+
+	printf '{"installed":%s,"version":"%s","latest":"%s","running":%s,"autostart":%s,"engine":"%s",' \
+		"$inst" "$(_pkx_jesc "$ver")" "$(_pkx_jesc "$latest")" "$running" "$auto" "$(_pkx_jesc "$engine")""
 	printf '"config":%s,"page":%s,"rules_total":%s,"sources":[%s],"rules":[%s],' \
 		"$cfg" "$page" "$i" "$sources" "$rules"
 	printf '"settings":{"dns_type":"%s","dns_server":"%s","bootstrap":"%s","log_level":"%s",' \
@@ -61808,15 +61843,17 @@ var RI_ALLOWED = {
 // Подписи говорят о результате, а не о внутреннем механизме: у sing-box нет
 // балансировки, есть только порог переключения urltest_tolerance.
 var CHOICES = [
-	{ id: 'fastest', label: 'Быстрый' },
-	{ id: 'balance', label: 'Обычный' },
-	{ id: 'loss', label: 'Надёжный' }
+	{ id: 'fastest', label: 'Авто по пингу' },
+	{ id: 'balance', label: 'Авто, ровно' },
+	{ id: 'loss', label: 'Держать один' },
+	{ id: 'manual', label: 'Вручную' }
 ];
 
 var CHOICE_HINT = {
-	fastest: 'Самая высокая скорость. Сервер может меняться часто.',
-	balance: 'Скорость и стабильность поровну. Подходит для всего.',
-	loss: 'Меньше переключений и обрывов. Скорость ниже.'
+	fastest: 'Берёт самый быстрый сервер и сразу переключается на более быстрый.',
+	balance: 'Переключается только при явном выигрыше. Спокойнее, скорость та же.',
+	loss: 'Держит один сервер, пока тот отвечает. Меняет, только если он упал.',
+	manual: 'Сервер выбираете сами — нажмите на карточку в списке ниже.'
 };
 
 function choiceLabel(v) {
@@ -62001,11 +62038,13 @@ return view.extend({
 	load: function () {
 		zm.injectCss();
 		var KEY = 'zm.podkopexp.cache.v1';
+		window.__zmPkKey = KEY;
 		var saved = null;
 		try { saved = JSON.parse(window.localStorage.getItem(KEY) || 'null'); } catch (e) { saved = null; }
-		// Опрос состояния — это десятки вызовов uci на роутере: на слабом железе это секунды.
-		// Поэтому страница открывается из прошлого снимка (он почти всегда верный),
-		// а свежее состояние подтягивается фоном поверх уже нарисованной страницы.
+		// Опрос состояния — это десятки вызовов uci на роутере, на слабом железе секунды.
+		// Снимок нужен ТОЛЬКО для первой отрисовки: свежее состояние спрашивается всегда.
+		// Раньше снимок моложе минуты отменял проверку — и после установки страница
+		// продолжала показывать «не установлен» до следующего захода.
 		window.__zmPkFetch = function () {
 			return Promise.all([
 				zm.podkopExpStatus().catch(function (e) {
@@ -62020,13 +62059,10 @@ return view.extend({
 				return all;
 			});
 		};
-		window.__zmPkStale = false;
+		window.__zmPkFirst = window.__zmPkFetch();
 		if (saved && saved.d && saved.d.installed !== undefined) {
-			if (!saved.t || (Date.now() - saved.t) > 60000) window.__zmPkStale = true;
 			return Promise.resolve([ saved.d, saved.px || null, saved.sb || null ]);
 		}
-		// Снимка ещё нет: страницу всё равно показываем сразу, а состояние приходит поверх.
-		window.__zmPkFirst = window.__zmPkFetch();
 		return Promise.resolve([ { __loading: true }, null, null ]);
 	},
 
@@ -62045,6 +62081,10 @@ return view.extend({
 		var busy = false;
 		var note = { text: '', kind: 'info' };
 		var ping = { at: 0, ms: {}, busy: false };
+		var manualMode = false;
+		// «Не установлен» доверяем только свежему ответу роутера, а не снимку:
+		// иначе после установки кнопка «Установить» висит на пустом месте.
+		var statusFresh = !!(d0 && d0.installed === true && !d0.__loading);
 		var dns = dnsFromStatus(d.settings || {});
 
 		var tabsEl = E('div', { 'class': 'zm-actions' });
@@ -62225,6 +62265,11 @@ return view.extend({
 				px = r[1] || px;
 				sb = r[2] || sb;
 				if (!dns.dirty) dns = dnsFromStatus(d.settings || {});
+				statusFresh = true;
+				try {
+					window.localStorage.setItem(window.__zmPkKey || 'zm.podkopexp.cache.v1',
+						JSON.stringify({ t: Date.now(), d: d, px: px, sb: sb }));
+				} catch (e) {}
 				drawAll();
 				return d;
 			});
@@ -62303,7 +62348,7 @@ return view.extend({
 			}
 			var inst = d.installed === true, run = d.running === true;
 			mainCard.appendChild(E('h3', {}, [ 'Podkop Exp ',
-				zm.badge(run, 'работает', inst ? 'остановлен' : 'не установлен') ]));
+				zm.badge(run, 'работает', inst ? 'остановлен' : (statusFresh ? 'не установлен' : 'проверяем')) ]));
 
 			if (inst) {
 				var p = prox(), sub = subs()[0] || {};
@@ -62333,19 +62378,29 @@ return view.extend({
 				rows.push(row('Сервисов', E('span', {}, String(rule() ? listOf(rule().lists).length : 0))));
 				rows.push(row('Автозапуск', E('span', {}, String(d.autostart) === '1' ? 'включён' : 'выключен')));
 				mainCard.appendChild(E('div', { 'class': 'zm-fs2-form' }, rows));
+			} else if (!statusFresh) {
+				mainCard.appendChild(E('div', { 'class': 'zm-pkx-wait' }, [
+					E('i', {}),
+					E('span', {}, 'Проверяем, установлен ли Podkop Exp…')
+				]));
+				mainCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Обычно это 2–5 секунд.'));
 			} else {
 				mainCard.appendChild(E('div', { 'class': 'zm-fs2-form' }, [
 					row('Пакеты', E('span', {}, d.pm === 'apk' ? 'apk' : 'opkg')),
 					row('Свободно на флеше', E('span', {}, d.free_kb ? Math.round(d.free_kb / 1024) + ' МБ' : '—')),
 					row('Свободно памяти', E('span', {}, d.ram_mb ? d.ram_mb + ' МБ' : '—'))
 				]));
+				// Журнал нужен и здесь: если установка сорвалась, причина написана в нём,
+				// а не в пустой карточке.
+				mainCard.appendChild(logEl);
 			}
 
 			var acts = E('div', { 'class': 'zm-actions' });
-			if (!inst) {
+			if (!inst && statusFresh) {
 				acts.appendChild(btn('Установить', 'cbi-button-positive', function () {
 					runJob(function () { return zm.podkopExpAction('install'); }, 'Установка');
 				}));
+				acts.appendChild(btn('Проверить снова', '', function () { refresh(); }));
 			} else {
 				if (d.latest && d.version && d.latest !== d.version)
 					acts.appendChild(btn('Обновить до ' + d.latest, 'cbi-button-positive', function () {
@@ -62364,7 +62419,7 @@ return view.extend({
 						function () { runJob(function () { return zm.podkopExpAction('remove'); }, 'Удаление'); });
 				}));
 			}
-			mainCard.appendChild(acts);
+			if (acts.childNodes.length) mainCard.appendChild(acts);
 
 			if (!inst) { subCard.innerHTML = ''; subCard.style.display = 'none'; }
 			if (inst) {
@@ -62476,9 +62531,18 @@ return view.extend({
 			];
 			if (curName) head.push(row('Сейчас', E('span', { 'style': 'font-weight:600;min-width:0;overflow-wrap:anywhere' }, curName)));
 			if (r) {
-				var chNow = r.choice || 'fastest';
+				var chNow = manualMode ? 'manual' : (r.choice || 'fastest');
 				var chHint = E('p', { 'class': 'zm-hint zm-pkx-hint' }, CHOICE_HINT[chNow] || '');
 				head.push(row('Выбор сервера', seg(CHOICES, chNow, function (v) {
+					if (v === 'manual') {
+						// «Вручную» — это не настройка podkop, а режим страницы: выбор сервера
+						// ставится отдельно (set_group_proxy) и держится до перезапуска Podkop.
+						manualMode = true;
+						drawSrv();
+						say('Вручную: нажмите на карточку сервера ниже', 'info');
+						return;
+					}
+					manualMode = false;
 					r.choice = v;
 					chHint.textContent = CHOICE_HINT[v] || '';
 					zm.podkopExpRule('set', r.name, r.label || r.name, r.lists || '', v, String(r.enabled), '')
@@ -62528,7 +62592,8 @@ return view.extend({
 					tile.appendChild(E('span', { 'class': 'zm-pkx-tile-go' }, '›'));
 					tile.addEventListener('click', function (ev) {
 						ev.preventDefault();
-						act(function () { return zm.podkopExpPin(grp, s.tag); }, 'Выбран ' + s.name);
+						manualMode = true;
+						act(function () { return zm.podkopExpPin(grp, s.tag); }, 'Выбран вручную: ' + s.name);
 					});
 				}
 				box.appendChild(tile);
@@ -62943,33 +63008,34 @@ return view.extend({
 
 		drawNote();
 		drawAll();
-		// снимок был из кэша — догружаем свежее состояние фоном, страница уже видна
-		if (window.__zmPkStale) {
-			window.__zmPkStale = false;
-			setTimeout(function () { refresh().catch(function () {}); }, 80);
-		}
-		// снимка не было: страница уже на экране, состояние приходит сюда
-		if (d && d.__loading) {
-			(window.__zmPkFirst || window.__zmPkFetch()).then(function (all) {
-				var ok0 = all && all[0] && !all[0].__failed && all[0].installed !== undefined;
-				d = ok0 ? all[0] : {};
-				px = all ? all[1] : null;
-				sb = all ? all[2] : null;
-				if (ok0) {
-					if (!dns.dirty) dns = dnsFromStatus(d.settings || {});
-					statusFailed = false;
-				} else {
-					statusFailed = true;
-					statusWhy = (all && all[0] && (all[0].__why || all[0].error)) || 'роутер не ответил';
-				}
-				drawAll();
-			}).catch(function (e) {
+		// Страница уже на экране. Свежее состояние приходит поверх и перерисовывает её —
+		// это единственный источник правды, снимок его никогда не отменяет.
+		(window.__zmPkFirst || window.__zmPkFetch()).then(function (all) {
+			var ok0 = all && all[0] && !all[0].__failed && all[0].installed !== undefined;
+			if (ok0) {
+				d = all[0];
+				px = all[1];
+				sb = all[2];
+				if (!dns.dirty) dns = dnsFromStatus(d.settings || {});
+				statusFailed = false;
+			} else if (d && d.installed !== undefined) {
+				// Роутер занят и не ответил, но показать уже есть что: страницу не ломаем,
+				// просто говорим, что данные могли устареть.
+				say('Роутер не ответил на проверку — на экране прошлое состояние', 'warning');
+			} else {
 				statusFailed = true;
-				statusWhy = (e && e.message) ? e.message : 'роутер не ответил';
+				statusWhy = (all && all[0] && (all[0].__why || all[0].error)) || 'роутер не ответил';
 				d = {};
-				drawAll();
-			});
-		}
+			}
+			statusFresh = true;
+			drawAll();
+		}).catch(function (e) {
+			statusFailed = true;
+			statusFresh = true;
+			statusWhy = (e && e.message) ? e.message : 'роутер не ответил';
+			d = {};
+			drawAll();
+		});
 		// последнюю версию спрашиваем уже после отрисовки: состояние должно отвечать сразу
 		if (d.installed === true) setTimeout(function () {
 			zm.podkopExpMeta().then(function (r) {
