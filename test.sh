@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.125
+# Version: 5.127
 ZM_VERSION_EOF
 set -e
 
@@ -18,10 +18,40 @@ case "$ZM_INST_MODE" in
 	*) echo -e "${YELLOW}Не понял «$ZM_INST_MODE». Можно: flash — на флеш, light — в память с архивом на флеше, ram — в память до перезагрузки, pc — режим ПК${NC}"; exit 1 ;;
 esac
 
-_zmi_say() { echo -e "${CYAN}==>${NC} $*"; }
-_zmi_ok() { echo -e "   ${GREEN}✓${NC} $*"; }
-_zmi_step() { echo -e "   → $*"; }
-_zmi_warn() { echo -e "   ${YELLOW}!${NC} $*"; }
+ZM_T0="$(date +%s)"
+_ZMI_N=0
+_ZMI_BAD=0
+# Нумерованные шаги: видно, сколько этапов пройдено и на каком всё встало.
+_zmi_say() { _ZMI_N=$((_ZMI_N + 1)); printf '\n\033[1;36m[%02d]\033[0m %s\n' "$_ZMI_N" "$*"; }
+_zmi_ok() { printf '     \033[1;32m✓\033[0m %s\n' "$*"; }
+_zmi_step() { printf '     \033[2m·\033[0m %s\n' "$*"; }
+_zmi_warn() { _ZMI_BAD=$((_ZMI_BAD + 1)); printf '     \033[1;33m!\033[0m %s\n' "$*"; }
+_zmi_ip() {
+	local ip
+	ip="$(uci -q get network.lan.ipaddr 2>/dev/null)"
+	[ -n "$ip" ] || ip="$(ip -4 -o addr show br-lan 2>/dev/null | awk '{ print $4 }' | cut -d/ -f1 | head -n1)"
+	[ -n "$ip" ] || ip="$(ip -4 -o addr show 2>/dev/null | awk '$2 != "lo" { print $4; exit }' | cut -d/ -f1)"
+	printf '%s' "${ip:-<адрес роутера>}"
+}
+_zmi_tail() {
+	local ip el line
+	ip="$(_zmi_ip)"
+	el=$(( $(date +%s) - ZM_T0 ))
+	line='──────────────────────────────────────────────────────────────'
+	printf '\n\033[2m%s\033[0m\n' "$line"
+	if [ "$_ZMI_BAD" -gt 0 ]; then
+		printf ' \033[1;32m✓\033[0m \033[1mZapret Manager %s установлен\033[0m \033[1;33m— замечаний: %s\033[0m\n' "$ZM_NEW_VER" "$_ZMI_BAD"
+	else
+		printf ' \033[1;32m✓\033[0m \033[1mZapret Manager %s установлен\033[0m \033[2m— без замечаний\033[0m\n' "$ZM_NEW_VER"
+	fi
+	printf '\033[2m%s\033[0m\n' "$line"
+	printf '  \033[2mLuCI  \033[0m \033[1;36mhttp://%s/cgi-bin/luci/admin/services/zapret-manager\033[0m\n' "$ip"
+	if [ "${ZMW_OK:-0}" = 1 ]; then
+		printf '  \033[2mWeb UI\033[0m \033[1;36mhttp://%s:%s\033[0m\n' "$ip" "${ZMW_PORT:-7788}"
+	fi
+	printf '  \033[2mВремя \033[0m %s с, шагов: %s\n' "$el" "$_ZMI_N"
+	printf '\033[2m%s\033[0m\n\n' "$line"
+}
 _zm_pm_which() {
 	if [ -f /lib/apk/db/installed ] && command -v apk >/dev/null 2>&1; then echo apk; return 0; fi
 	if command -v opkg >/dev/null 2>&1 && [ -f /usr/lib/opkg/status ]; then echo opkg; return 0; fi
@@ -55,7 +85,7 @@ _zmi_pkg() {
 	return 1
 }
 clear 2>/dev/null || true
-echo -e "${MAGENTA}Zapret Manager для LuCI и Web $ZM_NEW_VER — установка${NC}\n"
+printf '\n\033[1;35m▌\033[0m \033[1mZapret Manager для LuCI и Web %s\033[0m \033[2m— установка\033[0m\n' "$ZM_NEW_VER"
 _zmi_say "Проверяем, что панель сейчас ничем не занята"
 
 for _zm_pid in /tmp/zapret-manager-luci/*.pid; do
@@ -1316,6 +1346,7 @@ podkopexp_job() { _zmL podkopexp && podkopexp_job "$@"; }
 podkopexp_dns() { _zmL podkopexp && podkopexp_dns "$@"; }
 podkopexp_opts() { _zmL podkopexp && podkopexp_opts "$@"; }
 podkopexp_meta() { _zmL podkopexp && podkopexp_meta "$@"; }
+podkopexp_pkgs() { _zmL podkopexp && podkopexp_pkgs "$@"; }
 mixomo_warp_status() { _zmL mixomo && mixomo_warp_status "$@"; }
 mixomo_warp_config_set() { _zmL mixomo && mixomo_warp_config_set "$@"; }
 mixomo_warp_action() { _zmL mixomo && mixomo_warp_action "$@"; }
@@ -9985,6 +10016,7 @@ case "$cmd" in
 	podkopexp_dns)                        podkopexp_dns "$1" "$2" "$3" ;;
 	podkopexp_opts)                       podkopexp_opts "$1" ;;
 	podkopexp_meta)                       podkopexp_meta ;;
+	podkopexp_pkgs)                       podkopexp_pkgs ;;
 	bytetube_installed)                   bytetube_installed ;;
 	health)                               health ;;
 	versions)                             versions_status "$1" ;;
@@ -28523,11 +28555,166 @@ _pkx_pm() {
 	echo ""
 }
 
+# ---- пакеты релиза ---------------------------------------------------------
+# Имена файлов в релизе не по одному шаблону: ядро для apk зовётся
+# podkop-exp-0.8.25-r1-aarch64-cortex-a53.apk, для ipk — podkop-exp-v0.8.25-r1-aarch64-cortex-a53.ipk,
+# а страница LuCI идёт без архитектуры вовсе. Поэтому имена не собираются по шаблону, а берутся из
+# списка файлов релиза и сопоставляются по архитектуре и расширению: смена схемы имён ничего не ломает.
+
+_pkx_ext() { if [ "$(_pkx_pm)" = apk ]; then echo apk; else echo ipk; fi; }
+
+_pkx_arch_raw() {
+	local a=""
+	a="$(sed -n "s/^DISTRIB_ARCH=['\"]\{0,1\}\([^'\"]*\)['\"]\{0,1\}$/\1/p" /etc/openwrt_release 2> /dev/null | head -n1)"
+	if [ -z "$a" ] && command -v opkg > /dev/null 2>&1; then
+		a="$(opkg print-architecture 2> /dev/null | awk '$2 != "all" && $2 != "noarch" { v = $2 } END { print v }')"
+	fi
+	if [ -z "$a" ] && command -v apk > /dev/null 2>&1; then
+		a="$(apk --print-arch 2> /dev/null)"
+	fi
+	printf '%s' "$a"
+}
+
+# в релизе podkop-exp архитектура записана через дефисы: aarch64_cortex-a53 -> aarch64-cortex-a53
+_pkx_arch() { _pkx_arch_raw | tr '_' '-'; }
+
+_pkx_tag() {  # <репозиторий> -> метка последнего релиза, как она есть (с v)
+	local t
+	t="$(curl -Ls --connect-timeout 6 --max-time 25 -o /dev/null -w '%{url_effective}' \
+		"https://github.com/$1/releases/latest" 2> /dev/null | sed -n 's#.*/releases/tag/##p')"
+	[ -n "$t" ] || return 1
+	printf '%s' "$t"
+}
+
+_pkx_assets() {  # <репозиторий> <метка> -> имена файлов релиза, по одному в строке
+	local c="/tmp/.pkx-assets.$$" out=""
+	rm -f "$c" 2> /dev/null
+	if command -v curl > /dev/null 2>&1; then
+		curl -fsSL --connect-timeout 8 --max-time 45 -A 'Mozilla/5.0' -o "$c" \
+			"https://github.com/$1/releases/expanded_assets/$2" 2> /dev/null
+	elif command -v wget > /dev/null 2>&1; then
+		wget -q -T 30 -U 'Mozilla/5.0' -O "$c" \
+			"https://github.com/$1/releases/expanded_assets/$2" 2> /dev/null
+	fi
+	[ -s "$c" ] && out="$(sed -n 's#.*/releases/download/[^/"]*/\([^"/]*\)".*#\1#p' "$c" | sort -u)"
+	rm -f "$c" 2> /dev/null
+	[ -n "$out" ] || return 1
+	printf '%s\n' "$out"
+}
+
+_pkx_pick() { printf '%s\n' "$1" | grep -E "$2" 2> /dev/null | head -n1; }
+
+_pkx_mb() {
+	awk -v b="${1:-0}" 'BEGIN { if (b < 1048576) printf "%.0f КБ", b / 1024; else printf "%.1f МБ", b / 1048576 }'
+}
+
+_pkx_dl() {  # <ссылка> <файл>: размер скачанного лежит в PKX_BYTES
+	local u="$1" f="$2" sz=0
+	PKX_BYTES=0
+	rm -f "$f" 2> /dev/null
+	if command -v curl > /dev/null 2>&1; then
+		curl -fsSL --connect-timeout 10 --max-time 900 -A 'Mozilla/5.0' -o "$f" "$u" 2> /dev/null
+	elif command -v wget > /dev/null 2>&1; then
+		wget -q -T 90 -U 'Mozilla/5.0' -O "$f" "$u" 2> /dev/null
+	fi
+	[ -s "$f" ] || { rm -f "$f" 2> /dev/null; return 1; }
+	sz="$(wc -c < "$f" 2> /dev/null | tr -d ' ')"
+	# вместо пакета могла прийти страница GitHub — это не пакет
+	if [ "${sz:-0}" -le 1000 ] || head -c 64 "$f" 2> /dev/null | grep -qiE '<!doctype|<html'; then
+		rm -f "$f" 2> /dev/null
+		return 1
+	fi
+	PKX_BYTES="$sz"
+	return 0
+}
+
+# _pkx_resolve <метка> -> "ядро|страница|перевод|расширение|архитектура"
+_pkx_resolve() {
+	local tag="$1" ext arch list="" core="" page="" ru="" ver
+	ext="$(_pkx_ext)"
+	arch="$(_pkx_arch)"
+	[ -n "$arch" ] || return 1
+	ver="${tag#v}"
+	ver="${ver%-r*}"
+	if list="$(_pkx_assets "$PKX_REPO" "$tag" 2> /dev/null)"; then
+		core="$(_pkx_pick "$list" "^podkop-exp-.*${arch}\\.${ext}$")"
+		page="$(_pkx_pick "$list" "^luci-app-podkop-exp-.*\\.${ext}$")"
+		ru="$(_pkx_pick "$list" "^luci-i18n-podkop-exp-ru-.*\\.${ext}$")"
+	fi
+	# Список файлов не пришёл — собираем имена по схеме релиза. У apk и ipk она разная:
+	# у ipk в версии стоит v и добавлен -all у страницы, у apk ничего из этого нет.
+	if [ -z "$core" ] || [ -z "$page" ]; then
+		if [ "$ext" = ipk ]; then
+			core="${core:-podkop-exp-v${ver}-r1-${arch}.ipk}"
+			page="${page:-luci-app-podkop-exp-v${ver}-r1-all.ipk}"
+			ru="${ru:-luci-i18n-podkop-exp-ru-${ver}.ipk}"
+		else
+			core="${core:-podkop-exp-${ver}-r1-${arch}.apk}"
+			page="${page:-luci-app-podkop-exp-${ver}-r1.apk}"
+			ru="${ru:-luci-i18n-podkop-exp-ru-${ver}.apk}"
+		fi
+	fi
+	printf '%s|%s|%s|%s|%s\n' "$core" "$page" "$ru" "$ext" "$arch"
+}
+
+# Движок (podkop-engine, сборка sing-box) в podkop-exp уже внутри: поднимать его отдельным
+# пакетом не нужно, а поставить рядом нельзя — podkop-exp и podkop-engine объявлены взаимно
+# конфликтующими. Поэтому в ответе страницы стоит «встроен», а не выбор «полный / обычный».
+_pkx_engine() {
+	if [ -n "$(_pkx_pkg_ver podkop-engine-full)" ]; then echo full
+	elif [ -n "$(_pkx_pkg_ver podkop-engine)" ]; then echo base
+	elif [ -n "$(_pkx_pkg_ver podkop-exp)" ]; then echo embedded
+	else echo none
+	fi
+}
+
+# что мешает podkop-exp по-настоящему (из его собственного Conflicts)
+_pkx_blockers() {
+	local p out=""
+	for p in podkop podkop-plus podkop-engine podkop-engine-full https-dns-proxy nextdns luci-app-xray; do
+		[ -n "$(_pkx_pkg_ver "$p")" ] && out="$out $p"
+	done
+	printf '%s' "$out" | sed 's/^ *//; s/ *$//'
+}
+
+# команда пакетного менеджера: вывод с отступом, код возврата в PKX_RC
+_pkx_cmd() {
+	local out
+	out="$("$@" 2>&1)"
+	PKX_RC=$?
+	[ -n "$out" ] && printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | sed 's/^/       /'
+	return "$PKX_RC"
+}
+
+_pkx_add() {  # <файл> [force]
+	case "$(_pkx_pm)" in
+		apk)
+			if [ "$2" = force ]; then _pkx_cmd apk add --allow-untrusted --force-overwrite "$1"
+			else _pkx_cmd apk add --allow-untrusted "$1"; fi
+			;;
+		*)
+			case "$(awk '$2 == "/overlay" { o = $3 } $2 == "/" { r = $3 } END { print (o != "" ? o : r) }' /proc/mounts 2> /dev/null)" in
+				ubifs|jffs2) _pkx_cmd opkg install --force-space --force-reinstall "$1" ;;
+				*) _pkx_cmd opkg install --force-reinstall "$1" ;;
+			esac
+			;;
+	esac
+}
+
+_pkx_addfeed() {  # <пакет из фидов OpenWrt>
+	case "$(_pkx_pm)" in
+		apk) _pkx_cmd apk add "$1" ;;
+		*) _pkx_cmd opkg install "$1" ;;
+	esac
+}
+
 _pkx_ver() {
 	local v
 	v="$(_pkx_pkg_ver podkop-exp)"
 	[ "$v" = "?" ] && v=""
-	printf '%s' "$v" | sed 's/-r[0-9][0-9]*$//'
+	# v0.8.25-r1 -> 0.8.25: та же запись, что и у метки релиза, иначе страница
+	# вечно показывает «есть 0.8.25» при уже установленной 0.8.25
+	printf '%s' "$v" | sed 's/^[vV]//; s/-r[0-9][0-9]*$//'
 }
 
 _pkx_running() { pidof podkop > /dev/null 2>&1; }
@@ -28576,15 +28763,6 @@ _pkx_pkg_ver() {
 	printf '%s' "$v"
 }
 
-_pkx_conflicts() {
-	# Что мешает podkop-exp. Раньше на apk-системе список выходил пустым: apk info -e
-	# ничего не печатает, только возвращает код.
-	local out="" p
-	for p in sing-box sing-box-tiny sing-box-extended xray-core xray podkop podkop-plus podkop-engine podkop-engine-full; do
-		[ -n "$(_pkx_pkg_ver "$p")" ] && out="$out $p"
-	done
-	printf '%s' "$out" | sed 's/^ *//; s/ *$//'
-}
 
 # ---- запись настроек -------------------------------------------------------
 
@@ -28657,12 +28835,40 @@ _pkx_rule_first() {
 	uci -q show podkop 2> /dev/null | sed -n 's/^podkop\.\([^=]*\)=section$/\1/p' | head -n1
 }
 
+# ---- выбор сервера ----------------------------------------------------------
+# В sing-box (а podkop-engine — это и есть sing-box: он объявляет PROVIDES: sing-box)
+# нет балансировщика нагрузки. Есть selector (сервер выбирают руками) и urltest
+# (сервер выбирается сам по задержке). Поэтому «режим» сводится к одному числу —
+# порогу переключения urltest_tolerance в миллисекундах, допустимо 50…1000:
+#   50   — годится любой выигрыш: всегда самый быстрый, но переключается часто;
+#   250  — меняем только при заметном выигрыше;
+#   1000 — меняем, только если сервер фактически перестал отвечать.
+# Порог понимает только urltest; в остальных режимах podkop его не читает,
+# поэтому правило от такой записи не ломается.
+_pkx_choice_tol() {
+	case "$1" in
+		fastest) printf '50' ;;
+		balance) printf '250' ;;
+		loss) printf '1000' ;;
+		esac
+}
+
+_pkx_choice_apply() {
+	local rn="$1" choice="$2" tol
+	[ -n "$rn" ] || return 1
+	tol="$(_pkx_choice_tol "$choice")"
+	[ -n "$tol" ] || return 1
+	uci -q set "podkop.$rn.server_choice=$choice"
+	uci -q set "podkop.$rn.urltest_tolerance=$tol"
+	return 0
+}
+
 _pkx_rule_new() {
 	local rn="$1" label="$2" lists="$3" l
 	uci -q set "podkop.$rn=section"
 	uci -q set "podkop.$rn.label=$label"
 	uci -q set "podkop.$rn.enabled=1"
-	uci -q set "podkop.$rn.server_choice=fastest"
+	_pkx_choice_apply "$rn" fastest
 	uci -q set "podkop.$rn.user_domain_list_type=disabled"
 	uci -q set "podkop.$rn.user_subnet_list_type=disabled"
 	for l in $lists; do uci -q add_list "podkop.$rn.community_lists=$l"; done
@@ -28706,7 +28912,7 @@ podkopexp_status() {
 	latest="$(_pkx_latest)"
 	_pkx_running && running=true
 	auto="$(_pkx_auto)"
-	conflict="$(_pkx_conflicts)"
+	conflict="$(_pkx_blockers)"
 	free="$(df -k /overlay 2> /dev/null | awk 'NR == 2 { print $4 }')"
 	[ -n "$free" ] || free="$(df -k / 2> /dev/null | awk 'NR == 2 { print $4 }')"
 	ram="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2> /dev/null)"
@@ -28796,89 +29002,168 @@ podkopexp_status() {
 		"$(_pkx_jesc "$dhcp")" "$(_pkx_jesc "$utls")" "$(_pkx_jesc "$cipher")" "$(_pkx_jesc "$yifs")"
 	printf '"conflict":"%s","free_kb":%s,"ram_mb":%s,"pm":"%s",' \
 		"$(_pkx_jesc "$conflict")" "${free:-0}" "${ram:-0}" "$(_pkx_pm)"
+	printf '"engine":"%s","arch":"%s","ext":"%s",' \
+		"$(_pkx_jesc "$(_pkx_engine)")" "$(_pkx_jesc "$(_pkx_arch)")" "$(_pkx_jesc "$(_pkx_ext)")"
 	printf '"sub":"%s","sub_src":"%s"}' \
 		"$(_pkx_jesc "$sub_url")" "$(_pkx_jesc "$sub_src")"
 }
 
 # ---- установка и служба ----------------------------------------------------
 
+# Установка из пакетов релиза — без скачивания install.sh. Порядок тот же, что у
+# официального установщика: проверить роутер, найти подходящие файлы, скачать, поставить
+# зависимости из фидов, убрать то, что конфликтует, и только потом ставить podkop-exp.
+# Настройки (/etc/config/podkop) при этом копируются: opkg может снести файл вместе с
+# удаляемым podkop, и тогда их вернёт эта копия.
 _pkx_do_install() {
-	local url="https://raw.githubusercontent.com/$PKX_REPO/main/install.sh" f=/tmp/podkop-exp-install.sh
-	local rc_file=/tmp/.pkx_rc.$$ rc=0 free ram before after pm
-	pm="$(_pkx_pm)"
+	local force="$1" tag="" line="" core="" page="" ru="" ext="" arch="" dir="/tmp/podkop-exp-pkgs"
+	local before="" after="" free="" need=0 fs="" k p f url total=0 ok=0 desc="" ar=""
 
-	_pkx_say "Устанавливаем Podkop Exp"
-	if [ -n "$(. /etc/openwrt_release 2> /dev/null; printf '%s' "$DISTRIB_DESCRIPTION")" ]; then
-		_pkx_step "Роутер: $(uname -m), $(. /etc/openwrt_release 2> /dev/null; printf '%s' "$DISTRIB_DESCRIPTION" | cut -d' ' -f1-4)"
-	else
-		_pkx_step "Роутер: $(uname -m)"
+	_pkx_say "Podkop Exp: установка из пакетов"
+	desc="$(. /etc/openwrt_release 2> /dev/null; printf '%s' "$DISTRIB_DESCRIPTION" | cut -d' ' -f1-4)"
+	ar="$(_pkx_arch)"
+	_pkx_step "Роутер: $(uname -m)${desc:+ · $desc}"
+	_pkx_step "Пакеты: $(_pkx_pm) · файлы .$(_pkx_ext) · архитектура ${ar:-не определена}"
+
+	tag="$(_pkx_tag "$PKX_REPO" 2> /dev/null)"
+	if [ -z "$tag" ]; then
+		_pkx_err "GitHub не ответил — последний релиз неизвестен"
+		_pkx_step "Проверьте интернет на роутере: ping github.com"
+		return 1
 	fi
-	_pkx_step "Пакеты роутера: $pm"
+	line="$(_pkx_resolve "$tag" 2> /dev/null)"
+	if [ -z "$line" ]; then
+		_pkx_err "Не удалось определить архитектуру этого роутера"
+		_pkx_step "Посмотрите её сами: cat /etc/openwrt_release | grep DISTRIB_ARCH"
+		return 1
+	fi
+	core="${line%%|*}"; line="${line#*|}"
+	page="${line%%|*}"; line="${line#*|}"
+	ru="${line%%|*}"; line="${line#*|}"
+	ext="${line%%|*}"; arch="${line##*|}"
+	_pkx_ok "Релиз $tag, сборка под $arch"
 
+	if [ -z "$core" ] || [ -z "$page" ]; then
+		_pkx_err "В релизе $tag нет файлов под $arch"
+		_pkx_step "Что в релизе есть: https://github.com/$PKX_REPO/releases/tag/$tag"
+		return 1
+	fi
+	_pkx_step "Ядро:     $core"
+	_pkx_step "Страница: $page"
+	[ -n "$ru" ] && _pkx_step "Перевод:  $ru"
+
+	# 1. скачиваем — до любых изменений на роутере
+	rm -rf "$dir" 2> /dev/null
+	mkdir -p "$dir"
+	for f in "$core" "$page" "$ru"; do
+		[ -n "$f" ] || continue
+		url="https://github.com/$PKX_REPO/releases/download/$tag/$f"
+		_pkx_step "Скачиваем $f"
+		if ! _pkx_dl "$url" "$dir/$f"; then
+			_pkx_err "Не скачалось: $f"
+			_pkx_step "Проверьте ссылку в браузере: $url"
+			rm -rf "$dir" 2> /dev/null
+			return 1
+		fi
+		total=$((total + PKX_BYTES))
+		_pkx_ok "$f — $(_pkx_mb "$PKX_BYTES")"
+	done
+	_pkx_ok "Скачано всего: $(_pkx_mb "$total")"
+
+	# 2. хватит ли флеша: распакованный Go-бинарь на ubifs и jffs2 сжимается
 	free="$(df -k /overlay 2> /dev/null | awk 'NR == 2 { print $4 }')"
 	[ -n "$free" ] || free="$(df -k / 2> /dev/null | awk 'NR == 2 { print $4 }')"
-	ram="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2> /dev/null)"
-	_pkx_step "Свободно: на флеше $(( ${free:-0} / 1024 )) МБ, памяти ${ram:-0} МБ"
-	[ "${free:-0}" -lt 20480 ] && _pkx_warn "Флеша меньше 20 МБ — установщик может отказаться ставить"
-	[ "${ram:-0}" -lt 80 ] && _pkx_warn "Памяти меньше 80 МБ — установщику нужно не меньше"
-
-	if [ -n "$(_pkx_conflicts)" ]; then
-		_pkx_warn "Вместе с podkop-exp не работают: $(_pkx_conflicts)"
-		_pkx_step "Установщик уберёт их сам: на его вопросы отвечаем «да»"
-	fi
-
-	_pkx_step "Скачиваем установщик с GitHub"
-	rm -f "$f" 2> /dev/null
-	if command -v curl > /dev/null 2>&1; then
-		curl -fsSL --connect-timeout 15 --max-time 180 "$url" -o "$f" 2> /dev/null
-	else
-		wget -q -O "$f" "$url" 2> /dev/null
-	fi
-	if [ ! -s "$f" ]; then
-		_pkx_err "Установщик не скачался — GitHub не ответил"
-		_pkx_warn "Проверьте интернет на роутере: раздел «Терминал», команда ping github.com"
+	fs="$(awk '$2 == "/overlay" { o = $3 } $2 == "/" { r = $3 } END { print (o != "" ? o : r) }' /proc/mounts 2> /dev/null)"
+	case "$fs" in ubifs|jffs2) need=$(( total * 6 / 10 / 1024 )) ;; *) need=$(( total * 12 / 10 / 1024 )) ;; esac
+	_pkx_step "Флеш: свободно $(( ${free:-0} / 1024 )) МБ, нужно около $(( need / 1024 )) МБ"
+	if [ "${free:-0}" -lt "$need" ]; then
+		_pkx_err "Флеша не хватает — установка остановлена, на роутере ничего не изменилось"
+		_pkx_step "Освободите место и повторите: удалить старую версию можно кнопкой «Удалить» на вкладке «Обзор»"
+		rm -rf "$dir" 2> /dev/null
 		return 1
 	fi
-	if ! head -n1 "$f" 2> /dev/null | grep -q 'sh'; then
-		_pkx_err "Вместо установщика пришло другое: $(head -c 60 "$f" 2> /dev/null | tr -d '\n')"
-		rm -f "$f" 2> /dev/null
-		return 1
-	fi
-	if [ "$(wc -c < "$f")" -ge 1024 ]; then
-		_pkx_ok "Установщик получен: $(( $(wc -c < "$f") / 1024 )) КБ"
-	else
-		_pkx_ok "Установщик получен: $(wc -c < "$f") Б"
-	fi
 
-	before="$(_pkx_ver)"
-	_pkx_step "Ставим podkop-exp, его страницу и перевод, затем kmod-nft-tproxy и kmod-nf-conntrack-netlink"
-	_pkx_step "Обычно 1–3 минуты; на медленном канале дольше — страницу не закрывайте"
-	( sh "$f" -y --ru 2>&1; echo $? > "$rc_file" ) | _pkx_style
-	rc="$(cat "$rc_file" 2> /dev/null || echo 1)"
-	rm -f "$f" "$rc_file" 2> /dev/null
-
-	if _pkx_installed; then
-		after="$(_pkx_ver)"
-		if [ -n "$before" ] && [ "$before" = "$after" ]; then
-			_pkx_ok "Podkop Exp $after уже стоял — поставили его же"
-		elif [ -n "$before" ]; then
-			_pkx_ok "Podkop Exp обновлён: $before → $after"
-		else
-			_pkx_ok "Podkop Exp установлен: $after"
+	# 3. ядро ядра: kmod-nft-tproxy и соседи приходят из фидов OpenWrt
+	for k in kmod-nft-tproxy kmod-nft-fib kmod-nf-conntrack-netlink; do
+		[ -n "$(_pkx_pkg_ver "$k")" ] && continue
+		_pkx_step "Ставим $k из фидов OpenWrt"
+		if ! _pkx_addfeed "$k"; then
+			_pkx_step "Первый раз не вышло — обновляем список пакетов и пробуем ещё"
+			case "$(_pkx_pm)" in apk) apk update > /dev/null 2>&1 ;; *) opkg update > /dev/null 2>&1 ;; esac
+			_pkx_addfeed "$k" || {
+				_pkx_err "$k не встал — без него прозрачный прокси не работает"
+				_pkx_step "Скорее всего в фидах нет kmod под ядро $(uname -r)"
+				rm -rf "$dir" 2> /dev/null
+				return 1
+			}
 		fi
-		[ "$rc" = 0 ] || _pkx_warn "Установщик вернул код $rc, но пакет на месте — смотрите его вывод выше"
-		_pkx_latest_fetch > /dev/null 2>&1
-		_pkx_step "Дальше: ссылка подписки на вкладке «Обзор», серверы — на вкладке «Серверы»"
-		_pkx_step "Страница Podkop: Службы → Podkop (если не открылась — обновите кэш браузера)"
-		return 0
+	done
+
+	# 4. то, рядом с чем podkop-exp не работает. Настройки — в копию.
+	before="$(_pkx_ver)"
+	if [ -f "$PKX_CONF" ]; then
+		cp -f "$PKX_CONF" /etc/config/podkop.zm-prev 2> /dev/null && \
+			_pkx_step "Настройки сохранены: /etc/config/podkop.zm-prev"
+	fi
+	for p in $(_pkx_blockers); do
+		_pkx_step "Убираем $p — рядом с podkop-exp он не работает"
+		case "$(_pkx_pm)" in
+			apk) _pkx_cmd apk del "$p" ;;
+			*) _pkx_cmd opkg remove --force-depends "$p" ;;
+		esac
+	done
+
+	# 5. сами пакеты: ядро, страница, перевод — в этом порядке, страница зависит от ядра
+	_pkx_say "Ставим пакеты"
+	if _pkx_add "$dir/$core" "$force"; then
+		_pkx_ok "Ядро установлено"
+		ok=1
+	else
+		_pkx_err "Ядро не встало — причина в выводе $(_pkx_pm) выше"
+	fi
+	if [ "$ok" = 1 ] && [ -n "$page" ]; then
+		if _pkx_add "$dir/$page"; then _pkx_ok "Страница LuCI установлена"
+		else _pkx_warn "Страница не встала — настройки через веб будут недоступны"; fi
+	fi
+	if [ "$ok" = 1 ] && [ -n "$ru" ]; then
+		if _pkx_add "$dir/$ru"; then _pkx_ok "Русский перевод установлен"
+		else _pkx_warn "Перевод не встал — страница будет на английском"; fi
+	fi
+	rm -rf "$dir" 2> /dev/null
+
+	# 6. вернуть настройки, если пакетный менеджер снёс их вместе со старым podkop
+	if [ ! -f "$PKX_CONF" ] && [ -s /etc/config/podkop.zm-prev ]; then
+		cp -f /etc/config/podkop.zm-prev "$PKX_CONF" 2> /dev/null && \
+			_pkx_ok "Настройки возвращены из копии"
 	fi
 
-	_pkx_err "Установка не завершилась, код $rc"
-	_pkx_step "Причина — в выводе установщика выше; частые случаи:"
-	_pkx_step "нет места на флеше — установщик пишет, сколько нужно"
-	_pkx_step "не обновились списки пакетов — проверьте, ходит ли роутер на feeds.openwrt.org"
-	_pkx_step "нет kmod-nft-tproxy под это ядро — нужен пакет под $(uname -r)"
-	return 1
+	if ! _pkx_installed; then
+		_pkx_err "Podkop Exp не установлен"
+		_pkx_step "Если непонятно почему — пришлите вывод выше: в нём ответ $(_pkx_pm)"
+		return 1
+	fi
+
+	# 7. служба
+	if [ -x "$PKX_SVC" ]; then
+		"$PKX_SVC" enable > /dev/null 2>&1
+		"$PKX_SVC" restart > /dev/null 2>&1
+		sleep 3
+		if _pkx_running; then _pkx_ok "Служба запущена"
+		else _pkx_warn "Служба не запустилась — журнал: logread | grep podkop"; fi
+	fi
+
+	after="$(_pkx_ver)"
+	if [ -n "$before" ] && [ "$before" != "$after" ]; then
+		_pkx_ok "Podkop Exp обновлён: $before → $after"
+	elif [ -n "$before" ]; then
+		_pkx_ok "Podkop Exp $after переустановлен"
+	else
+		_pkx_ok "Podkop Exp $after установлен"
+	fi
+	_pkx_step "Дальше: подписка — на вкладке «Обзор», серверы — на вкладке «Серверы»"
+	_pkx_step "Вернуться к прежним настройкам: cp /etc/config/podkop.zm-prev /etc/config/podkop"
+	_pkx_latest_fetch > /dev/null 2>&1
+	return 0
 }
 
 _pkx_family() {
@@ -29080,6 +29365,11 @@ podkopexp_action() {
 		install|update)
 			job_start podkopexp_install _pkx_do_install
 			;;
+		reinstall|repair)
+			# та же установка, но поверх уже стоящей версии: apk и opkg иначе
+			# считают пакет «уже установленным» и ничего не делают
+			job_start podkopexp_install _pkx_do_install force
+			;;
 		remove)
 			job_start podkopexp_remove _pkx_do_remove
 			;;
@@ -29207,6 +29497,7 @@ podkopexp_rule() {
 			fi
 			[ -n "$label" ] || label="$rn"
 			_pkx_rule_new "$rn" "$label" "$lists"
+			[ -n "$choice" ] && _pkx_choice_apply "$rn" "$choice"
 			[ -n "$servers" ] && _pkx_rule_servers "$rn" "$servers"
 			_pkx_apply
 			echo "{\"ok\":true,\"message\":\"Правило $rn создано\"}"
@@ -29215,7 +29506,7 @@ podkopexp_rule() {
 			uci -q get "podkop.$name" > /dev/null 2>&1 || { echo '{"ok":false,"message":"Такого правила нет"}'; return 1; }
 			[ -n "$label" ] && uci -q set "podkop.$name.label=$label"
 			uci -q set "podkop.$name.enabled=${enabled:-1}"
-			[ -n "$choice" ] && uci -q set "podkop.$name.server_choice=$choice"
+			[ -n "$choice" ] && _pkx_choice_apply "$name" "$choice"
 			if [ -n "$servers" ]; then
 				_pkx_rule_servers "$name" "$servers"
 			fi
@@ -29570,6 +29861,24 @@ podkopexp_meta() {
 	latest="$(_pkx_latest_fetch 2> /dev/null)"
 	[ -n "$latest" ] || latest="$(_pkx_latest 2> /dev/null)"
 	printf '{"latest":"%s"}\n' "$(_pkx_jesc "$latest")"
+}
+
+# Что именно будет поставлено на этом роутере: метка релиза и имена файлов. Страница
+# показывает их до нажатия «Установить», чтобы не гадать, что за файл поедет на роутер.
+podkopexp_pkgs() {
+	local tag="" line core page ru ext arch
+	tag="$(_pkx_tag "$PKX_REPO" 2> /dev/null)"
+	[ -n "$tag" ] || tag="$(_pkx_latest 2> /dev/null)"
+	[ -n "$tag" ] || { echo '{"ok":false,"message":"GitHub не ответил — последний релиз неизвестен"}'; return 0; }
+	line="$(_pkx_resolve "$tag" 2> /dev/null)"
+	[ -n "$line" ] || { echo '{"ok":false,"message":"не удалось определить архитектуру роутера"}'; return 0; }
+	core="${line%%|*}"; line="${line#*|}"
+	page="${line%%|*}"; line="${line#*|}"
+	ru="${line%%|*}"; line="${line#*|}"
+	ext="${line%%|*}"; arch="${line##*|}"
+	printf '{"ok":true,"tag":"%s","core":"%s","page":"%s","ru":"%s","ext":"%s","arch":"%s","engine":"%s"}\n' \
+		"$(_pkx_jesc "$tag")" "$(_pkx_jesc "$core")" "$(_pkx_jesc "$page")" "$(_pkx_jesc "$ru")" \
+		"$(_pkx_jesc "$ext")" "$(_pkx_jesc "$arch")" "$(_pkx_jesc "$(_pkx_engine)")"
 }
 
 podkopexp_subs() {
@@ -49448,6 +49757,7 @@ list_methods() {
 	json_add_object "podkopexp_dns";          json_add_string "mode" "string"; json_add_string "rows" "string"; json_add_string "extra" "string"; json_close_object
 	json_add_object "podkopexp_opts";         json_add_string "rows" "string"; json_close_object
 	json_add_object "podkopexp_meta";         json_close_object
+	json_add_object "podkopexp_pkgs";         json_close_object
 	json_add_object "bytetube_installed";     json_close_object
 	json_add_object "health";                 json_close_object
 	json_add_object "system_reboot";          json_close_object
@@ -49678,6 +49988,7 @@ call_method() {
 		podkopexp_dns)           json_get_var mode mode; json_get_var rows rows; json_get_var extra extra; "$BACKEND" podkopexp_dns "$mode" "$rows" "$extra" ;;
 		podkopexp_opts)          json_get_var rows rows; "$BACKEND" podkopexp_opts "$rows" ;;
 		podkopexp_meta)          "$BACKEND" podkopexp_meta ;;
+		podkopexp_pkgs)          "$BACKEND" podkopexp_pkgs ;;
 		bytetube_installed)      "$BACKEND" bytetube_installed ;;
 		health)                  "$BACKEND" health ;;
 		system_reboot)           "$BACKEND" system_reboot ;;
@@ -49765,6 +50076,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"podkopexp_proxies",
 					"podkopexp_subs",
 					"podkopexp_meta",
+					"podkopexp_pkgs",
 					"podkopexp_ping",
 					"multi",
 					"job_status",
@@ -50350,6 +50662,7 @@ var callPodkopExpMerge = zmDeclare({ object: 'zapret-manager', method: 'podkopex
 var callPodkopExpDns = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_dns', params: ['mode', 'rows', 'extra'], expect: {} });
 var callPodkopExpOpts = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_opts', params: ['rows'], expect: {} });
 var callPodkopExpMeta = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_meta', expect: {} });
+var callPodkopExpPkgs = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_pkgs', expect: {} });
 var callPodkopExpJob = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_job', params: ['what'], expect: {} });
 var callMixomoAction = zmDeclare({ object: 'zapret-manager', method: 'mixomo_action', params: ['action'], expect: {} });
 var callMixomoConfigGet = zmDeclare({ object: 'zapret-manager', method: 'mixomo_config_get', expect: {} });
@@ -53289,6 +53602,7 @@ return baseclass.extend({
 	podkopExpDns: callPodkopExpDns,
 	podkopExpOpts: callPodkopExpOpts,
 	podkopExpMeta: callPodkopExpMeta,
+	podkopExpPkgs: callPodkopExpPkgs,
 	podkopExpJob: callPodkopExpJob,
 	mixomoAction: callMixomoAction,
 	mixomoConfigGet: callMixomoConfigGet,
@@ -61502,11 +61816,25 @@ var RI_ALLOWED = {
 	google_play: 1, hetzner: 1, ovh: 1, hodca: 1, roblox: 1, digitalocean: 1, cloudfront: 1, google_meet: 1
 };
 
+// Подписи говорят о результате, а не о внутреннем механизме: у sing-box нет
+// балансировки, есть только порог переключения urltest_tolerance.
 var CHOICES = [
-	{ id: 'fastest', label: 'Самый быстрый' },
-	{ id: 'loss', label: 'Без потерь' },
-	{ id: 'balance', label: 'Баланс' }
+	{ id: 'fastest', label: 'Скорость' },
+	{ id: 'balance', label: 'Ровно' },
+	{ id: 'loss', label: 'Стабильность' }
 ];
+
+var CHOICE_HINT = {
+	fastest: 'Сервер с наименьшей задержкой. Меняется при любом выигрыше в пинге — самый отзывчивый и самый «дёрганый» вариант.',
+	balance: 'Меняется только при выигрыше больше 250 мс. Обычный выбор: быстро и без лишних переключений.',
+	loss: 'Держит один сервер, пока тот отвечает. Переключается, только если сервер фактически отвалился — минимум обрывов.'
+};
+
+function choiceLabel(v) {
+	var hit = null;
+	CHOICES.forEach(function (c) { if (c.id === v) hit = c; });
+	return hit ? hit.label : v;
+}
 
 var DNS_TYPES = [
 	{ id: 'udp', label: 'UDP' },
@@ -61523,6 +61851,21 @@ var DNS_HINT = {
 	doh: 'шифрованный по HTTPS — адрес вида dns.google/dns-query',
 	provider: 'адрес не нужен: берётся у провайдера'
 };
+
+// Готовые DNS-серверы. Тип DoH одинаковый, чтобы не заставлять выбирать
+// между шифрованием и удобством; ниже в списке всегда можно переключить на UDP,
+// DoT или «у провайдера» и вписать свой адрес.
+var DNS_PRESETS = [
+	{ id: 'cloudflare', label: 'Cloudflare', type: 'doh', server: 'cloudflare-dns.com/dns-query' },
+	{ id: 'cloudflare-family', label: 'Cloudflare Family', type: 'doh', server: 'family.cloudflare-dns.com/dns-query' },
+	{ id: 'google', label: 'Google', type: 'doh', server: 'dns.google/dns-query' },
+	{ id: 'quad9', label: 'Quad9', type: 'doh', server: 'dns.quad9.net/dns-query' },
+	{ id: 'adguard', label: 'AdGuard', type: 'doh', server: 'dns.adguard-dns.com/dns-query' },
+	{ id: 'adguard-family', label: 'AdGuard Family', type: 'doh', server: 'family.adguard-dns.com/dns-query' },
+	{ id: 'yandex', label: 'Яндекс', type: 'doh', server: 'common.dot.dns.yandex.net/dns-query' },
+	{ id: 'comss', label: 'Comss.one', type: 'doh', server: 'dns.comss.one/dns-query' },
+	{ id: 'mullvad', label: 'Mullvad', type: 'doh', server: 'dns.mullvad.net/dns-query' }
+];
 
 var MODES = [
 	{ id: 'order', label: 'По порядку' },
@@ -61703,6 +62046,8 @@ return view.extend({
 		var svcCard = E('div', { 'class': 'zm-card' });
 		var dnsCard = E('div', { 'class': 'zm-card' });
 		var setCard = E('div', { 'class': 'zm-card' });
+		var pkgCard = E('div', { 'class': 'zm-card' });
+		var pkgState = { data: null, busy: false };
 		var logEl = E('pre', { 'class': 'zm-log' });
 
 		function rules() { return d.rules || []; }
@@ -61713,6 +62058,13 @@ return view.extend({
 			catch (e) { return { ok: false, servers: [], groups: [], rules: [], error: 'список не разобран' }; }
 		}
 		function msOf(s) { return ping.ms[s.tag] != null ? ping.ms[s.tag] : (+s.delay || 0); }
+
+		function engineLabel(e) {
+			if (e === 'embedded') return 'встроен в podkop-exp';
+			if (e === 'full') return 'отдельный podkop-engine, полный';
+			if (e === 'base') return 'отдельный podkop-engine';
+			return '—';
+		}
 
 		function srcLabel(s) {
 			if (!s) return '';
@@ -61946,6 +62298,7 @@ return view.extend({
 				if (d.latest && d.version && d.latest !== d.version) vt += ' · есть ' + d.latest;
 				var rows = [];
 				rows.push(row('Версия', E('span', {}, vt)));
+				rows.push(row('Движок', E('span', {}, engineLabel(d.engine))));
 				rows.push(row('Подписка', E('span', { 'style': 'min-width:0;overflow-wrap:anywhere' }, d.sub ? shortUrl(d.sub) : 'не задана')));
 				rows.push(row('Серверов', E('span', {}, String(p.servers.length || '—'))));
 				var pv = sub.provider || {};
@@ -62106,12 +62459,18 @@ return view.extend({
 				]))
 			];
 			if (curName) head.push(row('Сейчас', E('span', { 'style': 'font-weight:600;min-width:0;overflow-wrap:anywhere' }, curName)));
-			if (r) head.push(row('Выбор сервера', seg(CHOICES, r.choice || 'fastest', function (v) {
-				r.choice = v;
-				zm.podkopExpRule('set', r.name, r.label || r.name, r.lists || '', v, String(r.enabled), '')
-					.then(function () { say('Способ выбора: ' + (v === 'fastest' ? 'самый быстрый' : v === 'loss' ? 'без потерь' : 'баланс'), 'info'); })
-					.catch(function (e) { say('Не сохранилось: ' + (e && e.message ? e.message : e), 'warning'); });
-			})));
+			if (r) {
+				var chNow = r.choice || 'fastest';
+				var chHint = E('p', { 'class': 'zm-hint zm-pkx-hint' }, CHOICE_HINT[chNow] || '');
+				head.push(row('Выбор сервера', seg(CHOICES, chNow, function (v) {
+					r.choice = v;
+					chHint.textContent = CHOICE_HINT[v] || '';
+					zm.podkopExpRule('set', r.name, r.label || r.name, r.lists || '', v, String(r.enabled), '')
+						.then(function () { say('Выбор сервера: ' + choiceLabel(v), 'info'); })
+						.catch(function (e) { say('Не сохранилось: ' + (e && e.message ? e.message : e), 'warning'); });
+				})));
+				head.push(chHint);
+			}
 			srvCard.appendChild(E('div', { 'class': 'zm-fs2-form' }, head));
 
 			srvCard.appendChild(E('div', { 'class': 'zm-actions' }, [
@@ -62132,26 +62491,29 @@ return view.extend({
 				return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 			});
 
-			var box = E('div', { 'class': 'zm-pkx-srv-list' });
+			// Плитки, как в Steer и Forkozz: каждый сервер — отдельная карточка,
+			// а не строка таблицы. Задержка, имя и кнопка не разъезжаются на узком экране.
+			var box = E('div', { 'class': 'zm-pkx-tiles' });
 			list.forEach(function (s) {
 				var grp = pinGroup(p, s.tag);
-				var kids = [
-					pingBadge(msOf(s), !!ping.at),
-					E('div', { 'class': 'zm-pkx-srv-main' }, [
-						E('div', { 'class': 'zm-pkx-srv-name' }, s.name),
-						E('div', { 'class': 'zm-pkx-srv-sub' }, srcLabel(s.source) + (s.type ? ' · ' + s.type : ''))
-					])
-				];
-				if (s.tag === cur) kids.push(E('span', { 'class': 'zm-chip zm-chip-ok' }, 'сейчас'));
-				else if (grp) kids.push(E('button', {
-					'class': 'cbi-button',
-					'click': function (ev) {
-						ev.preventDefault();
-						act(function () { return zm.podkopExpPin(grp, s.tag); }, 'Выбран ' + s.name);
-					}
-				}, 'Выбрать'));
-				else kids.push(E('span', { 'class': 'zm-pkx-srv-gap' }));
-				box.appendChild(E('div', { 'class': 'zm-pkx-srv' }, kids));
+				var isCur = s.tag === cur;
+				var top = E('div', { 'class': 'zm-pkx-tile-top' }, [ pingBadge(msOf(s), !!ping.at) ]);
+				if (isCur) top.appendChild(E('span', { 'class': 'zm-chip zm-chip-ok' }, 'сейчас'));
+				var tile = E('div', { 'class': 'zm-pkx-tile' + (isCur ? ' zm-pkx-cur' : '') }, [
+					top,
+					E('div', { 'class': 'zm-pkx-tile-name' }, s.name),
+					E('div', { 'class': 'zm-pkx-tile-sub' }, srcLabel(s.source) + (s.type ? ' · ' + s.type : ''))
+				]);
+				if (!isCur && grp) {
+					tile.appendChild(E('button', {
+						'class': 'cbi-button zm-pkx-tile-btn',
+						'click': function (ev) {
+							ev.preventDefault();
+							act(function () { return zm.podkopExpPin(grp, s.tag); }, 'Выбран ' + s.name);
+						}
+					}, 'Выбрать'));
+				}
+				box.appendChild(tile);
 			});
 			srvCard.appendChild(box);
 
@@ -62273,6 +62635,24 @@ return view.extend({
 				form.innerHTML = '';
 
 				form.appendChild(row('Режим', seg(MODES, dns.mode, function (v) { dns.mode = v; dns.dirty = true; })));
+
+				// Готовый сервер подставляется в первую строку: остальные строки — это
+				// резерв, их трогать не надо.
+				var first = dns.rows[0] || null;
+				var presetRow = E('div', { 'class': 'zm-pkx-presets' }, DNS_PRESETS.map(function (x) {
+					var on = !!first && first.type === x.type && String(first.server) === x.server;
+					return E('button', {
+						'class': 'zm-pkx-preset' + (on ? ' zm-active' : ''),
+						'click': function (ev) {
+							ev.preventDefault();
+							if (!dns.rows.length) dns.rows.push({ type: x.type, server: x.server });
+							else { dns.rows[0].type = x.type; dns.rows[0].server = x.server; }
+							dns.dirty = true;
+							renderForm();
+						}
+					}, x.label);
+				}));
+				form.appendChild(row('Готовый', presetRow));
 
 				dns.rows.forEach(function (r, i) {
 					var hint = E('p', { 'class': 'zm-hint zm-pkx-hint' }, DNS_HINT[r.type] || '');
@@ -62444,6 +62824,61 @@ return view.extend({
 			]));
 		}
 
+		// Пакеты: что именно поедет на роутер. Имена файлов приходят из релиза, поэтому
+		// здесь видно и архитектуру, и формат — ещё до нажатия «Установить».
+		function drawPkg() {
+			pkgCard.innerHTML = '';
+			if (d.installed !== true) { pkgCard.style.display = 'none'; return; }
+			pkgCard.style.display = '';
+			pkgCard.appendChild(E('h3', {}, 'Пакеты'));
+			var v = pkgState.data;
+			if (!v) {
+				pkgCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:0' },
+					'Спрашиваю у GitHub, какие файлы подходят этому роутеру…'));
+				if (!pkgState.busy) {
+					pkgState.busy = true;
+					zm.podkopExpPkgs().then(function (r) {
+						pkgState.busy = false;
+						var x = r && (r.raw || r);
+						pkgState.data = x && x.ok !== false ? x : { ok: false, message: (x && x.message) || 'GitHub не ответил' };
+						drawPkg();
+					}).catch(function (e) {
+						pkgState.busy = false;
+						pkgState.data = { ok: false, message: (e && e.message) || 'GitHub не ответил' };
+						drawPkg();
+					});
+				}
+				return;
+			}
+			if (v.ok === false) {
+				pkgCard.appendChild(E('p', { 'class': 'zm-pkx-alert' }, v.message || 'Не удалось получить список файлов'));
+				pkgCard.appendChild(E('div', { 'class': 'zm-actions' }, [
+					btn('Попробовать снова', '', function () { pkgState.data = null; drawPkg(); })
+				]));
+				return;
+			}
+			pkgCard.appendChild(E('div', { 'class': 'zm-fs2-form' }, [
+				row('Релиз', E('span', {}, v.tag || '—')),
+				row('Архитектура', E('span', {}, v.arch || '—')),
+				row('Формат', E('span', {}, v.ext === 'apk' ? 'apk — OpenWrt 25.12 и новее' : 'ipk — OpenWrt 24.10')),
+				row('Движок', E('span', {}, engineLabel(v.engine)))
+			]));
+			pkgCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:14px 0 6px' }, 'Файлы этого релиза под данный роутер:'));
+			pkgCard.appendChild(E('div', { 'class': 'zm-pkx-pkgs' }, [
+				E('div', { 'class': 'zm-pkx-pkg' }, [ E('b', {}, 'ядро'), E('code', {}, v.core || '—') ]),
+				E('div', { 'class': 'zm-pkx-pkg' }, [ E('b', {}, 'страница'), E('code', {}, v.page || '—') ]),
+				E('div', { 'class': 'zm-pkx-pkg' }, [ E('b', {}, 'перевод'), E('code', {}, v.ru || '—') ])
+			]));
+			pkgCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:12px 0 0' },
+				'Движок — podkop-engine, сборка sing-box — уже внутри podkop-exp: отдельным пакетом его ставить не нужно и нельзя, эти пакеты объявлены конфликтующими.'));
+			pkgCard.appendChild(E('div', { 'class': 'zm-actions' }, [
+				btn('Переустановить пакеты', '', function () {
+					runJob(function () { return zm.podkopExpAction('reinstall'); }, 'Переустановка пакетов');
+				}),
+				btn('Обновить сведения', '', function () { pkgState.data = null; drawPkg(); })
+			]));
+		}
+
 		function drawAll() {
 			if (d.installed !== true && activeTab !== 'main') activeTab = 'main';
 			drawMain();
@@ -62460,6 +62895,7 @@ return view.extend({
 			drawSvc();
 			drawDns();
 			drawSet();
+			drawPkg();
 			TABS.forEach(function (t) { panels[t.id].style.display = t.id === activeTab ? '' : 'none'; });
 		}
 
@@ -62468,6 +62904,7 @@ return view.extend({
 		panels.svc.appendChild(svcCard);
 		panels.set.appendChild(dnsCard);
 		panels.set.appendChild(setCard);
+		panels.set.appendChild(pkgCard);
 
 		wrap.appendChild(tabsEl);
 		wrap.appendChild(noteEl);
@@ -70427,14 +70864,43 @@ body:not(.zmw-body) .zm-node.zm-node-live:not(.zm-active)::after {
 	font-size: 10.5px; font-weight: 700; line-height: 17px; background: var(--zm-l-sel); color: var(--zm-l-ink); box-shadow: 0 0 0 3px var(--zm-l-bg);
 }
 /* ---- Podkop Exp: колонки ровные, значения по одной линии ---- */
-.zm-pkx-srv-list { margin-top: 12px; }
-.zm-pkx-srv { display: grid; grid-template-columns: 6.4em minmax(0, 1fr) auto; align-items: center; gap: 4px 12px; padding: 8px 0; border-bottom: 1px solid rgba(128,128,128,.14); font-size: 13px; }
-.zm-pkx-srv:last-child { border-bottom: 0; }
 .zm-pkx-ms { justify-content: center; white-space: nowrap; }
-.zm-pkx-srv-main { min-width: 0; }
-.zm-pkx-srv-name { font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
-.zm-pkx-srv-sub { font-size: 11.5px; opacity: .55; margin-top: 2px; overflow-wrap: anywhere; }
-.zm-pkx-srv .cbi-button { margin: 0; white-space: nowrap; }
+/* серверы плитками: одна ширина у всех, кнопка всегда внизу карточки */
+.zm-pkx-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr)); gap: 10px; margin-top: 12px; align-items: stretch; }
+.zm-pkx-tile {
+	display: flex; flex-direction: column; gap: 6px; min-width: 0;
+	padding: 10px 12px 12px; border-radius: 12px;
+	border: 1px solid rgba(128,128,128,.22);
+	background: rgba(128,128,128,.035);
+}
+html.zm-theme-dark .zm-pkx-tile { background: rgba(255,255,255,.03); border-color: rgba(255,255,255,.11); }
+.zm-pkx-tile:hover { border-color: rgba(46,160,67,.45); }
+.zm-pkx-tile.zm-pkx-cur { border-color: rgba(46,160,67,.6); background: rgba(46,160,67,.08); box-shadow: inset 0 0 0 1px rgba(46,160,67,.22); }
+html.zm-theme-dark .zm-pkx-tile.zm-pkx-cur { background: rgba(46,160,67,.12); }
+.zm-pkx-tile-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 22px; }
+.zm-pkx-tile-name { font-weight: 600; font-size: 13px; line-height: 1.3; overflow-wrap: anywhere; }
+.zm-pkx-tile-sub { font-size: 11.5px; opacity: .55; overflow-wrap: anywhere; }
+.zm-pkx-tile-btn { margin: auto 0 0; width: 100%; }
+/* готовые DNS: одинаковые «таблетки», перенос по строкам без дырок */
+.zm-pkx-presets { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; padding: 2px 0; }
+.zm-pkx-preset {
+	margin: 0; padding: 4px 11px; border-radius: 999px; cursor: pointer;
+	font: inherit; font-size: 12px; font-weight: 600; line-height: 1.55;
+	border: 1px solid rgba(128,128,128,.28); background: transparent; color: inherit;
+}
+.zm-pkx-preset:hover { border-color: rgba(46,160,67,.55); }
+.zm-pkx-preset.zm-active { border-color: rgba(46,160,67,.65); background: rgba(46,160,67,.13); color: #1a7f37; }
+html.zm-theme-dark .zm-pkx-preset.zm-active { color: #3fb950; }
+/* пакеты: имя файла переносится по строке, но не ломает вёрстку вкладки */
+.zm-pkx-pkgs { display: grid; gap: 6px; min-width: 0; }
+.zm-pkx-pkg { display: flex; align-items: baseline; gap: 10px; min-width: 0; font-size: 12.5px; }
+.zm-pkx-pkg b { flex: 0 0 auto; min-width: 5.4em; font-size: 11.5px; font-weight: 600; opacity: .6; text-transform: uppercase; letter-spacing: .02em; }
+.zm-pkx-pkg code { min-width: 0; padding: 1px 6px; border-radius: 5px; font-size: 12px; background: rgba(128,128,128,.1); overflow-wrap: anywhere; }
+html.zm-theme-dark .zm-pkx-pkg code { background: rgba(255,255,255,.06); }
+@media (max-width: 560px) {
+	.zm-pkx-pkg { flex-direction: column; gap: 2px; }
+	.zm-pkx-pkg b { min-width: 0; }
+}
 .zm-pkx-ctl { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; width: 100%; }
 .zm-pkx-ctl .cbi-button { margin: 0; }
 .zm-fs2-form > .zm-pkx-hint { grid-column: 2; margin: -4px 0 2px; }
@@ -70446,8 +70912,7 @@ body:not(.zmw-body) .zm-node.zm-node-live:not(.zm-active)::after {
 html.zm-theme-dark .zm-pkx-alert { color: #f85149; }
 @media (max-width: 560px) {
 	.zm-fs2-form > .zm-pkx-hint { grid-column: 1; margin: 0 0 6px; }
-	.zm-pkx-srv { grid-template-columns: 5.6em minmax(0, 1fr); }
-	.zm-pkx-srv > .cbi-button, .zm-pkx-srv > .zm-chip { grid-column: 2; justify-self: start; margin-top: 2px; }
+	.zm-pkx-tiles { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
 	.zm-pkx-ctl { flex: 1 1 100%; }
 }
 
@@ -87781,7 +88246,7 @@ if [ "$ZM_INST_MODE" = pc ]; then
 	echo -e "${CYAN}Страницы панели открывает программа на компьютере. После перезагрузки роутера просто запустите её снова.${NC}\n"
 	exit 0
 fi
-echo -e "\n${GREEN}Готово: Zapret Manager для LuCI и Web $ZM_NEW_VER установлен${NC}\n"
+_zmi_tail
 if [ "$_zmi_uim" = tmp ]; then
 	echo -e "${YELLOW}Панель стоит в оперативной памяти: после перезагрузки роутера её не будет.${NC}"
 	echo -e "${YELLOW}Zapret, Steer и остальное продолжат работать, настройки панели сохранены. Вернуть панель: sh <этот файл> ram${NC}\n"
