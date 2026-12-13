@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.122
+# Version: 5.123
 ZM_VERSION_EOF
 set -e
 
@@ -9949,6 +9949,7 @@ case "$cmd" in
 	podkopexp_job)                        podkopexp_job "$1" ;;
 	podkopexp_dns)                        podkopexp_dns "$1" "$2" "$3" ;;
 	podkopexp_opts)                       podkopexp_opts "$1" ;;
+	podkopexp_meta)                       podkopexp_meta ;;
 	bytetube_installed)                   bytetube_installed ;;
 	health)                               health ;;
 	versions)                             versions_status "$1" ;;
@@ -28456,6 +28457,25 @@ _pkx_ok() { echo "   ✓ $*"; }
 _pkx_warn() { echo "   ! $*"; }
 _pkx_err() { echo "   ✗ $*"; }
 
+# Вывод официального установщика podkop-exp -> вид Zapret Manager: ==> / -> / ! / x.
+# Так журнал установки читается одинаково во всех разделах.
+_pkx_style() {
+	local esc
+	esc="$(printf '\033')"
+	sed -e "s/${esc}\[32;1m/==> /g" \
+		-e "s/${esc}\[33;1m/   ! /g" \
+		-e "s/${esc}\[31;1m/   ✗ /g" \
+		-e "s/${esc}\[[0-9;]*[A-Za-z]//g" \
+		-e 's/\r$//' \
+		-e 's/[[:space:]]*$//' |
+	awk 'NF {
+		if (substr($0, 1, 4) == "==> ") { print; fflush(); next }
+		if (substr($0, 1, 3) == "   ") { print; fflush(); next }
+		sub(/^[[:space:]]+/, "")
+		print "   \342\206\222 " $0; fflush()
+	}'
+}
+
 _pkx_jesc() { printf '%s' "$1" | tr '\n\t\r' '   ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 
 _pkx_pm() {
@@ -28478,15 +28498,19 @@ _pkx_installed() { [ -x "$PKX_BIN" ] || [ -n "$(_pkx_ver)" ]; }
 _pkx_sget() { uci -q get "podkop.settings.$1" 2> /dev/null; }
 
 _pkx_latest() {
-	local c="$ZM_STATE_DIR/latest.podkopexp" t="" n=0
-	if [ -s "$c" ] && [ -n "$(find "$c" -mmin -360 2> /dev/null)" ]; then cat "$c"; return; fi
-	while [ "$n" -lt 2 ]; do
-		t="$(curl -Ls --connect-timeout 6 --max-time 15 -o /dev/null -w '%{url_effective}' "https://github.com/$PKX_REPO/releases/latest" 2> /dev/null | sed -n 's#.*/tag/v##p')"
-		[ -n "$t" ] && break
-		n=$((n + 1))
-		sleep 2
-	done
-	[ -n "$t" ] || { cat "$c" 2> /dev/null; return; }
+	# только из кэша: состояние страницы должно отвечать мгновенно, без сети
+	[ -s "$ZM_STATE_DIR/latest.podkopexp" ] && cat "$ZM_STATE_DIR/latest.podkopexp" 2> /dev/null
+	return 0
+}
+
+_pkx_latest_fetch() {
+	local c="$ZM_STATE_DIR/latest.podkopexp" t=""
+	if [ -s "$c" ] && [ -n "$(find "$c" -mmin -360 2> /dev/null)" ]; then cat "$c"; return 0; fi
+	# одна попытка и короткий срок: это фоновая справка, а не работа страницы
+	t="$(curl -Ls --connect-timeout 4 --max-time 8 -o /dev/null -w '%{url_effective}' \
+		"https://github.com/$PKX_REPO/releases/latest" 2> /dev/null | sed -n 's#.*/tag/v##p')"
+	[ -n "$t" ] || return 1
+	mkdir -p "$ZM_STATE_DIR" 2> /dev/null
 	printf '%s' "$t" > "$c" 2> /dev/null
 	printf '%s' "$t"
 }
@@ -28715,57 +28739,148 @@ podkopexp_status() {
 # ---- установка и служба ----------------------------------------------------
 
 _pkx_do_install() {
+	local url="https://raw.githubusercontent.com/$PKX_REPO/main/install.sh" f=/tmp/podkop-exp-install.sh
+	local rc_file=/tmp/.pkx_rc.$$ rc=0 free ram before after pm
+	pm="$(_pkx_pm)"
+
 	_pkx_say "Устанавливаем Podkop Exp"
-	local url="https://raw.githubusercontent.com/$PKX_REPO/main/install.sh" f=/tmp/podkop-exp-install.sh rc=0
+	if [ -n "$(. /etc/openwrt_release 2> /dev/null; printf '%s' "$DISTRIB_DESCRIPTION")" ]; then
+		_pkx_step "Роутер: $(uname -m), $(. /etc/openwrt_release 2> /dev/null; printf '%s' "$DISTRIB_DESCRIPTION" | cut -d' ' -f1-4)"
+	else
+		_pkx_step "Роутер: $(uname -m)"
+	fi
+	_pkx_step "Пакеты роутера: $pm"
+
+	free="$(df -k /overlay 2> /dev/null | awk 'NR == 2 { print $4 }')"
+	[ -n "$free" ] || free="$(df -k / 2> /dev/null | awk 'NR == 2 { print $4 }')"
+	ram="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2> /dev/null)"
+	_pkx_step "Свободно: на флеше $(( ${free:-0} / 1024 )) МБ, памяти ${ram:-0} МБ"
+	[ "${free:-0}" -lt 20480 ] && _pkx_warn "Флеша меньше 20 МБ — установщик может отказаться ставить"
+	[ "${ram:-0}" -lt 80 ] && _pkx_warn "Памяти меньше 80 МБ — установщику нужно не меньше"
 
 	if [ -n "$(_pkx_conflicts)" ]; then
-		_pkx_warn "Установщик может удалить: $(_pkx_conflicts)"
-		_pkx_warn "Вопросы он получает с ответом «да» — иначе поставить нельзя"
+		_pkx_warn "Вместе с podkop-exp не работают: $(_pkx_conflicts)"
+		_pkx_step "Установщик уберёт их сам: на его вопросы отвечаем «да»"
 	fi
+
 	_pkx_step "Скачиваем установщик с GitHub"
+	rm -f "$f" 2> /dev/null
 	if command -v curl > /dev/null 2>&1; then
 		curl -fsSL --connect-timeout 15 --max-time 180 "$url" -o "$f" 2> /dev/null
 	else
 		wget -q -O "$f" "$url" 2> /dev/null
 	fi
 	if [ ! -s "$f" ]; then
-		_pkx_err "Не удалось скачать установщик — GitHub недоступен"
-		_pkx_warn "Проверьте интернет на роутере"
+		_pkx_err "Установщик не скачался — GitHub не ответил"
+		_pkx_warn "Проверьте интернет на роутере: раздел «Терминал», команда ping github.com"
 		return 1
 	fi
-	_pkx_ok "Установщик получен"
-	_pkx_step "Ставим podkop-exp — это несколько минут"
-	sh "$f" -y --no-ru
-	rc=$?
-	rm -f "$f" 2> /dev/null
-	if [ "$rc" = 0 ] && _pkx_installed; then
-		_pkx_ok "Podkop Exp установлен: $(_pkx_ver)"
-		_pkx_warn "Серверы и правила — на вкладках ниже"
+	if ! head -n1 "$f" 2> /dev/null | grep -q 'sh'; then
+		_pkx_err "Вместо установщика пришло другое: $(head -c 60 "$f" 2> /dev/null | tr -d '\n')"
+		rm -f "$f" 2> /dev/null
+		return 1
+	fi
+	if [ "$(wc -c < "$f")" -ge 1024 ]; then
+		_pkx_ok "Установщик получен: $(( $(wc -c < "$f") / 1024 )) КБ"
+	else
+		_pkx_ok "Установщик получен: $(wc -c < "$f") Б"
+	fi
+
+	before="$(_pkx_ver)"
+	_pkx_step "Ставим podkop-exp, его страницу и перевод, затем kmod-nft-tproxy и kmod-nf-conntrack-netlink"
+	_pkx_step "Обычно 1–3 минуты; на медленном канале дольше — страницу не закрывайте"
+	( sh "$f" -y --ru 2>&1; echo $? > "$rc_file" ) | _pkx_style
+	rc="$(cat "$rc_file" 2> /dev/null || echo 1)"
+	rm -f "$f" "$rc_file" 2> /dev/null
+
+	if _pkx_installed; then
+		after="$(_pkx_ver)"
+		if [ -n "$before" ] && [ "$before" = "$after" ]; then
+			_pkx_ok "Podkop Exp $after уже стоял — поставили его же"
+		elif [ -n "$before" ]; then
+			_pkx_ok "Podkop Exp обновлён: $before → $after"
+		else
+			_pkx_ok "Podkop Exp установлен: $after"
+		fi
+		[ "$rc" = 0 ] || _pkx_warn "Установщик вернул код $rc, но пакет на месте — смотрите его вывод выше"
+		_pkx_latest_fetch > /dev/null 2>&1
+		_pkx_step "Дальше: ссылка подписки на вкладке «Обзор», серверы — на вкладке «Серверы»"
+		_pkx_step "Страница Podkop: Службы → Podkop (если не открылась — обновите кэш браузера)"
 		return 0
 	fi
-	_pkx_err "Установка не завершилась (код $rc)"
+
+	_pkx_err "Установка не завершилась, код $rc"
+	_pkx_step "Причина — в выводе установщика выше; частые случаи:"
+	_pkx_step "нет места на флеше — установщик пишет, сколько нужно"
+	_pkx_step "не обновились списки пакетов — проверьте, ходит ли роутер на feeds.openwrt.org"
+	_pkx_step "нет kmod-nft-tproxy под это ядро — нужен пакет под $(uname -r)"
 	return 1
 }
 
 _pkx_do_remove() {
+	local pm f t left
+	pm="$(_pkx_pm)"
+
 	_pkx_say "Удаляем Podkop Exp"
-	[ -x "$PKX_SVC" ] && "$PKX_SVC" stop > /dev/null 2>&1
-	[ -x "$PKX_SVC" ] && "$PKX_SVC" disable > /dev/null 2>&1
+	if [ -x "$PKX_SVC" ]; then
+		"$PKX_SVC" stop > /dev/null 2>&1
+		"$PKX_SVC" disable > /dev/null 2>&1
+	fi
 	[ -x "$PKX_EARLY" ] && "$PKX_EARLY" disable > /dev/null 2>&1
-	_pkx_step "Убираем пакеты"
-	if [ "$(_pkx_pm)" = apk ]; then
-		apk del podkop-exp luci-app-podkop-exp luci-i18n-podkop-exp-ru > /dev/null 2>&1
+	_pkx_ok "Служба остановлена, автозапуск выключен"
+
+	_pkx_step "Убираем пакеты: podkop-exp, luci-app-podkop-exp, luci-i18n-podkop-exp-ru"
+	if [ "$pm" = apk ]; then
+		apk del podkop-exp luci-app-podkop-exp luci-i18n-podkop-exp-ru 2>&1 | _pkx_style
 	else
-		opkg remove podkop-exp luci-app-podkop-exp luci-i18n-podkop-exp-ru > /dev/null 2>&1
+		opkg remove podkop-exp luci-app-podkop-exp luci-i18n-podkop-exp-ru 2>&1 | _pkx_style
 	fi
 	if _pkx_installed; then
-		_pkx_err "Пакет остался на месте"
+		_pkx_warn "С первого раза не ушло — пробуем с --force-depends"
+		if [ "$pm" = apk ]; then
+			apk del podkop-exp 2>&1 | _pkx_style
+		else
+			opkg remove --force-depends podkop-exp luci-app-podkop-exp 2>&1 | _pkx_style
+		fi
+	fi
+	if _pkx_installed; then
+		_pkx_err "Пакет остался на месте: $(_pkx_ver)"
+		_pkx_step "Проверьте вывод $pm выше: обычно мешает занятый файл"
 		return 1
 	fi
-	_pkx_ok "Podkop Exp удалён"
+	_pkx_ok "Пакеты удалены"
+
+	_pkx_step "Убираем то, что осталось от настроек и службы"
 	if [ -f "$PKX_CONF" ]; then
-		_pkx_warn "Настройки сохранены в $PKX_CONF — пригодятся при повторной установке"
+		cp -p "$PKX_CONF" "$PKX_CONF.removed" 2> /dev/null
+		rm -f "$PKX_CONF" 2> /dev/null
+		[ -f "$PKX_CONF.removed" ] && _pkx_step "Копия настроек: $PKX_CONF.removed"
 	fi
+	for f in /etc/config/podkop-opkg /etc/config/podkop.apk-new /etc/config/podkop.pre-0.8.8; do
+		rm -f "$f" 2> /dev/null
+	done
+	for f in "$PKX_SVC" "$PKX_EARLY"; do rm -f "$f" 2> /dev/null; done
+	for f in /etc/rc.d/S*podkop /etc/rc.d/K*podkop; do rm -f "$f" 2> /dev/null; done
+	rm -rf /tmp/podkop /tmp/podkop-exp /var/etc/podkop "$PKX_PAGE" 2> /dev/null
+	for f in /usr/share/rpcd/acl.d/*podkop*; do rm -f "$f" 2> /dev/null; done
+	_pkx_ok "Настройки, служба и файлы страницы убраны"
+
+	_pkx_step "Возвращаем сеть и DNS"
+	if command -v nft > /dev/null 2>&1; then
+		for t in $(nft list tables 2> /dev/null | awk '{ print $2 " " $3 }' | grep -i podkop); do
+			nft delete table $t > /dev/null 2>&1 && _pkx_step "Правила firewall убраны: $t"
+		done
+	fi
+	[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq restart > /dev/null 2>&1 && _pkx_step "dnsmasq перезапущен — DNS провайдера снова в силе"
+	[ -x /etc/init.d/network ] && /etc/init.d/network reload > /dev/null 2>&1
+	_pkx_ok "Сеть и DNS возвращены как были"
+
+	left="$(pidof podkop 2> /dev/null)"
+	[ -n "$left" ] && { pkill -f /usr/bin/podkop > /dev/null 2>&1; _pkx_step "Снят оставшийся процесс podkop"; }
+
+	_pkx_ok "Podkop Exp удалён с роутера"
+	_pkx_step "sing-box и xray не тронуты: их используют Forkozz и Steer"
+	_pkx_step "Вернуть настройки: mv $PKX_CONF.removed $PKX_CONF"
 	return 0
 }
 
@@ -29256,6 +29371,15 @@ $rows
 EOF
 	uci -q commit podkop 2> /dev/null
 	echo '{"ok":true,"message":"Настройки сохранены"}'
+}
+
+# Последняя версия в релизах GitHub: отдельным вызовом, чтобы состояние страницы
+# не ждало сети.
+podkopexp_meta() {
+	local latest
+	latest="$(_pkx_latest_fetch 2> /dev/null)"
+	[ -n "$latest" ] || latest="$(_pkx_latest 2> /dev/null)"
+	printf '{"latest":"%s"}\n' "$(_pkx_jesc "$latest")"
 }
 
 podkopexp_subs() {
@@ -49133,6 +49257,7 @@ list_methods() {
 	json_add_object "podkopexp_job";          json_add_string "what" "string"; json_close_object
 	json_add_object "podkopexp_dns";          json_add_string "mode" "string"; json_add_string "rows" "string"; json_add_string "extra" "string"; json_close_object
 	json_add_object "podkopexp_opts";         json_add_string "rows" "string"; json_close_object
+	json_add_object "podkopexp_meta";         json_close_object
 	json_add_object "bytetube_installed";     json_close_object
 	json_add_object "health";                 json_close_object
 	json_add_object "system_reboot";          json_close_object
@@ -49362,6 +49487,7 @@ call_method() {
 		podkopexp_job)           json_get_var what what; "$BACKEND" podkopexp_job "$what" ;;
 		podkopexp_dns)           json_get_var mode mode; json_get_var rows rows; json_get_var extra extra; "$BACKEND" podkopexp_dns "$mode" "$rows" "$extra" ;;
 		podkopexp_opts)          json_get_var rows rows; "$BACKEND" podkopexp_opts "$rows" ;;
+		podkopexp_meta)          "$BACKEND" podkopexp_meta ;;
 		bytetube_installed)      "$BACKEND" bytetube_installed ;;
 		health)                  "$BACKEND" health ;;
 		system_reboot)           "$BACKEND" system_reboot ;;
@@ -49448,6 +49574,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"podkopexp_status",
 					"podkopexp_proxies",
 					"podkopexp_subs",
+					"podkopexp_meta",
 					"podkopexp_ping",
 					"multi",
 					"job_status",
@@ -50032,6 +50159,7 @@ var callPodkopExpSub = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_
 var callPodkopExpMerge = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_merge', expect: {} });
 var callPodkopExpDns = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_dns', params: ['mode', 'rows', 'extra'], expect: {} });
 var callPodkopExpOpts = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_opts', params: ['rows'], expect: {} });
+var callPodkopExpMeta = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_meta', expect: {} });
 var callPodkopExpJob = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_job', params: ['what'], expect: {} });
 var callMixomoAction = zmDeclare({ object: 'zapret-manager', method: 'mixomo_action', params: ['action'], expect: {} });
 var callMixomoConfigGet = zmDeclare({ object: 'zapret-manager', method: 'mixomo_config_get', expect: {} });
@@ -52970,6 +53098,7 @@ return baseclass.extend({
 	podkopExpMerge: callPodkopExpMerge,
 	podkopExpDns: callPodkopExpDns,
 	podkopExpOpts: callPodkopExpOpts,
+	podkopExpMeta: callPodkopExpMeta,
 	podkopExpJob: callPodkopExpJob,
 	mixomoAction: callMixomoAction,
 	mixomoConfigGet: callMixomoConfigGet,
@@ -61350,14 +61479,20 @@ return view.extend({
 	load: function () {
 		zm.injectCss();
 		return Promise.all([
-			zm.podkopExpStatus().catch(function () { return {}; }),
+			zm.podkopExpStatus().catch(function (e) {
+				return { __failed: true, __why: (e && e.message) ? e.message : 'ответ не пришёл' };
+			}),
 			zm.podkopExpProxies().catch(function () { return null; }),
 			zm.podkopExpSubs().catch(function () { return null; })
 		]);
 	},
 
 	render: function (all) {
-		var d = all[0] || {};
+		var d0 = all[0];
+		// пустой ответ и ответ с ошибкой — это «роутер не сказал», а не «не установлено»
+		var statusFailed = !d0 || typeof d0 !== 'object' || !!d0.__failed || !!d0.error || d0.installed === undefined;
+		var statusWhy = (d0 && (d0.__why || d0.error)) || '';
+		var d = statusFailed ? {} : d0;
 		var px = all[1], sb = all[2];
 
 		var wrap = E('div', { 'class': 'zm-wrap' });
@@ -61378,6 +61513,7 @@ return view.extend({
 		var svcCard = E('div', { 'class': 'zm-card' });
 		var dnsCard = E('div', { 'class': 'zm-card' });
 		var setCard = E('div', { 'class': 'zm-card' });
+		var logEl = E('pre', { 'class': 'zm-log' });
 
 		function rules() { return d.rules || []; }
 		function rule() { return rules()[0] || null; }
@@ -61448,7 +61584,7 @@ return view.extend({
 
 		function drawNote() {
 			noteEl.innerHTML = '';
-			if (!note.text) { noteEl.style.display = 'none'; return; }
+			if (!note.text || note.kind === 'info') { noteEl.style.display = 'none'; return; }
 			noteEl.style.display = '';
 			noteEl.appendChild(E('div', { 'class': 'zm-card', 'style': 'margin:0' }, [
 				E('div', { 'class': 'zm-row', 'style': 'margin:0' }, [
@@ -61467,8 +61603,11 @@ return view.extend({
 
 		function drawTabs() {
 			tabsEl.innerHTML = '';
-			TABS.forEach(function (t) {
-				if (d.installed !== true && t.id !== 'main') return;
+			var open = TABS.filter(function (t) { return d.installed === true || t.id === 'main'; });
+			// пока раздел один, полосу вкладок не показываем: одинокий «Обзор» только путал
+			if (open.length < 2) { tabsEl.style.display = 'none'; return; }
+			tabsEl.style.display = '';
+			open.forEach(function (t) {
 				tabsEl.appendChild(E('button', {
 					'class': 'cbi-button' + (t.id === activeTab ? ' cbi-button-positive' : ''),
 					'click': function (ev) { ev.preventDefault(); show(t.id); }
@@ -61537,59 +61676,56 @@ return view.extend({
 			});
 		}
 
-		function pollJob(name, label) {
-			var left = 100;
-			var timer = setInterval(function () {
-				if (left-- <= 0) {
-					clearInterval(timer);
-					busy = false;
-					say(label + ': не дождались конца — проверьте состояние', 'warning');
-					refresh();
-					return;
-				}
-				zm.jobStatus(name).then(function (r) {
-					if (r && r.done === true) {
-						clearInterval(timer);
-						busy = false;
-						var ok = String(r.rc) === '0' || r.rc === 0;
-						say(label + (ok ? ': готово' : ': не удалось — проверьте настройки на странице Podkop'), ok ? 'info' : 'warning');
-						refresh();
-					}
-				}).catch(function () {});
-			}, 1200);
-		}
-
-		function startJob(fn, label, fallbackName) {
-			if (busy) return;
+		// Долгие операции роутера идут отдельной задачей, а показываются в том же
+		// журнале zm-log, что и в остальных разделах: со сворачиванием и цветом.
+		function runJob(call, label) {
+			if (busy) { zm.toast('Дождитесь конца текущей операции', 'warning'); return; }
 			busy = true;
-			say('Идёт: ' + label + '. Это может занять до минуты — дождитесь конца.', 'busy');
 			drawAll();
-			fn().then(function (r) {
-				if (r && r.ok === false) {
+			zm.renderLog(logEl, '==> ' + label + '\n   → Ждём ответа роутера');
+			call().then(function (res) {
+				if (!res || res.error || res.ok === false) {
 					busy = false;
-					say(r.message || 'Не удалось запустить', 'warning');
+					var why = (res && (res.error || res.message)) || 'роутер не ответил';
+					zm.renderLog(logEl, '==> ' + label + '\n==> ОШИБКА: ' + why);
+					say(why, 'warning');
+					drawAll();
 					return;
 				}
-				var name = (r && r.job) ? r.job : fallbackName;
-				setTimeout(function () { pollJob(name, label); }, 900);
+				if (res.started === false || !res.job) { busy = false; refresh(); return; }
+				zm.pollJob(res.job, logEl, function (ok) {
+					busy = false;
+					say(label + (ok ? ' — готово' : ' — не вышло, причина в журнале'), ok ? 'info' : 'warning');
+					refresh();
+				});
 			}).catch(function (e) {
 				busy = false;
-				say('Не удалось: ' + (e && e.message ? e.message : e), 'warning');
+				var why = (e && e.message) ? e.message : String(e);
+				zm.renderLog(logEl, '==> ' + label + '\n==> ОШИБКА: ' + why);
+				say(why, 'warning');
+				drawAll();
 			});
+		}
+
+		function askThen(question, fn) {
+			zm.ask(question).then(function (yes) { if (yes) fn(); });
 		}
 
 		function act(fn, done) {
 			busy = true;
-			say('Применяю…', 'busy');
+			drawAll();
 			return fn().then(function (r) {
-				if (r && r.ok === false) { busy = false; say(r.message || 'Не получилось', 'warning'); return; }
-				return refresh().then(function () {
+				if (r && (r.error || r.ok === false)) {
 					busy = false;
-					say(done || 'Применено', 'info');
-				});
+					say((r.error || r.message) || 'Не получилось', 'warning');
+					drawAll();
+					return;
+				}
+				return refresh().then(function () { busy = false; say(done || 'Готово', 'info'); });
 			}).catch(function (e) {
 				busy = false;
 				say('Не получилось: ' + (e && e.message ? e.message : e), 'warning');
+				drawAll();
 			});
 		}
 
@@ -61597,6 +61733,19 @@ return view.extend({
 
 		function drawMain() {
 			mainCard.innerHTML = '';
+			if (statusFailed) {
+				mainCard.appendChild(E('h3', {}, 'Podkop Exp'));
+				mainCard.appendChild(E('p', { 'class': 'zm-pkx-alert' },
+					'Роутер не отдал состояние: ' + (statusWhy || 'ответ не пришёл') +
+					'. Это не значит, что Podkop Exp не установлен.'));
+				mainCard.appendChild(E('p', { 'class': 'zm-hint' },
+					'Состояние спрашивается заново, без сети — обычно второго раза хватает.'));
+				mainCard.appendChild(E('div', { 'class': 'zm-actions' }, [
+					btn('Спросить снова', 'cbi-button-positive', function () { window.location.reload(); })
+				]));
+				mainCard.appendChild(logEl);
+				return;
+			}
 			var inst = d.installed === true, run = d.running === true;
 			mainCard.appendChild(E('h3', {}, [ 'Podkop Exp ',
 				zm.badge(run, 'работает', inst ? 'остановлен' : 'не установлен') ]));
@@ -61639,28 +61788,31 @@ return view.extend({
 			var acts = E('div', { 'class': 'zm-actions' });
 			if (!inst) {
 				acts.appendChild(btn('Установить', 'cbi-button-positive', function () {
-					startJob(function () { return zm.podkopExpAction('install'); }, 'Установка', 'podkopexp_install');
+					runJob(function () { return zm.podkopExpAction('install'); }, 'Установка');
 				}));
 			} else {
 				if (d.latest && d.version && d.latest !== d.version)
 					acts.appendChild(btn('Обновить до ' + d.latest, 'cbi-button-positive', function () {
-						startJob(function () { return zm.podkopExpAction('update'); }, 'Обновление', 'podkopexp_install');
+						runJob(function () { return zm.podkopExpAction('update'); }, 'Обновление');
 					}));
 				if (run) acts.appendChild(btn('Остановить', '', function () { act(function () { return zm.podkopExpAction('stop'); }, 'Остановлено'); }));
 				else acts.appendChild(btn('Запустить', 'cbi-button-positive', function () { act(function () { return zm.podkopExpAction('start'); }, 'Запущено'); }));
 				acts.appendChild(btn('Применить', 'cbi-button-positive', function () {
-					startJob(function () { return zm.podkopExpJob('apply'); }, 'Применение настроек', 'podkopexp_apply');
+					runJob(function () { return zm.podkopExpJob('apply'); }, 'Применение настроек');
 				}));
 				acts.appendChild(btn('Проверить соединение', '', function () {
-					startJob(function () { return zm.podkopExpJob('check'); }, 'Проверка соединения', 'podkopexp_check');
+					runJob(function () { return zm.podkopExpJob('check'); }, 'Проверка соединения');
 				}));
 				acts.appendChild(btn('Удалить', 'cbi-button-negative', function () {
-					startJob(function () { return zm.podkopExpAction('remove'); }, 'Удаление', 'podkopexp_remove');
+					askThen('Удалить Podkop Exp с роутера?\n\nУйдут пакеты, служба и настройки, DNS вернётся к провайдеру. Копия настроек останется в /etc/config/podkop.removed.',
+						function () { runJob(function () { return zm.podkopExpAction('remove'); }, 'Удаление'); });
 				}));
 			}
 			mainCard.appendChild(acts);
 
+			if (!inst) { subCard.innerHTML = ''; subCard.style.display = 'none'; }
 			if (inst) {
+				subCard.style.display = '';
 				subCard.innerHTML = '';
 				subCard.appendChild(E('h3', {}, 'Подписка'));
 				var input = E('input', { 'class': 'cbi-input-text', 'placeholder': 'https://…', 'value': d.sub || '' });
@@ -61678,7 +61830,7 @@ return view.extend({
 							return refresh().then(function () {
 								busy = false;
 								say('Подписка сохранена', 'info');
-								startJob(function () { return zm.podkopExpJob('apply'); }, 'Применение настроек', 'podkopexp_apply');
+								runJob(function () { return zm.podkopExpJob('apply'); }, 'Применение настроек');
 							});
 						}).catch(function (e) { busy = false; say('Не сохранилось: ' + (e && e.message ? e.message : e), 'warning'); });
 					}),
@@ -61704,8 +61856,10 @@ return view.extend({
 					btn('Оставить одну секцию', '', function () { act(function () { return zm.podkopExpMerge(); }, 'Оставлена одна секция'); })
 				]));
 			}
-			warnCard.style.display = warns.length ? '' : 'none';
-			mainCard.appendChild(warnCard);
+			// пустую карточку не ставим вовсе: полоса из ничего только путала
+			if (warns.length) mainCard.appendChild(warnCard);
+			// журнал установки и удаления — на виду, под кнопками
+			mainCard.appendChild(logEl);
 		}
 
 		// ---------- Серверы ----------
@@ -61744,7 +61898,7 @@ return view.extend({
 				srvCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 					btn('Обновить', 'cbi-button-positive', function () { refresh(); }),
 					btn('Обновить подписку', '', function () {
-						startJob(function () { return zm.podkopExpJob('sub'); }, 'Обновление подписки', 'podkopexp_sub_update');
+						runJob(function () { return zm.podkopExpJob('sub'); }, 'Обновление подписки');
 					})
 				]));
 				return;
@@ -61773,7 +61927,7 @@ return view.extend({
 			srvCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 				btn(ping.busy ? 'Проверяю…' : 'Проверить пинг', 'cbi-button-positive', doPing, ping.busy || !testTag(p)),
 				btn('Обновить подписку', '', function () {
-					startJob(function () { return zm.podkopExpJob('sub'); }, 'Обновление подписки', 'podkopexp_sub_update');
+					runJob(function () { return zm.podkopExpJob('sub'); }, 'Обновление подписки');
 				}),
 				btn('Обновить', '', function () { refresh(); })
 			]));
@@ -62012,7 +62166,7 @@ return view.extend({
 						return refresh().then(function () {
 							busy = false;
 							say('DNS сохранён', 'info');
-							startJob(function () { return zm.podkopExpJob('apply'); }, 'Применение настроек', 'podkopexp_apply');
+							runJob(function () { return zm.podkopExpJob('apply'); }, 'Применение настроек');
 						});
 					}).catch(function (e) { busy = false; say('DNS не сохранён: ' + (e && e.message ? e.message : e), 'warning'); });
 				})
@@ -62092,7 +62246,7 @@ return view.extend({
 						return refresh().then(function () {
 							busy = false;
 							say('Настройки сохранены', 'info');
-							startJob(function () { return zm.podkopExpJob('apply'); }, 'Применение настроек', 'podkopexp_apply');
+							runJob(function () { return zm.podkopExpJob('apply'); }, 'Применение настроек');
 						});
 					}).catch(function (e) { busy = false; say('Не сохранено: ' + (e && e.message ? e.message : e), 'warning'); });
 				}),
@@ -62104,6 +62258,14 @@ return view.extend({
 			if (d.installed !== true && activeTab !== 'main') activeTab = 'main';
 			drawMain();
 			drawTabs();
+			// карточка подписки — только когда есть чему быть: пустой полосы на странице нет
+			if (d.installed === true) {
+				if (!subCard.parentNode) panels.main.appendChild(subCard);
+				subCard.style.display = '';
+			} else if (subCard.parentNode) {
+				subCard.innerHTML = '';
+				subCard.parentNode.removeChild(subCard);
+			}
 			drawSrv();
 			drawSvc();
 			drawDns();
@@ -62111,13 +62273,7 @@ return view.extend({
 			TABS.forEach(function (t) { panels[t.id].style.display = t.id === activeTab ? '' : 'none'; });
 		}
 
-		drawNote();
-		drawAll();
-		var first = prox();
-		if (first.ok && testTag(first)) setTimeout(doPing, 400);
-
 		panels.main.appendChild(mainCard);
-		panels.main.appendChild(subCard);
 		panels.srv.appendChild(srvCard);
 		panels.svc.appendChild(svcCard);
 		panels.set.appendChild(dnsCard);
@@ -62126,9 +62282,20 @@ return view.extend({
 		wrap.appendChild(tabsEl);
 		wrap.appendChild(noteEl);
 		TABS.forEach(function (t) { wrap.appendChild(panels[t.id]); });
+
+		drawNote();
+		drawAll();
+		// последнюю версию спрашиваем уже после отрисовки: состояние должно отвечать сразу
+		if (d.installed === true) setTimeout(function () {
+			zm.podkopExpMeta().then(function (r) {
+				var v = (r && (r.latest || (r.raw && r.raw.latest))) || '';
+				if (v && v !== d.latest) { d.latest = v; drawMain(); drawTabs(); }
+			}).catch(function () {});
+		}, 700);
 		return wrap;
 	}
 });
+
 ZM_INSTALLER_EOF
 cat > '/www/luci-static/resources/view/zapret-manager/mixomo.js' << 'ZM_INSTALLER_EOF'
 'use strict';
