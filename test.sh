@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.129
+# Version: 5.130
 ZM_VERSION_EOF
 set -e
 
@@ -1116,7 +1116,13 @@ _zmL() {
 	case " $_ZM_ML " in *" $1 "*) echo "Zapret Manager: в модуле $1 нет нужной функции — переустановите панель" >&2; return 127 ;; esac
 	[ -r "/opt/zapret-manager-luci/mod/$1.sh" ] || { echo "Zapret Manager: нет файла модуля $1 — переустановите панель" >&2; return 127; }
 	_ZM_ML="$_ZM_ML $1"
-	. "/opt/zapret-manager-luci/mod/$1.sh" || return 127
+	if ! . "/opt/zapret-manager-luci/mod/$1.sh"; then
+		# Раньше здесь молча возвращался код 127: backend отдавал пустоту,
+		# а LuCI показывал «нет данных» — будто ничего и не спрашивали.
+		echo "Zapret Manager: модуль $1 не загрузился — переустановите панель" >&2
+		printf '{"error":"модуль %s не загрузился — переустановите панель"}\n' "$1"
+		return 127
+	fi
 	case "$1" in
 		steer2) _zmE steer1 ;;
 	esac
@@ -28665,7 +28671,7 @@ _pkx_resolve() {
 _pkx_engine() {
 	if [ -n "$(_pkx_pkg_ver podkop-engine-full)" ]; then echo full
 	elif [ -n "$(_pkx_pkg_ver podkop-engine)" ]; then echo base
-	elif [ -n "$(_pkx_pkg_ver podkop-exp)" ]; then echo embedded
+	elif _pkx_installed; then echo embedded
 	else echo none
 	fi
 }
@@ -29016,12 +29022,8 @@ podkopexp_status() {
 	mask="$(_pkx_sget mask_list)"
 	ifs="$(uci -q get podkop.settings.source_network_interfaces 2> /dev/null)"
 
-	engine="embedded"
-	[ -n "$(_pkx_pkg_ver podkop-engine-full)" ] && engine="full"
-	[ "$engine" = "embedded" ] && [ -n "$(_pkx_pkg_ver podkop-engine)" ] && engine="base"
-
-	printf '{"installed":%s,"version":"%s","latest":"%s","running":%s,"autostart":%s,"engine":"%s",' \
-		"$inst" "$(_pkx_jesc "$ver")" "$(_pkx_jesc "$latest")" "$running" "$auto" "$(_pkx_jesc "$engine")""
+	printf '{"installed":%s,"version":"%s","latest":"%s","running":%s,"autostart":%s,' \
+		"$inst" "$(_pkx_jesc "$ver")" "$(_pkx_jesc "$latest")" "$running" "$auto"
 	printf '"config":%s,"page":%s,"rules_total":%s,"sources":[%s],"rules":[%s],' \
 		"$cfg" "$page" "$i" "$sources" "$rules"
 	printf '"settings":{"dns_type":"%s","dns_server":"%s","bootstrap":"%s","log_level":"%s",' \
@@ -62063,18 +62065,23 @@ return view.extend({
 		if (saved && saved.d && saved.d.installed !== undefined) {
 			return Promise.resolve([ saved.d, saved.px || null, saved.sb || null ]);
 		}
-		return Promise.resolve([ { __loading: true }, null, null ]);
+		return Promise.resolve([ {}, null, null ]);
 	},
 
 	render: function (all) {
 		var d0 = all[0];
-		// пустой ответ и ответ с ошибкой — это «роутер не сказал», а не «не установлено»
-		// загрузка — это не ошибка: страница рисуется сразу, данные приезжают сверху
-		var loading = !!(d0 && d0.__loading);
-		var statusFailed = !loading && (!d0 || typeof d0 !== 'object' || !!d0.__failed || !!d0.error || d0.installed === undefined);
+		// Никаких заглушек на всю карточку: показываем то, что знаем.
+		// Ответа нет — рисуем прошлое состояние и молча спрашиваем ещё раз.
+		var known = !!(d0 && typeof d0 === 'object' && !d0.__failed && d0.installed !== undefined);
+		var d = known ? d0 : (window.__zmPkLast || {});
+		var px = known ? all[1] : window.__zmPkLastPx;
+		var sb = known ? all[2] : window.__zmPkLastSb;
+		if (known) {
+			window.__zmPkLast = d0;
+			window.__zmPkLastPx = all[1];
+			window.__zmPkLastSb = all[2];
+		}
 		var statusWhy = (d0 && (d0.__why || d0.error)) || '';
-		var d = loading ? { __loading: true } : statusFailed ? {} : d0;
-		var px = all[1], sb = all[2];
 
 		var wrap = E('div', { 'class': 'zm-wrap' });
 		var activeTab = 'main';
@@ -62082,9 +62089,6 @@ return view.extend({
 		var note = { text: '', kind: 'info' };
 		var ping = { at: 0, ms: {}, busy: false };
 		var manualMode = false;
-		// «Не установлен» доверяем только свежему ответу роутера, а не снимку:
-		// иначе после установки кнопка «Установить» висит на пустом месте.
-		var statusFresh = !!(d0 && d0.installed === true && !d0.__loading);
 		var dns = dnsFromStatus(d.settings || {});
 
 		var tabsEl = E('div', { 'class': 'zm-actions' });
@@ -62265,7 +62269,7 @@ return view.extend({
 				px = r[1] || px;
 				sb = r[2] || sb;
 				if (!dns.dirty) dns = dnsFromStatus(d.settings || {});
-				statusFresh = true;
+				window.__zmPkLast = d;
 				try {
 					window.localStorage.setItem(window.__zmPkKey || 'zm.podkopexp.cache.v1',
 						JSON.stringify({ t: Date.now(), d: d, px: px, sb: sb }));
@@ -62333,22 +62337,10 @@ return view.extend({
 
 		function drawMain() {
 			mainCard.innerHTML = '';
-			if (statusFailed) {
-				mainCard.appendChild(E('h3', {}, 'Podkop Exp'));
-				mainCard.appendChild(E('p', { 'class': 'zm-pkx-alert' },
-					'Роутер не отдал состояние: ' + (statusWhy || 'ответ не пришёл') +
-					'. Это не значит, что Podkop Exp не установлен.'));
-				mainCard.appendChild(E('p', { 'class': 'zm-hint' },
-					'Состояние спрашивается заново, без сети — обычно второго раза хватает.'));
-				mainCard.appendChild(E('div', { 'class': 'zm-actions' }, [
-					btn('Спросить снова', 'cbi-button-positive', function () { window.location.reload(); })
-				]));
-				mainCard.appendChild(logEl);
-				return;
-			}
 			var inst = d.installed === true, run = d.running === true;
+			var haveState = d.installed !== undefined;
 			mainCard.appendChild(E('h3', {}, [ 'Podkop Exp ',
-				zm.badge(run, 'работает', inst ? 'остановлен' : (statusFresh ? 'не установлен' : 'проверяем')) ]));
+				zm.badge(run, 'работает', !haveState ? 'нет ответа' : inst ? 'остановлен' : 'не установлен') ]));
 
 			if (inst) {
 				var p = prox(), sub = subs()[0] || {};
@@ -62378,12 +62370,6 @@ return view.extend({
 				rows.push(row('Сервисов', E('span', {}, String(rule() ? listOf(rule().lists).length : 0))));
 				rows.push(row('Автозапуск', E('span', {}, String(d.autostart) === '1' ? 'включён' : 'выключен')));
 				mainCard.appendChild(E('div', { 'class': 'zm-fs2-form' }, rows));
-			} else if (!statusFresh) {
-				mainCard.appendChild(E('div', { 'class': 'zm-pkx-wait' }, [
-					E('i', {}),
-					E('span', {}, 'Проверяем, установлен ли Podkop Exp…')
-				]));
-				mainCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Обычно это 2–5 секунд.'));
 			} else {
 				mainCard.appendChild(E('div', { 'class': 'zm-fs2-form' }, [
 					row('Пакеты', E('span', {}, d.pm === 'apk' ? 'apk' : 'opkg')),
@@ -62396,7 +62382,11 @@ return view.extend({
 			}
 
 			var acts = E('div', { 'class': 'zm-actions' });
-			if (!inst && statusFresh) {
+			if (!inst && !haveState) {
+				// Что стоит на роутере — неизвестно. Предлагать установку поверх
+				// рабочего Podkop нельзя, поэтому только повторный запрос.
+				acts.appendChild(btn('Повторить', 'cbi-button-positive', function () { refresh(); }));
+			} else if (!inst) {
 				acts.appendChild(btn('Установить', 'cbi-button-positive', function () {
 					runJob(function () { return zm.podkopExpAction('install'); }, 'Установка');
 				}));
@@ -62963,19 +62953,6 @@ return view.extend({
 		}
 
 		function drawAll() {
-			if (d && d.__loading) {
-				activeTab = 'main';
-				mainCard.innerHTML = '';
-				mainCard.appendChild(E('h3', {}, 'Podkop Exp'));
-				mainCard.appendChild(E('div', { 'class': 'zm-pkx-wait' }, [
-					E('i', {}),
-					E('span', {}, 'Читаем состояние роутера…')
-				]));
-				mainCard.appendChild(E('p', { 'class': 'zm-hint' },
-					'Первый заход после установки панели — 2–5 секунд. Дальше страница открывается сразу, из своего снимка.'));
-				drawTabs();
-				return;
-			}
 			if (d.installed !== true && activeTab !== 'main') activeTab = 'main';
 			drawMain();
 			drawTabs();
@@ -63017,25 +62994,34 @@ return view.extend({
 				px = all[1];
 				sb = all[2];
 				if (!dns.dirty) dns = dnsFromStatus(d.settings || {});
-				statusFailed = false;
-			} else if (d && d.installed !== undefined) {
-				// Роутер занят и не ответил, но показать уже есть что: страницу не ломаем,
-				// просто говорим, что данные могли устареть.
-				say('Роутер не ответил на проверку — на экране прошлое состояние', 'warning');
 			} else {
-				statusFailed = true;
-				statusWhy = (all && all[0] && (all[0].__why || all[0].error)) || 'роутер не ответил';
-				d = {};
+				statusWhy = (all && all[0] && (all[0].__why || all[0].error)) || statusWhy;
+				retry(4);
 			}
-			statusFresh = true;
 			drawAll();
 		}).catch(function (e) {
-			statusFailed = true;
-			statusFresh = true;
 			statusWhy = (e && e.message) ? e.message : 'роутер не ответил';
-			d = {};
+			retry(4);
 			drawAll();
 		});
+		function retry(left) {
+			// Тихие повторы вместо кнопки «Спросить снова»: обычно хватает второго раза.
+			if (left < 1 || busy || !window.__zmPkFetch) return;
+			setTimeout(function () {
+				window.__zmPkFetch().then(function (all) {
+					var ok = all && all[0] && !all[0].__failed && all[0].installed !== undefined;
+					if (ok) {
+						d = all[0]; px = all[1]; sb = all[2];
+						window.__zmPkLast = d; window.__zmPkLastPx = px; window.__zmPkLastSb = sb;
+						if (!dns.dirty) dns = dnsFromStatus(d.settings || {});
+						statusWhy = '';
+						drawAll();
+						return;
+					}
+					retry(left - 1);
+				}, function () { retry(left - 1); });
+			}, left > 2 ? 1200 : 3000);
+		}
 		// последнюю версию спрашиваем уже после отрисовки: состояние должно отвечать сразу
 		if (d.installed === true) setTimeout(function () {
 			zm.podkopExpMeta().then(function (r) {
