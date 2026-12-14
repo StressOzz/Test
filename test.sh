@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.131
+# Version: 5.132
 ZM_VERSION_EOF
 set -e
 
@@ -1340,6 +1340,10 @@ mixomo_ui_action() { _zmL mixomo && mixomo_ui_action "$@"; }
 podkopexp_status() { _zmL podkopexp && podkopexp_status "$@"; }
 podkopexp_action() { _zmL podkopexp && podkopexp_action "$@"; }
 podkopexp_meta() { _zmL podkopexp && podkopexp_meta "$@"; }
+podkopexp_cfg() { _zmL podkopexp && podkopexp_cfg "$@"; }
+podkopexp_write() { _zmL podkopexp && podkopexp_write "$@"; }
+podkopexp_cli() { _zmL podkopexp && podkopexp_cli "$@"; }
+podkopexp_cmd() { _zmL podkopexp && podkopexp_cmd "$@"; }
 mixomo_warp_status() { _zmL mixomo && mixomo_warp_status "$@"; }
 mixomo_warp_config_set() { _zmL mixomo && mixomo_warp_config_set "$@"; }
 mixomo_warp_action() { _zmL mixomo && mixomo_warp_action "$@"; }
@@ -9997,6 +10001,10 @@ case "$cmd" in
 	podkopexp_status)                     podkopexp_status ;;
 	podkopexp_action)                     podkopexp_action "$1" ;;
 	podkopexp_meta)                       podkopexp_meta ;;
+	podkopexp_cfg)                        podkopexp_cfg ;;
+	podkopexp_write)                      podkopexp_write "$1" ;;
+	podkopexp_cli)                        podkopexp_cli "$1" ;;
+	podkopexp_cmd)                        podkopexp_cmd "$1" ;;
 	bytetube_installed)                   bytetube_installed ;;
 	health)                               health ;;
 	versions)                             versions_status "$1" ;;
@@ -29345,6 +29353,162 @@ _pkx_dns_names() {
 	uci -q show podkop 2> /dev/null | sed -n 's/^podkop\.\([^=]*\)=dns_server$/\1/p'
 }
 
+# ---- страница Podkop: конфигурация, запись, команды ---------------------------
+# Управление Podkop живёт там же, где у самого podkop: страница читает и пишет
+# /etc/config/podkop и зовёт /usr/bin/podkop. Своих правил поверх чужих настроек
+# панель не держит — она показывает ровно то, что записано в файле.
+
+# Строка как значение JSON: кавычки, обратные слэши и переводы строк прячем.
+_pkx_jstr() {
+	awk '{
+		gsub(/\\/, "\\\\"); gsub(/"/, "\\\"")
+		gsub(/\t/, "\\t"); gsub(/\r/, "")
+		printf "%s\\n", $0
+	}'
+}
+
+# /etc/config/podkop -> строки "S<TAB>имя<TAB>тип" и "O<TAB>имя<TAB>опция<TAB>значение".
+# Списки дают по строке на значение, порядок строк — порядок файла.
+_pkx_cfg_lines() {
+	[ -f "$PKX_CONF" ] || return 1
+	awk '
+		function unq(v) {
+			sub(/^[ \t]*/, "", v); sub(/[ \t]*$/, "", v)
+			if (v ~ /^\047.*\047$/ || v ~ /^".*"$/) v = substr(v, 2, length(v) - 2)
+			return v
+		}
+		function esc(v) {
+			gsub(/\\/, "\\\\", v); gsub(/\t/, " ", v); gsub(/\r/, "", v)
+			return v
+		}
+		BEGIN { sec = ""; anon = 0 }
+		/^[ \t]*(#|$)/ { next }
+		/^[ \t]*config[ \t]/ {
+			line = $0
+			sub(/^[ \t]*config[ \t]+/, "", line)
+			n = split(line, f, /[ \t]+/)
+			type = f[1]
+			if (n > 1 && f[2] != "") { sec = unq(f[2]); anon = 0 }
+			else { sec = "@" type "[" anon "]"; anon++ }
+			printf "S\t%s\t%s\n", sec, type
+			next
+		}
+		/^[ \t]*(option|list)[ \t]/ {
+			if (sec == "") next
+			line = $0
+			sub(/^[ \t]*(option|list)[ \t]+/, "", line)
+			key = line
+			sub(/[ \t].*$/, "", key)
+			val = ""
+			if (line ~ /[ \t]/) {
+				val = line
+				sub(/^[^ \t]+[ \t]+/, "", val)
+			}
+			printf "O\t%s\t%s\t%s\n", sec, key, esc(unq(val))
+			next
+		}' "$PKX_CONF"
+}
+
+podkopexp_cfg() {
+	local data
+	if [ ! -f "$PKX_CONF" ]; then
+		printf '{"ok":false,"message":"Настроек podkop ещё нет — сначала установите Podkop Exp"}\n'
+		return 0
+	fi
+	data="$(_pkx_cfg_lines 2> /dev/null)"
+	printf '{"ok":true,"data":"%s"}\n' "$(_pkx_jstr <<EOF
+$data
+EOF
+)"
+}
+
+# Запись пачкой. Строки в том же виде, что отдаёт podkopexp_cfg, плюс:
+#   A<TAB>имя<TAB>тип   — новая секция
+#   D<TAB>имя           — секцию убрать
+#   Z<TAB>имя<TAB>опция — опцию убрать (перед списком, иначе значения сложатся)
+_pkx_write_script() {
+	awk -F'\t' -v sq="'" '
+		function q(s,   t) { t = s; gsub(sq, sq "\\" sq sq, t); return sq t sq }
+		function oksec(s,   t) { t = s; gsub(/[][A-Za-z0-9_@-]/, "", t); return length(t) == 0 }
+		function okopt(s,   t) { t = s; gsub(/[a-z0-9_]/, "", t); return length(t) == 0 }
+		$1 == "S" && oksec($2) && okopt($3) { print "uci -q set " q("podkop." $2) "=" q($3) " || rc=1; n=$((n + 1))" }
+		$1 == "A" && oksec($2) && okopt($3) { print "uci -q set " q("podkop." $2) "=" q($3) " || rc=1; n=$((n + 1))" }
+		$1 == "O" && oksec($2) && okopt($3) {
+			k = $2 "." $3
+			if (k in seen)
+				print "uci -q add_list " q("podkop." k) "=" q($4) " || rc=1; n=$((n + 1))"
+			else {
+				seen[k] = 1
+				print "uci -q set " q("podkop." k) "=" q($4) " || rc=1; n=$((n + 1))"
+			}
+		}
+		$1 == "D" && oksec($2) { print "uci -q delete " q("podkop." $2) " >/dev/null 2>&1; n=$((n + 1))" }
+		$1 == "Z" && oksec($2) && okopt($3) { print "uci -q delete " q("podkop." $2 "." $3) " >/dev/null 2>&1; n=$((n + 1))" }
+	'
+}
+
+podkopexp_write() {
+	local data="$1" script tmp line
+	[ -f "$PKX_CONF" ] || { printf '{"ok":false,"message":"Настроек podkop ещё нет"}\n'; return 0; }
+	script="$(printf '%s\n' "$data" | _pkx_write_script)"
+	if [ -z "$script" ]; then
+		printf '{"ok":true,"applied":0}\n'
+		return 0
+	fi
+	tmp="/tmp/.zm_pk_write.$$"
+	{
+		echo 'rc=0; n=0'
+		printf '%s\n' "$script"
+		echo 'uci -q commit podkop 2> /dev/null'
+		echo 'printf "%s %s" "$rc" "$n"'
+	} > "$tmp"
+	line="$(sh "$tmp" 2> /dev/null)"
+	rm -f "$tmp"
+	set -- $line
+	if [ "${1:-0}" = 0 ]; then
+		printf '{"ok":true,"applied":%s}\n' "${2:-0}"
+	else
+		printf '{"ok":false,"applied":%s,"message":"uci отказал в записи"}\n' "${2:-0}"
+	fi
+}
+
+# Чтение и служебные команды самого podkop: ровно те, что зовёт его страница.
+_pkx_cli_ok() {
+	case "$1" in
+		community_lists|list_status|subscription_status|get_status|show_config|show_version|\
+		check_logs|check_dns_available|check_sing_box|check_nft|check_fakeip|global_check|\
+		bittorrent_stats|hwid) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+podkopexp_cli() {
+	local cmd="$1" out
+	_pkx_cli_ok "$cmd" || { printf '{"ok":false,"message":"Неизвестный запрос"}\n'; return 0; }
+	[ -x "$PKX_BIN" ] || { printf '{"ok":false,"message":"Podkop Exp не установлен"}\n'; return 0; }
+	out="$(timeout 60 "$PKX_BIN" "$cmd" 2>&1)"
+	printf '{"ok":true,"out":"%s"}\n' "$(_pkx_jstr <<EOF
+$out
+EOF
+)"
+}
+
+# Команды, которые что-то меняют: идут задачей, вывод — в журнал страницы.
+_pkx_cmd_ok() {
+	case "$1" in
+		restart|start|stop|reload|subscription_update|list_update|restore_routing) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+_pkx_do_cmd() { "$PKX_BIN" "$1"; }
+
+podkopexp_cmd() {
+	local cmd="$1"
+	_pkx_cmd_ok "$cmd" || { printf '{"ok":false,"message":"Неизвестная команда"}\n'; return 0; }
+	[ -x "$PKX_BIN" ] || { printf '{"ok":false,"message":"Podkop Exp не установлен"}\n'; return 0; }
+	job_start "podkopexp_$cmd" _pkx_do_cmd "$cmd"
+}
 ZM_INSTALLER_EOF
 cat > "$_zmi_st/mod/mixomo.sh" << 'ZM_INSTALLER_EOF'
 _mt_arch() {
@@ -49014,6 +49178,10 @@ list_methods() {
 	json_add_object "podkopexp_status";       json_close_object
 	json_add_object "podkopexp_action";       json_add_string "action" "string"; json_close_object
 	json_add_object "podkopexp_meta";         json_close_object
+	json_add_object "podkopexp_cfg";          json_close_object
+	json_add_object "podkopexp_write";        json_add_string "data" "string"; json_close_object
+	json_add_object "podkopexp_cli";          json_add_string "cmd" "string"; json_close_object
+	json_add_object "podkopexp_cmd";          json_add_string "cmd" "string"; json_close_object
 	json_add_object "bytetube_installed";     json_close_object
 	json_add_object "health";                 json_close_object
 	json_add_object "system_reboot";          json_close_object
@@ -49232,6 +49400,10 @@ call_method() {
 		podkopexp_status)        "$BACKEND" podkopexp_status ;;
 		podkopexp_action)        json_get_var action action; "$BACKEND" podkopexp_action "$action" ;;
 		podkopexp_meta)          "$BACKEND" podkopexp_meta ;;
+		podkopexp_cfg)           "$BACKEND" podkopexp_cfg ;;
+		podkopexp_write)         json_get_var data data; printf '%s' "$data" | "$BACKEND" podkopexp_write @stdin ;;
+		podkopexp_cli)           json_get_var cmd cmd; "$BACKEND" podkopexp_cli "$cmd" ;;
+		podkopexp_cmd)           json_get_var cmd cmd; "$BACKEND" podkopexp_cmd "$cmd" ;;
 		bytetube_installed)      "$BACKEND" bytetube_installed ;;
 		health)                  "$BACKEND" health ;;
 		system_reboot)           "$BACKEND" system_reboot ;;
@@ -49317,6 +49489,8 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"status",
 					"podkopexp_status",
 					"podkopexp_meta",
+					"podkopexp_cfg",
+					"podkopexp_cli",
 					"multi",
 					"job_status",
 					"z2_blob_check_result",
@@ -49482,6 +49656,8 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"mixomo_warp_integrate_action",
 					"mixomo_warp_config_set",
 					"podkopexp_action",
+					"podkopexp_write",
+					"podkopexp_cmd",
 					"bytetube_action",
 					"awg_action",
 					"monitor_action",
@@ -49881,6 +50057,10 @@ var callMixomoStatus = zmDeclare({ object: 'zapret-manager', method: 'mixomo_sta
 var callPodkopExpStatus = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_status', expect: {} });
 var callPodkopExpAction = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_action', params: ['action'], expect: {} });
 var callPodkopExpMeta = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_meta', expect: {} });
+var callPodkopExpCfg = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_cfg', expect: {} });
+var callPodkopExpWrite = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_write', params: ['data'], expect: {} });
+var callPodkopExpCli = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_cli', params: ['cmd'], expect: {} });
+var callPodkopExpCmd = zmDeclare({ object: 'zapret-manager', method: 'podkopexp_cmd', params: ['cmd'], expect: {} });
 var callMixomoAction = zmDeclare({ object: 'zapret-manager', method: 'mixomo_action', params: ['action'], expect: {} });
 var callMixomoConfigGet = zmDeclare({ object: 'zapret-manager', method: 'mixomo_config_get', expect: {} });
 var callMixomoConfigSet = zmDeclare({ object: 'zapret-manager', method: 'mixomo_config_set', params: ['content'], expect: {} });
@@ -52808,6 +52988,10 @@ return baseclass.extend({
 	podkopExpStatus: callPodkopExpStatus,
 	podkopExpAction: callPodkopExpAction,
 	podkopExpMeta: callPodkopExpMeta,
+	podkopExpCfg: callPodkopExpCfg,
+	podkopExpWrite: callPodkopExpWrite,
+	podkopExpCli: callPodkopExpCli,
+	podkopExpCmd: callPodkopExpCmd,
 	mixomoAction: callMixomoAction,
 	mixomoConfigGet: callMixomoConfigGet,
 	mixomoConfigSet: bigText(callMixomoConfigSet),
@@ -60980,47 +61164,162 @@ var E = (function (raw) {
 	};
 })(window.E);
 
-// Управления Podkop здесь больше нет: серверы, подписка, правила и DNS живут
-// на его собственной странице LuCI. В этом разделе остались установка,
-// удаление, служба и переход туда. Одна правда вместо двух.
+// Страница Podkop, перенесённая из его же LuCI-приложения: те же пять вкладок,
+// те же поля и те же ключи /etc/config/podkop. Настройки читаются из файла и
+// пишутся в файл, долгие действия идут через /usr/bin/podkop.
 
-var PAGE_FALLBACK = 'admin/services/podkop';
-var ACTIONS = {
-	install:   { label: 'Установка Podkop Exp',  run: 'install' },
-	reinstall: { label: 'Переустановка Podkop Exp', run: 'reinstall' },
-	update:    { label: 'Обновление Podkop Exp', run: 'update' },
-	remove:    { label: 'Удаление Podkop Exp',   run: 'remove' }
-};
+var TABS = [
+	{ id: 'srv',   label: 'Серверы' },
+	{ id: 'rules', label: 'Правила' },
+	{ id: 'set',   label: 'Настройки' },
+	{ id: 'diag',  label: 'Диагностика' },
+	{ id: 'dash',  label: 'Дашборд' }
+];
 
-function row(label, node) {
-	return E('div', { 'class': 'zm-row' }, [
-		E('span', { 'class': 'zm-label' }, label),
-		node
-	]);
+var SRC_TYPES = [ [ 'subscription', 'Подписка' ], [ 'links', 'Ссылки серверов' ],
+                  [ 'json', 'Outbound JSON' ], [ 'interface', 'Интерфейс' ] ];
+
+var ROLES = [ [ 'server', 'Серверы' ], [ 'fallback', 'Запасные' ] ];
+var PROTOCOLS = [ [ 'tcp', 'TCP' ], [ 'udp', 'UDP' ] ];
+
+// Списки сообществ, встроенные в движок (plan/build.go). Их же отдаёт
+// `podkop community_lists`; здесь — запасной набор, если команда не ответила.
+var LISTS = [
+	[ 'russia_inside',  'Россия внутри' ],
+	[ 'russia_outside', 'Россия снаружи' ],
+	[ 'ukraine_inside', 'Блокировки Украины' ],
+	[ 'geoblock',       'Геоблокировки' ],
+	[ 'block',          'Реклама и трекеры' ],
+	[ 'porn',           'Взрослое' ],
+	[ 'news',           'Новости' ],
+	[ 'anime',          'Аниме' ],
+	[ 'youtube',        'YouTube' ],
+	[ 'hdrezka',        'HDRezka' ],
+	[ 'tiktok',         'TikTok' ],
+	[ 'google_ai',      'Google AI' ],
+	[ 'google_play',    'Google Play' ],
+	[ 'google_meet',    'Google Meet' ],
+	[ 'hodca',          'H.O.D.C.A.' ],
+	[ 'discord',        'Discord' ],
+	[ 'meta',           'Meta' ],
+	[ 'twitter',        'X (Twitter)' ],
+	[ 'cloudflare',     'Cloudflare' ],
+	[ 'cloudfront',     'CloudFront' ],
+	[ 'digitalocean',   'DigitalOcean' ],
+	[ 'hetzner',        'Hetzner' ],
+	[ 'ovh',            'OVH' ],
+	[ 'telegram',       'Telegram' ],
+	[ 'roblox',         'Roblox' ]
+];
+
+// Поля вкладки «Настройки»: имя опции, подпись, вид, значения, пояснение,
+// условие показа [опция, значение].
+var SETTINGS = [
+	[ 'dns_mode', 'Как опрашивать DNS-серверы', 'select',
+		[ [ 'order', 'По порядку' ], [ 'fastest', 'Сначала самый быстрый' ] ],
+		'По порядку: сервер спрашивают, только когда верхние не ответили. Сначала самый быстрый: спрашивают того, кто ответил быстрее всех за последнее время.' ],
+	[ 'dns_addresses', 'Адреса в ответах DNS', 'select',
+		[ [ 'prefer_ipv4', 'Сначала IPv4' ], [ 'ipv4_only', 'Только IPv4' ], [ 'both', 'IPv4 и IPv6' ] ], '' ],
+	[ 'dns_other_types', 'Другие записи DNS для имён из списков', 'select',
+		[ [ 'empty', 'Пустой ответ' ], [ 'servers', 'Через DNS-серверы' ], [ 'rule', 'Через правила' ] ], '' ],
+	[ 'rule_dns_type', 'DNS-сервер через правила: тип', 'select',
+		[ [ 'doh', 'DoH' ], [ 'dot', 'DoT' ], [ 'udp', 'UDP' ] ], '', [ 'dns_other_types', 'rule' ] ],
+	[ 'rule_dns_server', 'DNS-сервер через правила: адрес', 'text', null, '', [ 'dns_other_types', 'rule' ] ],
+	[ 'bootstrap_dns_server', 'Bootstrap DNS-сервер', 'text', null,
+		'Адрес сервера, у которого спрашивают адрес DoH/DoT-сервера.' ],
+	[ 'dns_rewrite_ttl', 'Перезапись TTL для DNS', 'text', null, 'Секунды. Пусто — TTL не меняется.' ],
+	[ 'source_network_interfaces', 'Сетевой интерфейс источника', 'list', null,
+		'Имена интерфейсов через строку, например br-lan.' ],
+	[ 'enable_output_network_interface', 'Включить выходной сетевой интерфейс', 'flag', null, '' ],
+	[ 'output_network_interface', 'Выходной сетевой интерфейс', 'text', null, '',
+		[ 'enable_output_network_interface', '1' ] ],
+	[ 'ipv6_routing', 'Трафик IPv6', 'select',
+		[ [ 'bypass', 'Мимо Podkop' ], [ 'podkop', 'Через Podkop' ] ], '' ],
+	[ 'enable_yacd', 'Включить YACD', 'flag', null, 'Встроенная панель Clash.' ],
+	[ 'yacd_interfaces', 'Сетевые интерфейсы YACD', 'list', null, '', [ 'enable_yacd', '1' ] ],
+	[ 'yacd_secret_key', 'Секретный ключ YACD', 'text', null, '', [ 'enable_yacd', '1' ] ],
+	[ 'utls_fallback', 'uTLS-fallback', 'select',
+		[ [ '', 'По умолчанию' ], [ 'enabled', 'Включён' ], [ 'disabled', 'Выключен' ] ], '' ],
+	[ 'tls_cipher_order', 'Порядок шифров в отпечатках Chrome', 'select',
+		[ [ '', 'По умолчанию' ], [ 'chacha20_first', 'Сначала ChaCha20' ], [ 'aes_first', 'Сначала AES' ] ], '' ],
+	[ 'disable_quic', 'Отключить QUIC', 'flag', null, '' ],
+	[ 'bittorrent', 'BitTorrent', 'select',
+		[ [ 'off', 'Не трогать' ], [ 'bypass', 'Мимо Podkop' ], [ 'block', 'Блокировать' ], [ 'section', 'Через правило' ] ], '' ],
+	[ 'bittorrent_block_scope', 'Где блокировать BitTorrent', 'select',
+		[ [ 'podkop', 'В Podkop' ], [ 'lan', 'В локальной сети' ] ], '', [ 'bittorrent', 'block' ] ],
+	[ 'bittorrent_section', 'Правило для BitTorrent', 'text', null, 'Имя правила для торрентов.', [ 'bittorrent', 'section' ] ],
+	[ 'bittorrent_section_scope', 'Чей BitTorrent идёт через правило', 'select',
+		[ [ 'podkop', 'Всех' ], [ 'lan', 'Только локальной сети' ] ], '', [ 'bittorrent', 'section' ] ],
+	[ 'bittorrent_lan_suspect', 'Искать клиенты, которые прячутся', 'flag', null, '' ],
+	[ 'bittorrent_router_users', 'Торрент-клиенты на самом роутере', 'list', null,
+		'Имена процессов через строку.' ],
+	[ 'mask_list', 'Открытые списки масок', 'flag', null,
+		'Подбор маски ищет имена ещё и в публичных белых списках.' ],
+	[ 'mask_list_url', 'Адреса списков масок', 'list', null, '', [ 'mask_list', '1' ] ],
+	[ 'urltest_testing_url', 'Ссылки проверки серверов', 'list', null,
+		'Адреса, по которым urltest меряет задержку.' ],
+	[ 'urltest_check_interval', 'Интервал проверки серверов', 'select',
+		[ [ '30s', '30 секунд' ], [ '1m', '1 минута' ], [ '3m', '3 минуты' ], [ '5m', '5 минут' ] ], '' ],
+	[ 'urltest_tolerance', 'Допуск проверки серверов, мс', 'text', null,
+		'50 — переключаться на любой выигрыш, 1000 — только если сервер перестал отвечать.' ],
+	[ 'urltest_download_check', 'Проверка скачиванием', 'select',
+		[ [ 'default', 'По умолчанию' ], [ 'off', 'Выключена' ], [ 'custom', 'Свой адрес' ] ], '' ],
+	[ 'urltest_download_url', 'Адрес проверки скачиванием', 'text', null, '', [ 'urltest_download_check', 'custom' ] ],
+	[ 'update_interval', 'Частота обновления списков', 'select',
+		[ [ '1h', '1 час' ], [ '3h', '3 часа' ], [ '6h', '6 часов' ], [ '12h', '12 часов' ],
+		  [ '1d', 'Сутки' ], [ '3d', '3 дня' ], [ '7d', 'Неделя' ] ], '' ],
+	[ 'dont_touch_dhcp', 'Не трогать мой DHCP!', 'flag', null,
+		'Podkop не будет менять настройки DHCP у dnsmasq.' ],
+	[ 'cache_path', 'Путь к файлу кэша', 'text', null, '' ],
+	[ 'log_level', 'Уровень журнала', 'select',
+		[ [ 'error', 'Ошибки' ], [ 'warn', 'Предупреждения' ], [ 'info', 'Подробно' ], [ 'debug', 'Отладка' ] ], '' ],
+	[ 'exclude_ntp', 'Исключить NTP', 'flag', null, '' ],
+	[ 'routing_excluded_ips', 'IP вне маршрутизации', 'list', null,
+		'Адреса, которые всегда идут мимо Podkop.' ]
+];
+
+function blankCfg() { return { order: [], map: {} }; }
+
+function assemble(text) {
+	var cfg = blankCfg();
+	String(text || '').split('\n').forEach(function (line) {
+		if (!line) return;
+		var f = line.split('\t');
+		if (f[0] === 'S' && f[1]) {
+			if (!cfg.map[f[1]]) { cfg.map[f[1]] = { type: f[2] || '', opts: {}, list: {} }; cfg.order.push(f[1]); }
+			else cfg.map[f[1]].type = f[2] || cfg.map[f[1]].type;
+			return;
+		}
+		if (f[0] === 'O' && f[1] && f[2]) {
+			var s = cfg.map[f[1]];
+			if (!s) { s = cfg.map[f[1]] = { type: '', opts: {}, list: {} }; cfg.order.push(f[1]); }
+			var v = (f[3] === undefined ? '' : f[3]);
+			if (s.opts[f[2]] === undefined) { s.opts[f[2]] = v; s.list[f[2]] = false; }
+			else {
+				if (!s.list[f[2]]) { s.opts[f[2]] = [ s.opts[f[2]] ]; s.list[f[2]] = true; }
+				s.opts[f[2]].push(v);
+			}
+		}
+	});
+	return cfg;
 }
 
-function engineLabel(e) {
-	if (e === 'embedded') return 'встроен в podkop-exp';
-	if (e === 'full') return 'отдельный podkop-engine, полный';
-	if (e === 'base') return 'отдельный podkop-engine';
-	return '—';
+function txt(v) {
+	if (v === undefined || v === null) return '';
+	if (Array.isArray(v)) return v.join('\n');
+	return String(v);
 }
 
-function shortUrl(u) {
-	u = String(u || '');
-	try {
-		var m = u.match(/^[a-z]+:\/\/([^\/]+)(\/.*)?$/i);
-		if (!m) return u;
-		var tail = m[2] || '/';
-		if (tail.length > 22) tail = tail.slice(0, 12) + '…' + tail.slice(-8);
-		return m[1] + tail;
-	} catch (e) { return u; }
-}
+function one(v) { var a = Array.isArray(v) ? v : (v === undefined || v === null ? [] : [ v ]); return a.length ? a[0] : ''; }
+
+function lines(v) { return txt(v).split('\n').map(function (s) { return s.trim(); }).filter(function (s) { return s; }); }
 
 return view.extend({
 	load: function () {
 		return Promise.all([
 			zm.podkopExpStatus().catch(function () { return null; }),
+			zm.podkopExpCfg().catch(function () { return null; }),
+			zm.podkopExpCli('community_lists').catch(function () { return null; }),
 			zm.podkopExpMeta().catch(function () { return null; })
 		]);
 	},
@@ -61028,261 +61327,721 @@ return view.extend({
 	render: function (all) {
 		zm.injectCss();
 
-		var first = (all && all[0] && typeof all[0] === 'object') ? all[0] : null;
-		var st = (first && first.installed !== undefined) ? first : null;
-		var meta = (all && all[1] && typeof all[1] === 'object') ? all[1] : {};
-		var latest = String(meta.latest || (meta.raw && meta.raw.latest) || '');
+		var st = (all[0] && typeof all[0] === 'object') ? all[0] : null;
+		var cfgRes = all[1] || {};
+		var cfg = assemble(cfgRes && cfgRes.data ? cfgRes.data : '');
+		var meta = (all[3] && typeof all[3] === 'object') ? all[3] : {};
+		var latest = String(meta.latest || '');
 
+		var lists = LISTS.slice();
+		try {
+			var cat = JSON.parse(String((all[2] && all[2].out) || ''));
+			var names = (cat && cat.released && cat.released.length) ? cat.released
+				: (cat && cat.built_in && cat.built_in.length) ? cat.built_in : null;
+			if (names) {
+				var known = {};
+				LISTS.forEach(function (l) { known[l[0]] = l[1]; });
+				lists = names.map(function (n) { return [ n, known[n] || n ]; });
+			}
+		} catch (e) {}
+
+		var draft = {};            // "sec.opt" -> { v: [...] } | { del: true }
+		var addSec = {};           // name -> type
+		var delSec = {};           // name -> true
+		var tab = 'srv';
+		var editing = null;        // { kind: 'srv'|'rule', name }
 		var busy = false;
-		var note = { text: '', kind: 'info' };
 
 		var wrap = E('div', { 'class': 'zm-wrap' });
-		var noteEl = E('div', { 'class': 'zm-alerts', 'style': 'display:none' });
-		var mainCard = E('div', { 'class': 'zm-card' });
-		var ctlCard = E('div', { 'class': 'zm-card' });
+		var barEl = E('div', { 'class': 'zm-actions' });
+		var body = E('div', {});
 		var logEl = E('pre', { 'class': 'zm-log' });
+		var noteEl = E('div', { 'class': 'zm-alerts', 'style': 'display:none' });
 
-		function say(text, kind) {
-			note = { text: text || '', kind: kind || 'info' };
-			drawNote();
-			if (text) zm.toast(text, kind === 'warning' ? 'warning' : 'info');
+		/* ---------- значения ---------- */
+
+		function secObj(name) {
+			if (cfg.map[name]) return cfg.map[name];
+			if (addSec[name]) return cfg.map[name] = { type: addSec[name], opts: {}, list: {} };
+			return { type: '', opts: {}, list: {} };
 		}
 
-		function drawNote() {
-			noteEl.innerHTML = '';
-			if (!note.text || note.kind === 'info') { noteEl.style.display = 'none'; return; }
-			noteEl.style.display = '';
-			noteEl.appendChild(E('div', { 'class': 'zm-card', 'style': 'margin:0' }, [
-				E('div', { 'class': 'zm-row', 'style': 'margin:0' }, [
-					E('span', { 'class': 'zm-badge ' + (note.kind === 'warning' ? 'zm-bad' : note.kind === 'busy' ? 'zm-warn' : 'zm-ok') },
-						[ E('span', { 'class': 'zm-dot' }), note.kind === 'warning' ? 'внимание' : note.kind === 'busy' ? 'идёт работа' : 'готово' ]),
-					E('span', { 'class': 'zm-hint', 'style': 'margin:0;font-size:13px;opacity:.9' }, note.text)
-				])
-			]));
+		function get(name, opt) {
+			var k = name + '.' + opt;
+			if (draft[k]) return draft[k].del ? undefined : draft[k].v;
+			var s = secObj(name);
+			return s.opts[opt];
 		}
 
-		function btn(label, cls, fn, disabled) {
-			return E('button', {
-				'class': 'cbi-button ' + (cls || ''),
-				'disabled': (disabled || busy) ? '' : null,
-				'click': function (ev) {
-					if (disabled || busy) return;
-					ev.preventDefault();
-					fn();
-				}
-			}, label);
+		function getOne(name, opt) { return one(get(name, opt)); }
+
+		function put(name, opt, v) {
+			var arr = Array.isArray(v) ? v : (v === undefined || v === null ? [] : [ v ]);
+			draft[name + '.' + opt] = { v: arr };
+			markDirty();
 		}
 
-		function luciHref() {
-			var p = (st && st.page_url) ? String(st.page_url) : '';
-			if (!p) p = PAGE_FALLBACK;
-			return '/cgi-bin/luci/' + p.replace(/^\/+/, '');
+		function putLines(name, opt, text) {
+			put(name, opt, lines(text));
 		}
 
-		function havePage() {
-			if (st && st.page_url) return true;
-			return !st || st.page !== false;
+		function drop(name, opt) { draft[name + '.' + opt] = { del: true }; markDirty(); }
+
+		function sectionsOf(type) {
+			var out = [];
+			cfg.order.forEach(function (n) {
+				if (delSec[n]) return;
+				if (secObj(n).type === type) out.push(n);
+			});
+			Object.keys(addSec).forEach(function (n) {
+				if (addSec[n] === type && out.indexOf(n) < 0) out.push(n);
+			});
+			return out;
 		}
 
-		function refresh() {
-			return zm.podkopExpStatus().then(function (r) {
-				if (r && typeof r === 'object' && r.installed !== undefined) st = r;
+		function dirtyCount() {
+			return Object.keys(draft).length + Object.keys(addSec).length + Object.keys(delSec).length;
+		}
+
+		/* ---------- запись ---------- */
+
+		function patch() {
+			var L = [];
+			Object.keys(addSec).forEach(function (n) { L.push([ 'A', n, addSec[n] ].join('\t')); });
+			Object.keys(draft).forEach(function (k) {
+				var dot = k.indexOf('.');
+				var name = k.slice(0, dot), opt = k.slice(dot + 1);
+				var d = draft[k];
+				if (d.del) { L.push([ 'Z', name, opt ].join('\t')); return; }
+				var v = d.v || [];
+				if (!v.length) { L.push([ 'Z', name, opt ].join('\t')); return; }
+				if (v.length > 1) { L.push([ 'Z', name, opt ].join('\t')); }
+				v.forEach(function (x) { L.push([ 'O', name, opt, Array.isArray(x) ? x.join(' ') : x ].join('\t')); });
+			});
+			Object.keys(delSec).forEach(function (n) { L.push([ 'D', n ].join('\t')); });
+			return L.join('\n');
+		}
+
+		function markDirty() {
+			dirtyCount();
+			drawBar();
+		}
+
+		function reload() {
+			return Promise.all([
+				zm.podkopExpCfg().catch(function () { return null; }),
+				zm.podkopExpStatus().catch(function () { return null; })
+			]).then(function (r) {
+				if (r[0] && r[0].data !== undefined) cfg = assemble(r[0].data);
+				if (r[1] && r[1].installed !== undefined) st = r[1];
 				drawAll();
-				return st;
-			}).catch(function () { drawAll(); });
+			});
 		}
 
-		function runJob(call, label) {
-			if (busy) { say('Дождитесь конца текущей операции', 'warning'); return; }
-			busy = true;
-			drawAll();
-			zm.renderLog(logEl, '==> ' + label + '\n   → Ждём ответа роутера');
-			call().then(function (res) {
-				if (!res || res.error || res.ok === false) {
+		function save(apply) {
+			if (busy) return;
+			if (!dirtyCount()) {
+				if (apply) return runCmd('restart', 'Применение настроек');
+				return;
+			}
+			busy = true; drawAll();
+			zm.renderLog(logEl, '==> Сохранение\n   → Пишу /etc/config/podkop');
+			zm.podkopExpWrite(patch()).then(function (r) {
+				if (!r || r.ok === false) throw new Error((r && r.message) || 'uci отказал');
+				draft = {}; addSec = {}; delSec = {};
+				zm.renderLog(logEl, '==> Сохранение\n   ✓ Записано строк: ' + (r.applied || 0));
+				return reload().then(function () {
 					busy = false;
-					var why = (res && (res.error || res.message)) || 'роутер не ответил';
-					zm.renderLog(logEl, '==> ' + label + '\n==> ОШИБКА: ' + why);
-					say(why, 'warning');
+					if (apply) return runCmd('restart', 'Применение настроек');
 					drawAll();
-					return;
-				}
-				if (res.started === false || !res.job) { busy = false; refresh(); return; }
-				zm.pollJob(res.job, logEl, function (ok) {
-					busy = false;
-					say(label + (ok ? ' — готово' : ' — не вышло, причина в журнале'), ok ? 'info' : 'warning');
-					refresh();
 				});
 			}).catch(function (e) {
 				busy = false;
-				var why = (e && e.message) ? e.message : String(e);
-				zm.renderLog(logEl, '==> ' + label + '\n==> ОШИБКА: ' + why);
-				say(why, 'warning');
+				zm.renderLog(logEl, '==> Сохранение\n==> ОШИБКА: ' + (e && e.message ? e.message : e));
+				say('Не сохранилось: ' + (e && e.message ? e.message : e), 'warning');
 				drawAll();
 			});
 		}
 
-		function doAction(key) {
-			var a = ACTIONS[key] || { label: key };
-			runJob(function () { return zm.podkopExpAction(a.run); }, a.label);
-		}
-
-		function doService(mode) {
+		function runCmd(cmd, label) {
 			if (busy) { say('Дождитесь конца текущей операции', 'warning'); return; }
-			busy = true;
-			drawAll();
-			zm.podkopExpAction(mode).then(function (r) {
-				busy = false;
-				if (r && (r.error || r.ok === false)) say((r.error || r.message) || 'служба не ответила', 'warning');
-				else say(mode === 'restart' ? 'Служба перезапущена' : mode === 'start' ? 'Служба запущена' : 'Служба остановлена', 'info');
-				refresh();
+			busy = true; drawAll();
+			zm.renderLog(logEl, '==> ' + label + '\n   → Ждём роутер');
+			zm.podkopExpCmd(cmd).then(function (r) {
+				if (!r || r.error || r.ok === false) {
+					busy = false;
+					zm.renderLog(logEl, '==> ' + label + '\n==> ОШИБКА: ' + ((r && (r.error || r.message)) || 'роутер не ответил'));
+					drawAll(); return;
+				}
+				if (!r.job) { busy = false; reload(); return; }
+				zm.pollJob(r.job, logEl, function (ok) {
+					busy = false;
+					say(label + (ok ? ' — готово' : ' — не вышло, причина в журнале'), ok ? 'info' : 'warning');
+					reload();
+				});
 			}).catch(function (e) {
 				busy = false;
-				say('Не получилось: ' + (e && e.message ? e.message : e), 'warning');
+				zm.renderLog(logEl, '==> ' + label + '\n==> ОШИБКА: ' + (e && e.message ? e.message : e));
 				drawAll();
 			});
 		}
 
-		function drawMain() {
-			mainCard.innerHTML = '';
+		function cli(cmd, label) {
+			busy = true; drawAll();
+			zm.renderLog(logEl, '==> ' + (label || cmd) + '\n   → Ждём ответа роутера');
+			zm.podkopExpCli(cmd).then(function (r) {
+				busy = false;
+				zm.renderLog(logEl, '==> ' + (label || cmd) + '\n' + ((r && r.out) || (r && r.message) || 'пусто'));
+				drawAll();
+			}).catch(function (e) {
+				busy = false;
+				zm.renderLog(logEl, '==> ' + (label || cmd) + '\n==> ОШИБКА: ' + (e && e.message ? e.message : e));
+				drawAll();
+			});
+		}
+
+		function say(text, kind) {
+			noteEl.innerHTML = '';
+			if (!text) { noteEl.style.display = 'none'; return; }
+			noteEl.style.display = '';
+			noteEl.appendChild(E('div', { 'class': 'zm-card', 'style': 'margin:0' }, [
+				E('span', { 'class': 'zm-badge ' + (kind === 'warning' ? 'zm-bad' : 'zm-ok') }, [
+					E('span', { 'class': 'zm-dot' }), kind === 'warning' ? 'внимание' : 'готово'
+				]),
+				E('span', { 'class': 'zm-hint', 'style': 'margin-left:10px' }, text)
+			]));
+		}
+
+		/* ---------- виджеты ---------- */
+
+		function row(label, node, hint) {
+			var box = E('div', { 'class': 'zm-row' }, [
+				E('span', { 'class': 'zm-label' }, label), node
+			]);
+			if (!hint) return box;
+			return E('div', {}, [ box, E('p', { 'class': 'zm-hint', 'style': 'margin:2px 0 10px' }, hint) ]);
+		}
+
+		function button(label, cls, fn, off) {
+			return E('button', {
+				'class': 'cbi-button ' + (cls || ''),
+				'disabled': (off || busy) ? '' : null,
+				'click': function (ev) { ev.preventDefault(); if (off || busy) return; fn(); }
+			}, label);
+		}
+
+		function textInput(value, ph, oninput) {
+			var el = E('input', { 'class': 'cbi-input-text', 'style': 'flex:1 1 220px;min-width:0', 'placeholder': ph || '' });
+			el.value = value || '';
+			el.addEventListener('change', function () { oninput(el.value.trim()); });
+			return el;
+		}
+
+		function textArea(value, ph, oninput) {
+			var el = E('textarea', { 'class': 'cbi-input-text', 'rows': '4', 'style': 'flex:1 1 260px;min-width:0', 'placeholder': ph || '' });
+			el.value = value || '';
+			el.addEventListener('change', function () { oninput(el.value); });
+			return el;
+		}
+
+		function select(values, cur, onchange) {
+			var el = E('select', { 'class': 'cbi-input-select' });
+			var hit = false;
+			values.forEach(function (v) {
+				if (String(v[0]) === String(cur)) hit = true;
+				el.appendChild(E('option', { 'value': v[0] }, v[1]));
+			});
+			if (!hit && cur !== undefined && cur !== '') el.appendChild(E('option', { 'value': cur }, cur));
+			el.value = cur === undefined ? '' : cur;
+			el.addEventListener('change', function () { onchange(el.value); });
+			return el;
+		}
+
+		function check(on, onchange) {
+			var el = E('input', { 'type': 'checkbox' });
+			el.checked = !!on;
+			el.addEventListener('change', function () { onchange(el.checked); });
+			return E('label', { 'class': 'zm-pkx-chk', 'style': 'display:inline-flex;align-items:center;gap:8px' }, [ el, E('span', {}, on ? 'да' : 'нет') ]);
+		}
+
+		function multi(values, cur, onchange) {
+			var box = E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px 14px' });
+			var tail = E('div', { 'style': 'flex:1 1 160px;min-width:0' }, [
+				E('input', { 'class': 'cbi-input-text', 'placeholder': 'своё значение', 'style': 'width:100%' })
+			]);
+			var input = tail.firstChild;
+			input.addEventListener('keydown', function (ev) {
+				if (ev.key !== 'Enter') return;
+				ev.preventDefault();
+				var v = input.value.trim();
+				if (!v) return;
+				var next = cur.slice();
+				if (next.indexOf(v) < 0) next.push(v);
+				onchange(next);
+			});
+			values.forEach(function (v) {
+				var id = String(v[0]);
+				var box2 = E('input', { 'type': 'checkbox' });
+				box2.checked = cur.indexOf(id) >= 0;
+				box2.addEventListener('change', function () {
+					var next = cur.filter(function (x) { return x !== id; });
+					if (box2.checked) next.push(id);
+					onchange(next);
+				});
+				box.appendChild(E('label', { 'style': 'display:inline-flex;align-items:center;gap:6px' }, [ box2, E('span', {}, v[1]) ]));
+			});
+			box.appendChild(tail);
+			return box;
+		}
+
+		/* ---------- вкладка: серверы ---------- */
+
+		function srvTitle(name) {
+			var s = secObj(name);
+			var t = one(s.opts.label) || one(s.opts.url) || one(s.opts.interface) || name;
+			return t;
+		}
+
+		function drawSrv(card) {
+			card.innerHTML = '';
+			card.appendChild(E('h3', {}, 'Серверы'));
+			card.appendChild(E('p', { 'class': 'zm-hint' },
+				'Подписки, ссылки серверов и интерфейсы. Правила берут серверы отсюда. Порядок строк ничего не меняет, кроме порядка в списках.'));
+
+			var list = sectionsOf('source');
+			if (editing && editing.kind === 'srv') return drawSrvEditor(card, editing.name);
+
+			if (!list.length) {
+				card.appendChild(E('p', { 'class': 'zm-hint' }, 'Источников пока нет: добавьте подписку или ссылки.'));
+			}
+			list.forEach(function (name) {
+				var s = secObj(name);
+				var kind = one(s.opts.type) || 'subscription';
+				var kindLabel = (SRC_TYPES.filter(function (t) { return t[0] === kind; })[0] || [ '', kind ])[1];
+				var sub = kind === 'subscription' ? txt(s.opts.url)
+					: kind === 'interface' ? txt(s.opts.interface)
+					: kind === 'links' ? lines(s.opts.link).length + ' ссылок' : 'JSON';
+				card.appendChild(E('div', { 'class': 'zm-row', 'style': 'align-items:flex-start' }, [
+					E('span', { 'class': 'zm-label', 'style': 'min-width:0;overflow-wrap:anywhere' }, [
+						E('b', {}, srvTitle(name)), E('br'),
+						E('span', { 'class': 'zm-hint' }, kindLabel + (sub ? ' · ' + sub : ''))
+					]),
+					E('div', { 'class': 'zm-actions', 'style': 'margin:0' }, [
+						button('Изменить', '', function () { editing = { kind: 'srv', name: name }; drawAll(); }),
+						button('Удалить', 'cbi-button-negative', function () {
+							zm.ask('Удалить источник «' + name + '»? Правила, которые на него ссылаются, останутся без серверов.').then(function (yes) {
+								if (!yes) return;
+								delSec[name] = true;
+								delete addSec[name];
+								draft = {};
+								markDirty(); drawAll();
+							});
+						})
+					])
+				]));
+			});
+
+			card.appendChild(E('div', { 'class': 'zm-actions' }, [
+				button('Добавить источник', 'cbi-button-positive', function () {
+					var name = freeName('src');
+					addSec[name] = 'source';
+					draft[name + '.type'] = { v: [ 'subscription' ] };
+					editing = { kind: 'srv', name: name };
+					markDirty(); drawAll();
+				}),
+				button('Обновить подписки', '', function () { runCmd('subscription_update', 'Обновление подписок'); }),
+				button('Обновить списки', '', function () { runCmd('list_update', 'Обновление списков'); })
+			]));
+		}
+
+		function freeName(prefix) {
+			var n = 1;
+			while (cfg.map[prefix + n] || addSec[prefix + n]) n++;
+			return prefix + n;
+		}
+
+		function drawSrvEditor(card, name) {
+			var s = secObj(name);
+			var kind = one(s.opts.type) || 'subscription';
+
+			card.appendChild(E('h3', {}, 'Источник ' + name));
+			card.appendChild(row('Тип', select(SRC_TYPES, kind, function (v) { put(name, 'type', v); drawAll(); })));
+			card.appendChild(row('Название', textInput(one(s.opts.label), 'как показывать в списках', function (v) { put(name, 'label', v); })));
+
+			if (kind === 'subscription') {
+				card.appendChild(row('Ссылка подписки', textInput(one(s.opts.url), 'https://…', function (v) { put(name, 'url', v); })));
+				card.appendChild(row('Обновлять', select([ [ '1h', '1 час' ], [ '6h', '6 часов' ], [ '12h', '12 часов' ], [ '1d', 'Сутки' ], [ '3d', '3 дня' ], [ '7d', 'Неделя' ] ], one(s.opts.update_interval) || '1d', function (v) { put(name, 'update_interval', v); })));
+				card.appendChild(row('Представляться как', select([ [ '', 'Как есть' ], [ 'podkop', 'podkop' ], [ 'happ', 'Happ' ], [ 'incy', 'Incy' ], [ 'sing-box', 'sing-box' ], [ 'custom', 'Свой User-Agent' ] ], one(s.opts.user_agent_preset), function (v) { put(name, 'user_agent_preset', v); })));
+				card.appendChild(row('User-Agent', textInput(one(s.opts.user_agent), 'свой, если выбран он', function (v) { put(name, 'user_agent', v); })));
+				card.appendChild(row('Лишние заголовки', textArea(lines(s.opts.header).join('\n'), 'по одному «Имя: значение» в строке', function (v) { putLines(name, 'header', v); })));
+				card.appendChild(row('Не использовать для загрузки списков', check(one(s.opts.skip_downloads) === '1', function (on) { put(name, 'skip_downloads', on ? '1' : '0'); drawAll(); })));
+			} else if (kind === 'links') {
+				card.appendChild(row('Ссылки серверов', textArea(lines(s.opts.link).join('\n'), 'vless://…, ss://…, trojan://… по одной в строке', function (v) { putLines(name, 'link', v); })));
+			} else if (kind === 'json') {
+				card.appendChild(row('Конфигурация outbound', textArea(one(s.opts.outbound_json), 'JSON одного outbound', function (v) { put(name, 'outbound_json', v); })));
+			} else {
+				card.appendChild(row('Интерфейс', textInput(one(s.opts.interface), 'wg0', function (v) { put(name, 'interface', v); })));
+				card.appendChild(row('Routing mark', textInput(one(s.opts.routing_mark), 'например 0x1', function (v) { put(name, 'routing_mark', v); })));
+			}
+
+			card.appendChild(row('Разрезать TLS hello', check(one(s.opts.hello_cut) === '1', function (on) { put(name, 'hello_cut', on ? '1' : '0'); drawAll(); })));
+			card.appendChild(row('UDP over TCP', check(one(s.opts.udp_over_tcp) === '1', function (on) { put(name, 'udp_over_tcp', on ? '1' : '0'); drawAll(); })));
+
+			card.appendChild(row('Свой DNS для домена', check(one(s.opts.domain_resolver_enabled) === '1', function (on) { put(name, 'domain_resolver_enabled', on ? '1' : '0'); drawAll(); })));
+			if (one(s.opts.domain_resolver_enabled) === '1') {
+				card.appendChild(row('Протокол', select([ [ 'doh', 'DoH' ], [ 'dot', 'DoT' ], [ 'udp', 'UDP' ] ], one(s.opts.domain_resolver_dns_type), function (v) { put(name, 'domain_resolver_dns_type', v); })));
+				card.appendChild(row('Адрес', textInput(one(s.opts.domain_resolver_dns_server), '', function (v) { put(name, 'domain_resolver_dns_server', v); })));
+			}
+
+			card.appendChild(E('div', { 'class': 'zm-actions' }, [
+				button('Готово', 'cbi-button-positive', function () { editing = null; drawAll(); }),
+				button('Проверить подписку', '', function () { cli('subscription_status', 'Состояние подписок'); }),
+				logEl
+			]));
+		}
+
+		/* ---------- вкладка: правила ---------- */
+
+		function membersOf(rule) {
+			return sectionsOf('member').filter(function (n) { return one(secObj(n).opts.section) === rule; });
+		}
+
+		function drawRules(card) {
+			card.innerHTML = '';
+			card.appendChild(E('h3', {}, 'Правила'));
+			card.appendChild(E('p', { 'class': 'zm-hint' },
+				'Какие сайты идут через какие серверы. Если сайт попал в несколько правил, работает верхнее. Переключатель в списке включает правило целиком.'));
+
+			if (editing && editing.kind === 'rule') return drawRuleEditor(card, editing.name);
+
+			var list = sectionsOf('section');
+			if (!list.length) card.appendChild(E('p', { 'class': 'zm-hint' }, 'Правил пока нет: добавьте первое.'));
+
+			list.forEach(function (name) {
+				var s = secObj(name);
+				var on = one(s.opts.enabled) !== '0';
+				var ls = lines(s.opts.community_lists);
+				var mem = membersOf(name).length;
+				card.appendChild(E('div', { 'class': 'zm-row', 'style': 'align-items:flex-start' }, [
+					E('span', { 'class': 'zm-label', 'style': 'min-width:0;overflow-wrap:anywhere' }, [
+						E('b', {}, one(s.opts.label) || name), E('br'),
+						E('span', { 'class': 'zm-hint' },
+							(ls.length ? ls.join(', ') : 'без списков') + ' · серверов: ' + mem)
+					]),
+					E('div', { 'class': 'zm-actions', 'style': 'margin:0' }, [
+						check(on, function (v) { put(name, 'enabled', v ? '1' : '0'); drawAll(); }),
+						button('Изменить', '', function () { editing = { kind: 'rule', name: name }; drawAll(); }),
+						button('Удалить', 'cbi-button-negative', function () {
+							zm.ask('Удалить правило «' + (one(s.opts.label) || name) + '»?').then(function (yes) {
+								if (!yes) return;
+								membersOf(name).forEach(function (m) { delSec[m] = true; });
+								delSec[name] = true;
+								delete addSec[name];
+								draft = {};
+								markDirty(); drawAll();
+							});
+						})
+					])
+				]));
+			});
+
+			card.appendChild(E('div', { 'class': 'zm-actions' }, [
+				button('Добавить правило', 'cbi-button-positive', function () {
+					var name = freeName('rule');
+					addSec[name] = 'section';
+					draft[name + '.enabled'] = { v: [ '1' ] };
+					draft[name + '.label'] = { v: [ 'Правило ' + name.replace('rule', '') ] };
+					editing = { kind: 'rule', name: name };
+					markDirty(); drawAll();
+				})
+			]));
+		}
+
+		function drawRuleEditor(card, name) {
+			var s = secObj(name);
+			var cur = lines(s.opts.community_lists);
+			var srcs = sectionsOf('source').map(function (n) { return [ n, srvTitle(n) ]; });
+
+			card.appendChild(E('h3', {}, 'Правило ' + (one(s.opts.label) || name)));
+			card.appendChild(row('Название', textInput(one(s.opts.label), 'как показывать в списке', function (v) { put(name, 'label', v); })));
+			card.appendChild(row('Включено', check(one(s.opts.enabled) !== '0', function (on) { put(name, 'enabled', on ? '1' : '0'); drawAll(); })));
+
+			card.appendChild(row('Списки сообществ', multi(lists, cur, function (v) { put(name, 'community_lists', v); drawAll(); }),
+				'Готовые списки сайтов. «Россия внутри» не сочетается с остальными: она уже включает их.'));
+
+			var dt = one(s.opts.user_domain_list_type) || 'disabled';
+			card.appendChild(row('Свои домены', select([ [ 'disabled', 'Не заданы' ], [ 'dynamic', 'Списком' ], [ 'text', 'Текстом' ] ], dt, function (v) { put(name, 'user_domain_list_type', v === 'disabled' ? '' : v); drawAll(); })));
+			if (dt === 'dynamic') card.appendChild(row('Домены', textArea(lines(s.opts.user_domains).join('\n'), 'example.com — по одному в строке', function (v) { putLines(name, 'user_domains', v); })));
+			if (dt === 'text') card.appendChild(row('Домены текстом', textArea(one(s.opts.user_domains_text), 'список как есть', function (v) { put(name, 'user_domains_text', v); })));
+
+			var stt = one(s.opts.user_subnet_list_type) || 'disabled';
+			card.appendChild(row('Свои подсети', select([ [ 'disabled', 'Не заданы' ], [ 'dynamic', 'Списком' ], [ 'text', 'Текстом' ] ], stt, function (v) { put(name, 'user_subnet_list_type', v === 'disabled' ? '' : v); drawAll(); })));
+			if (stt === 'dynamic') card.appendChild(row('Подсети', textArea(lines(s.opts.user_subnets).join('\n'), '10.0.0.0/8 — по одной в строке', function (v) { putLines(name, 'user_subnets', v); })));
+			if (stt === 'text') card.appendChild(row('Подсети текстом', textArea(one(s.opts.user_subnets_text), '', function (v) { put(name, 'user_subnets_text', v); })));
+
+			card.appendChild(row('Только для устройств', textArea(lines(s.opts.only_devices).join('\n'), 'IP или MAC — по одному в строке', function (v) { putLines(name, 'only_devices', v); })));
+			card.appendChild(row('Целиком через Podkop', textArea(lines(s.opts.fully_routed_ips).join('\n'), 'IP устройств, весь трафик которых идёт через Podkop', function (v) { putLines(name, 'fully_routed_ips', v); })));
+
+			card.appendChild(E('h3', { 'style': 'margin-top:18px' }, 'Строки правила'));
+			card.appendChild(E('p', { 'class': 'zm-hint' }, 'Строка — источник и роль: серверы правила и запасные, если основные не отвечают.'));
+
+			membersOf(name).forEach(function (m) {
+				var prot = lines(secObj(m).opts.protocols);
+				card.appendChild(E('div', { 'class': 'zm-row', 'style': 'align-items:flex-start' }, [
+					E('span', { 'class': 'zm-label' }, 'Строка'),
+					E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px;flex:1 1 260px;min-width:0' }, [
+						select(srcs.length ? srcs : [ [ '', 'нет источников' ] ], one(secObj(m).opts.source), function (v) { put(m, 'source', v); drawAll(); }),
+						select(ROLES, one(secObj(m).opts.role) || 'server', function (v) { put(m, 'role', v); drawAll(); }),
+						multi(PROTOCOLS, prot, function (v) { put(m, 'protocols', v); drawAll(); }),
+						button('Убрать', 'cbi-button-negative', function () {
+							delSec[m] = true; delete addSec[m]; markDirty(); drawAll();
+						})
+					])
+				]));
+			});
+
+			card.appendChild(E('div', { 'class': 'zm-actions' }, [
+				button('Добавить строку', '', function () {
+					var m = freeName('row');
+					addSec[m] = 'member';
+					draft[m + '.section'] = { v: [ name ] };
+					draft[m + '.role'] = { v: [ 'server' ] };
+					if (srcs.length) draft[m + '.source'] = { v: [ srcs[0][0] ] };
+					markDirty(); drawAll();
+				}),
+				button('Готово', 'cbi-button-positive', function () { editing = null; drawAll(); })
+			]));
+		}
+
+		/* ---------- вкладка: настройки ---------- */
+
+		function depOk(dep) {
+			if (!dep) return true;
+			var cur = getOne('settings', dep[0]);
+			if (dep[1] === '1') return cur === '1' || cur === '';
+			return cur === dep[1];
+		}
+
+		function drawDns(card) {
+			card.appendChild(E('h3', {}, 'DNS-серверы'));
+			card.appendChild(E('p', { 'class': 'zm-hint' },
+				'Спрашивают в порядке списка или по скорости — как выбрано ниже. Порядок строк здесь и есть порядок опроса.'));
+
+			sectionsOf('dns_server').forEach(function (name) {
+				var s = secObj(name);
+				var type = one(s.opts.type) || 'doh';
+				card.appendChild(E('div', { 'class': 'zm-row' }, [
+					E('span', { 'class': 'zm-label' }, 'Сервер'),
+					E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px;flex:1 1 260px;min-width:0' }, [
+						select([ [ 'doh', 'DoH' ], [ 'dot', 'DoT' ], [ 'udp', 'UDP' ], [ 'provider', 'DNS провайдера' ] ], type, function (v) { put(name, 'type', v); drawAll(); }),
+						type === 'provider' ? E('span', { 'class': 'zm-hint' }, 'адрес берётся у провайдера')
+							: textInput(one(s.opts.server), '1.1.1.1 или https://…', function (v) { put(name, 'server', v); }),
+						button('Убрать', 'cbi-button-negative', function () {
+							delSec[name] = true; delete addSec[name]; markDirty(); drawAll();
+						})
+					])
+				]));
+			});
+
+			card.appendChild(E('div', { 'class': 'zm-actions' }, [
+				button('Добавить DNS-сервер', '', function () {
+					var n = 1;
+					while (cfg.map['dns' + n] || addSec['dns' + n]) n++;
+					addSec['dns' + n] = 'dns_server';
+					draft['dns' + n + '.type'] = { v: [ 'doh' ] };
+					markDirty(); drawAll();
+				})
+			]));
+		}
+
+		function drawSettings(card) {
+			card.innerHTML = '';
+			card.appendChild(E('h3', {}, 'Настройки'));
+			drawDns(card);
+
+			SETTINGS.forEach(function (f) {
+				var name = f[0], label = f[1], kind = f[2], vals = f[3], hint = f[4], dep = f[5];
+				if (!depOk(dep)) return;
+				var cur = get('settings', name);
+
+				if (kind === 'flag') {
+					card.appendChild(row(label, check(one(cur) === '1', function (on) { put('settings', name, on ? '1' : '0'); drawAll(); }), hint));
+					return;
+				}
+				if (kind === 'select') {
+					var v = one(cur);
+					if (v === '' && vals && vals.length && vals[0][0] === '') v = '';
+					card.appendChild(row(label, select(vals, v || (vals && vals[0] ? vals[0][0] : ''), function (nv) { put('settings', name, nv); drawAll(); }), hint));
+					return;
+				}
+				if (kind === 'list') {
+					card.appendChild(row(label, textArea(lines(cur).join('\n'), 'по одному значению в строке', function (nv) { putLines('settings', name, nv); }), hint));
+					return;
+				}
+				card.appendChild(row(label, textInput(one(cur), '', function (nv) { put('settings', name, nv); }), hint));
+			});
+
+			card.appendChild(E('div', { 'class': 'zm-actions' }, [ logEl ]));
+		}
+
+		/* ---------- вкладка: диагностика ---------- */
+
+		function drawDiag(card) {
+			card.innerHTML = '';
+			card.appendChild(E('h3', {}, 'Диагностика'));
+			card.appendChild(E('p', { 'class': 'zm-hint' },
+				'Проверки зовут сам podkop: он и отвечает, что не так. Вывод — в журнале ниже.'));
+
+			var pairs = [
+				[ 'global_check', 'Проверить всё' ],
+				[ 'check_dns_available', 'Проверить DNS' ],
+				[ 'check_sing_box', 'Проверить sing-box' ],
+				[ 'check_nft', 'Проверить firewall' ],
+				[ 'check_fakeip', 'Проверить FakeIP' ],
+				[ 'list_status', 'Состояние списков' ],
+				[ 'subscription_status', 'Состояние подписок' ],
+				[ 'show_config', 'Показать настройки' ],
+				[ 'show_version', 'Версия' ]
+			];
+			var acts = E('div', { 'class': 'zm-actions' });
+			pairs.forEach(function (p) {
+				acts.appendChild(button(p[1], '', function () { cli(p[0], p[1]); }));
+			});
+			card.appendChild(acts);
+			card.appendChild(logEl);
+		}
+
+		/* ---------- вкладка: дашборд ---------- */
+
+		function drawDash(card) {
+			card.innerHTML = '';
 			var inst = !!(st && st.installed === true);
 			var run = !!(st && st.running === true);
-			var badgeText = !st ? 'нет ответа' : run ? 'работает' : inst ? 'остановлен' : 'не установлен';
-
-			mainCard.appendChild(E('h3', {}, [ 'Podkop Exp ', zm.badge(run, 'работает', badgeText) ]));
+			card.appendChild(E('h3', {}, [ 'Podkop ',
+				zm.badge(run, 'работает', inst ? 'остановлен' : 'не установлен') ]));
 
 			if (!st) {
-				mainCard.appendChild(E('p', { 'class': 'zm-hint' },
-					'Роутер не ответил на запрос состояния. Это не значит, что Podkop Exp не установлен — попробуйте ещё раз.'));
-				mainCard.appendChild(E('div', { 'class': 'zm-actions' }, [
-					btn('Спросить снова', 'cbi-button-positive', function () { refresh(); })
-				]));
+				card.appendChild(E('p', { 'class': 'zm-hint' }, 'Роутер не ответил. Проверьте связь и обновите страницу.'));
 				return;
 			}
 
-			if (inst) {
-				var vt = st.version || '—';
-				if (latest && st.version && latest !== st.version) vt += ' · есть ' + latest;
-				var rows = [
-					row('Версия', E('span', {}, vt)),
-					row('Движок', E('span', {}, engineLabel(st.engine))),
-					row('Автозапуск', E('span', {}, String(st.autostart) === '1' ? 'включён' : 'выключен')),
-					row('Секций', E('span', {}, String(st.rules_total || 0))),
-					row('Подписка', E('span', { 'style': 'min-width:0;overflow-wrap:anywhere' },
-						st.sub ? shortUrl(st.sub) : 'не задана'))
-				];
-				mainCard.appendChild(E('div', { 'class': 'zm-fs2-form' }, rows));
-			} else {
-				mainCard.appendChild(E('div', { 'class': 'zm-fs2-form' }, [
-					row('Пакеты', E('span', {}, st.pm === 'apk' ? 'apk' : 'opkg')),
-					row('Свободно на флеше', E('span', {}, st.free_kb ? Math.round(st.free_kb / 1024) + ' МБ' : '—')),
-					row('Свободно памяти', E('span', {}, st.ram_mb ? st.ram_mb + ' МБ' : '—'))
-				]));
-				mainCard.appendChild(E('p', { 'class': 'zm-hint' },
-					'Установка ставит podkop-exp и его зависимости из релиза, настраивать ничего не нужно: настройки — на странице Podkop.'));
+			var rows = [];
+			rows.push(row('Версия', E('span', {}, st.version || '—')));
+			rows.push(row('Движок', E('span', {}, st.engine === 'embedded' ? 'встроен в podkop-exp'
+				: st.engine === 'full' ? 'отдельный podkop-engine, полный'
+				: st.engine === 'base' ? 'отдельный podkop-engine' : '—')));
+			rows.push(row('Автозапуск', E('span', {}, String(st.autostart) === '1' ? 'включён' : 'выключен')));
+			rows.push(row('Секций правил', E('span', {}, String(st.rules_total || 0))));
+			card.appendChild(E('div', { 'class': 'zm-fs2-form' }, rows));
+
+			if (latest && st.version && latest !== st.version) {
+				rows.push(row('В релизе', E('span', {}, latest)));
 			}
-
-			var warns = [];
-			if (st.conflict) warns.push('Рядом стоят несовместимые пакеты: ' + st.conflict + '.');
-			if (inst && run) warns.push('Podkop забирает DNS и часть трафика. Если рядом работает Forkozz или Steer, обход пойдёт дважды — держите включённым что-то одно.');
-			if (inst && !st.sub) warns.push('Подписка не задана — откройте Podkop в LuCI и вставьте ссылку провайдера.');
-			warns.forEach(function (w) {
-				mainCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'color:#cf222e' }, w));
-			});
-		}
-
-		function drawCtl() {
-			ctlCard.innerHTML = '';
-			var inst = !!(st && st.installed === true);
-
-			ctlCard.appendChild(E('h3', {}, 'Управление'));
-
-			if (havePage()) {
-				ctlCard.appendChild(E('div', { 'class': 'zm-actions' }, [
-					E('a', {
-						'class': 'cbi-button cbi-button-positive',
-						'href': luciHref(),
-						'target': '_blank',
-						'rel': 'noopener'
-					}, 'Открыть Podkop в LuCI')
-				]));
-				ctlCard.appendChild(E('p', { 'class': 'zm-hint' },
-					'Серверы, подписка, правила, службы и DNS настраиваются только там — в одном месте, как в самом Podkop. Здесь панель их не повторяет.'));
-				ctlCard.appendChild(E('div', { 'class': 'zm-fs2-form' }, [
-					row('Адрес', E('div', { 'style': 'display:flex;gap:8px;align-items:center;min-width:0;flex-wrap:wrap' }, [
-						E('code', { 'style': 'overflow-wrap:anywhere' }, luciHref()),
-						E('button', {
-							'type': 'button',
-							'class': 'cbi-button',
-							'click': function () { zm.copyText(luciHref(), 'Адрес скопирован'); }
-						}, 'Скопировать')
-					]))
-				]));
-			} else {
-				ctlCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'color:#cf222e' },
-					'Установленный podkop без LuCI-страницы — управлять им нечем. Установите Podkop Exp заново: его LuCI-приложение ставится вместе с пакетом.'));
-			}
-
-			if (inst) {
-				ctlCard.appendChild(E('div', { 'class': 'zm-actions' }, [
-					btn('Перезапустить', '', function () { doService('restart'); }),
-					st.running ? btn('Остановить', '', function () { doService('stop'); })
-						: btn('Запустить', 'cbi-button-positive', function () { doService('start'); })
-				]));
-			}
-
-			ctlCard.appendChild(E('h3', { 'style': 'margin-top:18px' }, inst ? 'Переустановка и удаление' : 'Установка'));
+			card.appendChild(E('div', { 'class': 'zm-fs2-form' }, rows));
 
 			var acts = E('div', { 'class': 'zm-actions' });
-			if (!st) {
-				// Что стоит на роутере — неизвестно: ставить поверх рабочего podkop нельзя.
-				acts.appendChild(btn('Повторить запрос', 'cbi-button-positive', function () { refresh(); }));
-			} else if (!inst) {
-				acts.appendChild(btn('Установить Podkop Exp', 'cbi-button-positive', function () { doAction('install'); }));
-			} else {
-				if (latest && st.version && latest !== st.version) {
-					acts.appendChild(btn('Обновить до ' + latest, 'cbi-button-positive', function () { doAction('update'); }));
-				}
-				acts.appendChild(btn('Переустановить', '', function () { doAction('reinstall'); }));
-				acts.appendChild(btn('Удалить', 'cbi-button-negative', function () {
-					zm.ask('Удалить Podkop Exp с роутера? Настройки и копии будут снесены — вернуть можно только повторной установкой.').then(function (yes) {
-						if (yes) doAction('remove');
-					});
-				}));
-				acts.appendChild(btn('Обновить сведения', '', function () { refresh(); }));
-			}
-			ctlCard.appendChild(acts);
+			acts.appendChild(button('Перезапустить', '', function () { runCmd('restart', 'Перезапуск'); }));
+			acts.appendChild(button(st && st.running ? 'Остановить' : 'Запустить',
+				st && st.running ? '' : 'cbi-button-positive',
+				function () { runCmd(st && st.running ? 'stop' : 'start', st && st.running ? 'Остановка' : 'Запуск'); }));
+			acts.appendChild(button('Обновить сведения', '', function () { reload(); }));
+			card.appendChild(acts);
 
-			if (!st) {
-				ctlCard.appendChild(E('p', { 'class': 'zm-hint' },
-					'Пока роутер не ответил, панель не предлагает ни установку, ни удаление: нажимать их вслепую опасно.'));
-			} else if (!inst) {
-				ctlCard.appendChild(E('p', { 'class': 'zm-hint' },
-					'После установки подписка не настроена: откройте Podkop в LuCI и вставьте ссылку провайдера.'));
+			card.appendChild(E('h3', { 'style': 'margin-top:18px' }, 'Пакет'));
+			var pk = E('div', { 'class': 'zm-actions' });
+			if (latest && st.version && latest !== st.version) {
+				pk.appendChild(button('Обновить до ' + latest, 'cbi-button-positive', function () { install('update', 'Обновление Podkop Exp'); }));
 			}
-			ctlCard.appendChild(logEl);
+			pk.appendChild(button('Переустановить', '', function () { install('reinstall', 'Переустановка Podkop Exp'); }));
+			pk.appendChild(button('Удалить', 'cbi-button-negative', function () {
+				zm.ask('Удалить Podkop Exp? Настройки и копии будут снесены.').then(function (yes) {
+					if (yes) install('remove', 'Удаление Podkop Exp');
+				});
+			}));
+			card.appendChild(pk);
+			card.appendChild(logEl);
+		}
+
+		/* ---------- каркас ---------- */
+
+		function drawBar() {
+			barEl.innerHTML = '';
+			var n = dirtyCount();
+			barEl.appendChild(E('span', { 'class': 'zm-hint', 'style': 'margin:0 10px 0 0' },
+				n ? 'Не сохранено изменений: ' + n : 'Изменений нет'));
+			barEl.appendChild(button('Сохранить', 'cbi-button-positive', function () { save(false); }, !n));
+			barEl.appendChild(button('Сохранить и применить', '', function () { save(true); }));
+			barEl.appendChild(button('Отменить', '', function () {
+				draft = {}; addSec = {}; delSec = {}; editing = null; markDirty(); drawAll();
+			}, !n));
+		}
+
+		function drawTabs() {
+			var bar = E('div', { 'class': 'zm-actions zm-tabgrp' });
+			TABS.forEach(function (t) {
+				bar.appendChild(E('button', {
+					'class': 'cbi-button ' + (tab === t.id ? 'cbi-button-positive' : ''),
+					'click': function (ev) { ev.preventDefault(); tab = t.id; editing = null; drawAll(); }
+				}, t.label));
+			});
+			return bar;
 		}
 
 		function drawAll() {
-			drawMain();
-			drawCtl();
-			noteEl.style.display = note.text && note.kind !== 'info' ? '' : 'none';
+			body.innerHTML = '';
+			body.appendChild(drawTabs());
+			drawBar();
+
+			var card = E('div', { 'class': 'zm-card' });
+			if (!st || st.installed !== true) {
+				card.appendChild(E('h3', {}, 'Podkop не установлен'));
+				card.appendChild(E('p', { 'class': 'zm-hint' },
+					'Настройки появятся, как только встанет пакет: страница показывает файл /etc/config/podkop, а его создаёт сам podkop.'));
+				card.appendChild(E('div', { 'class': 'zm-actions' }, [
+					button('Установить Podkop Exp', 'cbi-button-positive', function () { install('install', 'Установка Podkop Exp'); }),
+					button('Повторить запрос', '', function () { reload(); })
+				]));
+				card.appendChild(logEl);
+				body.appendChild(card);
+				return;
+			}
+
+			var target = card;
+			if (tab === 'srv') drawSrv(target);
+			else if (tab === 'rules') drawRules(target);
+			else if (tab === 'set') drawSettings(target);
+			else if (tab === 'diag') drawDiag(target);
+			else drawDash(target);
+			body.appendChild(card);
+		}
+
+		function install(action, label) {
+			if (busy) return;
+			busy = true; drawAll();
+			zm.renderLog(logEl, '==> ' + label + '\n   → Ждём роутер');
+			zm.podkopExpAction(action).then(function (r) {
+				if (!r || r.error || r.ok === false) {
+					busy = false;
+					zm.renderLog(logEl, '==> ' + label + '\n==> ОШИБКА: ' + ((r && (r.error || r.message)) || 'роутер не ответил'));
+					drawAll(); return;
+				}
+				if (!r.job) { busy = false; reload(); return; }
+				zm.pollJob(r.job, logEl, function (ok) {
+					busy = false;
+					say(label + (ok ? ' — готово' : ' — не вышло, причина в журнале'), ok ? 'info' : 'warning');
+					reload();
+				});
+			}).catch(function (e) {
+				busy = false;
+				zm.renderLog(logEl, '==> ' + label + '\n==> ОШИБКА: ' + (e && e.message ? e.message : e));
+				drawAll();
+			});
 		}
 
 		wrap.appendChild(noteEl);
-		wrap.appendChild(mainCard);
-		wrap.appendChild(ctlCard);
-		drawNote();
+		wrap.appendChild(barEl);
+		wrap.appendChild(body);
 		drawAll();
-
-		// Первый ответ мог не дойти: спрашиваем ещё раз молча, один раз.
-		if (!st) {
-			setTimeout(function () {
-				if (st) return;
-				zm.podkopExpStatus().then(function (r) {
-					if (r && typeof r === 'object' && r.installed !== undefined) { st = r; drawAll(); }
-				}).catch(function () {});
-			}, 1500);
-		}
 
 		return wrap;
 	}
@@ -81873,7 +82632,7 @@ var ROUTES = [
 	{ id: 'zapret2', title: 'Zapret2', sub: 'Установка и управление', icon: 'bolt', group: 'Обход блокировок', dot: 'zapret2' },
 	{ id: 'steer', title: 'Steer', sub: 'Сервисы через WARP или VPN', icon: 'route', group: 'Обход блокировок', dot: 'steer' },
 	{ id: 'forkozz', title: 'Forkozz', sub: 'Сервисы через ваш VPN-сервер', icon: 'fork', group: 'Обход блокировок', dot: 'forkop' },
-	{ id: 'podkopex', title: 'Podkop Exp', sub: 'Установка и удаление; настройки — на странице Podkop в LuCI', icon: 'layers', group: 'Обход блокировок' },
+	{ id: 'podkopex', title: 'Podkop Exp', sub: 'Серверы, правила, DNS и установка podkop-exp', icon: 'layers', group: 'Обход блокировок' },
 	{ id: 'bytetube', title: 'ByeTube', sub: 'YouTube через ByeDPI', icon: 'play', group: 'Обход блокировок', dot: 'bytetube' },
 	{ id: 'tgproxy', title: 'TG WS Proxy', sub: 'Прокси для Telegram', icon: 'send', group: 'Обход блокировок', dot: 'tg' },
 	{ id: 'mixomo', title: 'Mixomo', sub: 'Mihomo, MagiTrickle и WARP', icon: 'layers', group: 'Обход блокировок', dot: 'mixomo' },
