@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.116
+# Version: 5.117
 ZM_VERSION_EOF
 set -e
 
@@ -10011,6 +10011,10 @@ case "$cmd" in
 	job_status)               job_status "$1" ;;
 	log_tail)                  log_tail "$1" ;;
 	_zmj_send)                 _zmj_send "$@" ;;
+	# без этой строки всё, что плагин запускает через _zmj_spawn (список стратегий
+	# Flowseal, разбор .bat, проверка, пользовательский список, сброс конфига),
+	# упиралось в «неизвестная команда» — панель показывала пустой список.
+	_zmj_spawn)                _zmj_spawn "$@" ;;
 	zapret_action)              zapret_action "$1" ;;
 	zapret2_action)              zapret2_action "$1" ;;
 	z2_conf_get)                                    z2_conf_get ;;
@@ -49040,7 +49044,12 @@ var UBUS_TEXT = { 1: 'неверная команда', 2: 'неверный п�
 
 var MULTI_RX = /^(status|system_info|health|versions|zm_update_status|lan_ip|bytetube_installed|[a-z0-9_]+_status|[a-z0-9_]+_get|strategy_list_[a-z0-9_]+|mixomo_proxies)$/;
 var MULTI_ARG = /^[A-Za-z0-9_.:@-]{1,64}$/;
-var MULTI_NO = { system_info: 1, job_status: 1, log_tail: 1 };
+// Методы ниже отвечают меткой _zmjob (см. _zmj_spawn/_zmj_send в backend.sh).
+// В пакетном вызове multi они выполнялись бы синхронно и держали весь ответ,
+// поэтому зовём их поодиночке — панель сама дождётся задачи опросом.
+var MULTI_NO = { system_info: 1, job_status: 1, log_tail: 1,
+	z2_conf_set: 1, z2_conf_restore: 1, z2_strat_set: 1, z2_strat_block_set: 1, z2_blob_set: 1,
+	fs2_list: 1, fs2_preview: 1, fs2_check: 1, fs2_ulist: 1, fs2_default: 1, ws_toggle: 1 };
 var _mq = null, _multiOff = false, _multiFails = 0, _callMulti = null, _inflight = {};
 // Методы, которые на роутере работают дольше, чем rpcd ждёт ответ (см. _zmj_spawn
 // в backend.sh), отвечают сразу меткой _zmjob — делаем вид, что ответ обычный.
