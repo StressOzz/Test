@@ -678,6 +678,37 @@ log_tail() {
 	printf '{"lines":"%s"}\n' "$(esc_ml "$(tail -n 300 "$log" | grep -v '^__DONE__')")"
 }
 
+# --- Долгие операции, которые запускаются из панели --------------------------
+# rpcd ждёт ответ на каждый вызов ограниченное время. Если операция длиннее
+# (загрузка с GitHub, полная пересборка конфига, перезапуск Zapret2 с проверкой
+# подъёма), панель получает пустой ответ и показывает
+# «ubus zapret-manager.<метод>: нет данных», хотя работа на роутере идёт дальше.
+# Поэтому такие методы не работают внутри вызова, а запускают фоновую задачу и
+# отдают её имя с меткой _zmjob. Итог панель забирает опросом job_status +
+# log_tail: последняя JSON-строка журнала и есть ответ метода.
+_zmj_spawn() {
+	local name="$1" ar=false
+	[ -n "$1" ] || { echo '{"error":"не задано имя задачи"}'; return 1; }
+	shift
+	case "$name" in *[!A-Za-z0-9_.-]*) echo '{"error":"неверное имя задачи"}'; return 1 ;; esac
+	mkdir -p "$JOBS_DIR" 2>/dev/null
+	if command -v _job_running >/dev/null 2>&1 && _job_running "$name"; then ar=true; fi
+	# Вывод job_start нельзя забирать через $(...): фоновый потомок наследует
+	# канал ответа rpcd, и вызов будет ждать конца операции — ровно то, от чего
+	# мы уходим. Поэтому ответ job_start глушим и запускаем задачу напрямую.
+	job_start "$name" "$@" >/dev/null 2>&1
+	printf '{"_zmjob":"%s","started":true,"already_running":%s}\n' "$name" "$ar"
+}
+
+# то же, но текст приходит на stdin вызова (конфиг, блок, список блобов)
+_zmj_send() {
+	local name="$1" fn="$2"
+	[ -n "$name" ] && [ -n "$fn" ] || { echo '{"error":"не задана задача"}'; return 1; }
+	shift 2
+	_zm_in
+	_zmj_spawn "$name" "$fn" "$@" "${ZM_IN%.}"
+}
+
 _confz() {
 	if [ "$PKG" = "apk" ]; then echo "/etc/apk/repositories.d/distfeeds.list"
 	else echo "/etc/opkg/distfeeds.conf"; fi
@@ -1188,9 +1219,6 @@ _zpg_menu_filter() { _zmL system && _zpg_menu_filter "$@"; }
 _zpg_rebuild() { _zmL system && _zpg_rebuild "$@"; }
 do_zpg_restore() { _zmL system && do_zpg_restore "$@"; }
 zm_pages() { _zmL zapret && zm_pages "$@"; }
-podkoplite_status() { _zmL podkoplite && podkoplite_status; }
-podkoplite_action() { _zmL podkoplite && podkoplite_action "$@"; }
-podkoplite_config() { _zmL podkoplite && podkoplite_config; }
 zm_cleanup() { _zmL system && zm_cleanup "$@"; }
 gh_proxy() { _zmL system && gh_proxy "$@"; }
 webui() { _zmL system && webui "$@"; }
@@ -2570,23 +2598,78 @@ _zo_rkn_count() {
 	echo "${n:-0}"
 }
 
+# PID живых демонов Zapret2. Шаблон привязан к началу командной строки:
+# иначе под остановку попадали чужие процессы, у которых путь к /opt/zapret2
+# оказался в аргументах (curl -o /opt/zapret2/ipset/... при обновлении списков),
+# и панель считала Zapret2 работающим при скачивании.
+_z2_pids() {
+	local out
+	out="$(
+		{
+			pidof nfqws2 2>/dev/null | tr ' ' '\n'
+			pgrep -f '^/opt/zapret2/' 2>/dev/null
+			pgrep -f '^/[^ ]*/(sh|ash|bash|dash) /opt/zapret2/' 2>/dev/null
+			if ! command -v pgrep >/dev/null 2>&1; then
+				for _p in /proc/[0-9]*; do
+					_p="${_p#/proc/}"
+					case "$_p" in ''|*[!0-9]*) continue ;; esac
+					_c="$(tr '\0' ' ' 2>/dev/null < "/proc/$_p/cmdline")"
+					case "$_c" in
+						/opt/zapret2/*|*/nfqws2\ *|*/nfqws2) echo "$_p" ;;
+						*/sh\ /opt/zapret2/*) echo "$_p" ;;
+					esac
+				done
+			fi
+		} | awk 'NF && $1 ~ /^[0-9]+$/ && !seen[$1]++ { print $1 }'
+	)"
+	[ -n "$out" ] && printf '%s\n' "$out"
+	return 0
+}
+
+# Работает ли Zapret2. Считаем только по живым процессам: /etc/init.d/zapret2
+# status отвечает кодом 0 и тогда, когда procd помнит службу, но экземпляров у
+# неё нет («active with no instances» в rc.common), — из-за этого панель
+# показывала Zapret2 работающим уже после остановки, а кнопка «Остановить»
+# оставалась на месте.
 _z2_run() {
 	[ -f /etc/init.d/zapret2 ] || return 1
-	[ -x /etc/init.d/zapret2 ] && /etc/init.d/zapret2 status >/dev/null 2>&1 && return 0
-	if command -v ubus >/dev/null 2>&1; then
-		ubus call service list '{"name":"zapret2"}' 2>/dev/null | grep -q '"running":[[:space:]]*true' && return 0
-	fi
-	if command -v pgrep >/dev/null 2>&1; then
-		pgrep -f "/opt/zapret[2]/" >/dev/null 2>&1 && return 0
-		pgrep -x nfqws2 >/dev/null 2>&1 && return 0
-	else
-		local _p
-		for _p in /proc/[0-9]*/cmdline; do
-			tr '\0' ' ' < "$_p" 2>/dev/null | grep -qE '(/opt/zapret2/|(^|/)nfqws2( |$))' && return 0
-		done
-	fi
-	pidof nfqws2 >/dev/null 2>&1 && return 0
-	return 1
+	[ -n "$(_z2_pids)" ]
+}
+
+# Остановить Zapret2 и убедиться, что демоны и правила действительно ушли.
+# В upstream-скрипте stop_service() демонов не убивает — это делает procd
+# (procd_kill → ubus call service delete). Если службы у procd уже нет (запуск
+# мимо init, перезапуск procd, потерянная запись), stop() выходит с кодом 0,
+# не тронув никого: nfqws2 продолжает работать и трафик остаётся обойдённым.
+# Поэтому после штатной остановки добиваем сами — как в do_remove_zapret2.
+_z2_stop() {
+	local i p
+	[ -x /etc/init.d/zapret2 ] || return 0
+	_zm_run 45 /etc/init.d/zapret2 stop >/dev/null 2>&1
+	i=0
+	while [ "$i" -lt 5 ]; do
+		[ -z "$(_z2_pids)" ] && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	echo "   · служба не остановилась штатно — завершаем демоны сами" >&2
+	for p in $(_z2_pids); do kill -TERM "$p" 2>/dev/null; done
+	i=0
+	while [ "$i" -lt 3 ]; do
+		[ -z "$(_z2_pids)" ] && break
+		sleep 1
+		i=$((i + 1))
+	done
+	for p in $(_z2_pids); do kill -KILL "$p" 2>/dev/null; done
+	sleep 1
+	ubus call service delete '{"name":"zapret2"}' >/dev/null 2>&1
+	# правила остались от того же stop, который не выполнился
+	/etc/init.d/zapret2 stop_fw >/dev/null 2>&1
+	nft delete table inet zapret2 >/dev/null 2>&1
+	p="$(_z2_pids)"
+	[ -z "$p" ] || { echo "!! nfqws2 не завершился (PID:$p)" >&2; return 1; }
+	echo "   ✓ nfqws2 остановлен, правила сняты" >&2
+	return 0
 }
 status() {
 	local zr="not_installed" zr_running="false" zr_ver=""
@@ -3894,12 +3977,11 @@ ZPG_V="/www/luci-static/resources/view/zapret-manager"
 ZPG_OFF="$ZM_STATE_DIR/pages.off"
 ZPG_SIZE="$ZM_STATE_DIR/pages.size"
 ZPG_MENU="/usr/share/luci/menu.d/luci-app-zapret-manager.json"
-ZPG_IDS="strategy zapret2 steer forkozz podkoplite bytetube tgproxy mixomo hosts adblock doh awg tailscale terminal monitor openwrt"
+ZPG_IDS="strategy zapret2 steer forkozz bytetube tgproxy mixomo hosts adblock doh awg tailscale terminal monitor openwrt"
 ZPG_LIST='strategy|Zapret|Обход блокировок|Стратегии, тесты, YouTube, Discord, игры и списки
 zapret2|Zapret2|Обход блокировок|Установка и управление Zapret2
 steer|Steer|Обход блокировок|Выбранные сервисы через WARP или VPN
 forkozz|Forkozz|Обход блокировок|Выбранные сервисы через ваш сервер, подписку или туннель
-podkoplite|PodkopLite|Обход блокировок|Подписка, серверы и правила Podkop Experimental
 bytetube|ByeTube|Обход блокировок|YouTube через ByeDPI
 tgproxy|TG WS Proxy|Обход блокировок|Прокси для Telegram
 mixomo|Mixomo|Обход блокировок|Mihomo, MagiTrickle и WARP
@@ -7091,6 +7173,130 @@ _awg_kmod_manual_rm() {
 	rm -f "/lib/modules/$(uname -r)/amneziawg.ko" "$AWG_KMOD_MANUAL"
 }
 
+# --- Пакеты, которые приехали вместе с AmneziaWG ------------------------------
+# amneziawg-tools и kmod-amneziawg панель ставит сама и записывает в список
+# удаляемых, а зависимости (чаще всего wireguard-tools, который в OpenWrt тянет
+# за собой kmod-wireguard) opkg/apk подтягивает молча — их никто не запоминал, и
+# при удалении AmneziaWG они оставались в системе.
+# Теперь всё, что появилось за время установки, пишем в awg.deps, а при удалении
+# убираем — но только если пакет больше никому на роутере не нужен.
+AWG_DEPS="$ZM_STATE_DIR/awg.deps"
+# пакеты, которые ставились вместе с AmneziaWG до этого исправления
+AWG_DEPS_LEGACY="wireguard-tools kmod-wireguard luci-proto-wireguard"
+# системные пакеты, которые чистка не трогает никогда, даже если они «новые»
+AWG_DEPS_PROTECT='^(kernel|kernel[0-9.]*|libc|libgcc[0-9]*|libpthread|libstdcpp[0-9]*|libustream[0-9a-z-]*|ca-bundle|ca-certificates|dnsmasq[0-9a-z-]*|odhcpd[0-9a-z-]*|odhcp6c|firewall[0-9]*|nftables[0-9a-z-]*|ubus|ubox|rpcd[0-9a-z-]*|uci|netifd|procd|base-files|busybox|logd|mtd|opkg|apk|libapk|wpad[0-9a-z-]*|hostapd[0-9a-z-]*|libuci[0-9a-z-]*|libubus[0-9a-z-]*|libubox[0-9a-z-]*|libnl[0-9a-z-]*|libmnl|jsonfilter|jshn|jsonschema|dropbear|ppp[0-9a-z-]*|zlib|zlib-ng|libopenssl[0-9a-z-]*|openssl-util)$'
+
+_awg_pkg_list() {
+	if [ -f /lib/apk/db/installed ]; then sed -n 's/^P://p' /lib/apk/db/installed
+	elif [ -f /usr/lib/opkg/status ]; then sed -n 's/^Package: //p' /usr/lib/opkg/status
+	else opkg list-installed 2>/dev/null | cut -d' ' -f1; fi > "$1" 2>/dev/null
+}
+
+_awg_deps_before() {
+	[ -n "$1" ] || return 0
+	rm -f "$1"
+	_awg_pkg_list "$1"
+	[ -s "$1" ] || rm -f "$1"
+}
+
+_awg_deps_track() {
+	local before="$1" now="$AWG_DEPS.now" new="$AWG_DEPS.new"
+	[ -s "$before" ] || return 0
+	_awg_pkg_list "$now"
+	[ -s "$now" ] || { rm -f "$now" "$before"; return 0; }
+	mkdir -p "$ZM_STATE_DIR" 2>/dev/null
+	grep -vxF -f "$before" "$now" 2>/dev/null | grep . | LC_ALL=C sort -u > "$new"
+	if [ -s "$new" ]; then
+		touch "$AWG_DEPS" 2>/dev/null
+		{ cat "$AWG_DEPS" 2>/dev/null; grep -vxF -f "$AWG_DEPS" "$new" 2>/dev/null; } | awk 'NF && !s[$0]++' > "$AWG_DEPS.zm" &&
+			mv -f "$AWG_DEPS.zm" "$AWG_DEPS"
+	fi
+	rm -f "$now" "$new" "$before"
+}
+
+_awg_dep_users() {   # кто из установленных пакетов зависит от $1
+	local p="$1"
+	[ -n "$p" ] || return 0
+	if [ -f /lib/apk/db/installed ]; then
+		awk -v p="$p" '
+			/^P:/ { if (hit) print name; name = substr($0, 3); hit = 0; next }
+			/^D:/ { n = split(substr($0, 3), a, " "); for (i = 1; i <= n; i++) { x = a[i]; sub(/[=<>~].*$/, "", x); if (x == p) hit = 1 } }
+			END { if (hit) print name }' /lib/apk/db/installed 2>/dev/null
+	elif [ -f /usr/lib/opkg/status ]; then
+		awk -v p="$p" '
+			/^Package: / { if (hit) print name; name = substr($0, 10); hit = 0; next }
+			/^Depends: / { d = substr($0, 10); gsub(/[[:space:]]*\([^)]*\)/, "", d); gsub(/,/, " ", d); n = split(d, a, " "); for (i = 1; i <= n; i++) if (a[i] == p) hit = 1 }
+			END { if (hit) print name }' /usr/lib/opkg/status 2>/dev/null
+	else
+		opkg whatdepends "$p" 2>/dev/null | awk 'NR > 1 { print $1 }'
+	fi
+}
+
+_awg_dep_keep() {   # 0 — удалять нельзя (причина в AWG_DEP_WHY), 1 — можно
+	local p="$1" x u=""
+	AWG_DEP_WHY=""
+	[ -n "$p" ] || return 0
+	if echo "$p" | grep -qE "$AWG_DEPS_PROTECT"; then
+		AWG_DEP_WHY="это системный пакет — его не трогаем"
+		return 0
+	fi
+	for x in $(_awg_dep_users "$p"); do
+		case " $AWG_REMOVING " in *" $x "*) continue ;; esac
+		u="$u $x"
+	done
+	if [ -n "$u" ]; then AWG_DEP_WHY="от него зависит$u"; return 0; fi
+	case "$p" in
+		kmod-wireguard|wireguard-tools|luci-proto-wireguard)
+			if uci -q show network 2>/dev/null | grep -q "\.proto='wireguard'"; then
+				AWG_DEP_WHY="на роутере есть WireGuard-интерфейс"
+				return 0
+			fi
+			if [ -s /etc/config/wireguard ]; then
+				AWG_DEP_WHY="на роутере есть /etc/config/wireguard"
+				return 0
+			fi ;;
+	esac
+	return 1
+}
+
+_awg_deps_purge() {   # убрать зависимости AmneziaWG, которые больше никому не нужны
+	local p list="" any=0 pass=0 gone rc=0 failed=""
+	for p in $(cat "$AWG_DEPS" 2>/dev/null) $AWG_DEPS_LEGACY; do
+		case " luci-i18n-amneziawg-ru luci-proto-amneziawg luci-app-amneziawg amneziawg-tools kmod-amneziawg $list " in *" $p "*) continue ;; esac
+		list="$list $p"
+		_pkg_is_installed "$p" && any=1
+	done
+	[ "$any" = 1 ] || { rm -f "$AWG_DEPS" "$AWG_DEPS.now" "$AWG_DEPS.new" "$AWG_DEPS.zm"; return 0; }
+	AWG_REMOVING=" luci-i18n-amneziawg-ru luci-proto-amneziawg luci-app-amneziawg amneziawg-tools kmod-amneziawg "
+	# Пакет удаляем, только если на роутере нет установленных пакетов, которые от
+	# него зависят. Проверка идёт по факту, поэтому проходов несколько: ушёл
+	# luci-proto-wireguard — на следующем проходе освобождается wireguard-tools,
+	# за ним kmod-wireguard. Если сняли только часть (например, нет пакета,
+	# который держал зависимость), цикл просто останавливается.
+	while [ "$pass" -lt 8 ]; do
+		pass=$((pass + 1)); gone=0
+		for p in $list; do
+			_pkg_is_installed "$p" || continue
+			case " $failed " in *" $p "*) continue ;; esac
+			_awg_dep_keep "$p" && continue
+			if _zm_pkg_purge "$p"; then gone=$((gone + 1)); else rc=1; failed="$failed $p"; fi
+		done
+		[ "$gone" = 0 ] && break
+	done
+	if [ -d /sys/module/wireguard ] && ! _pkg_is_installed kmod-wireguard; then
+		rmmod wireguard >/dev/null 2>&1
+	fi
+	: > "$AWG_DEPS.zm"
+	for p in $list; do
+		_pkg_is_installed "$p" || continue
+		_awg_dep_keep "$p"
+		echo "   · пакет $p оставлен — ${AWG_DEP_WHY:-нужен роутеру}" >&2
+		echo "$p" >> "$AWG_DEPS.zm"
+	done
+	if [ -s "$AWG_DEPS.zm" ]; then mv -f "$AWG_DEPS.zm" "$AWG_DEPS"; else rm -f "$AWG_DEPS.zm" "$AWG_DEPS"; fi
+	return $rc
+}
+
 ST_WARP_API="https://api.cloudflareclient.com/v0a2158/reg https://api.cloudflareclient.com/v0a1922/reg"
 
 _st_warp_zone() {
@@ -9804,6 +10010,7 @@ case "$cmd" in
 	system_info)             system_info ;;
 	job_status)               job_status "$1" ;;
 	log_tail)                  log_tail "$1" ;;
+	_zmj_send)                 _zmj_send "$@" ;;
 	zapret_action)              zapret_action "$1" ;;
 	zapret2_action)              zapret2_action "$1" ;;
 	z2_conf_get)                                    z2_conf_get ;;
@@ -9969,9 +10176,6 @@ case "$cmd" in
 	bytetube_action)                      bytetube_action "$1" ;;
 	bytetube_sync)                        bytetube_sync ;;
 	pc_tick)                              _pc_sync ;;
-	podkoplite_status)                    podkoplite_status ;;
-	podkoplite_action)                    podkoplite_action "$1" "$2" ;;
-	podkoplite_config)                    podkoplite_config ;;
 	forkop_status)                        forkop_status ;;
 	forkop_config_get)                    forkop_config_get ;;
 	forkop_config_set)                    forkop_config_set "$1" ;;
@@ -13911,106 +14115,6 @@ do_zm_update() {
 	( sleep 5; sh "$tmp" $arg >/tmp/zm_update_install.log 2>&1; rm -f "$tmp" ) >/dev/null 2>&1 </dev/null &
 	return 0
 }
-ZM_INSTALLER_EOF
-cat > "$_zmi_st/mod/podkoplite.sh" << 'ZM_INSTALLER_EOF'
-_PL_API="https://api.github.com/repos/podkop-net/podkop-experimental/releases/latest"
-_PL_REL="https://github.com/podkop-net/podkop-experimental/releases/download"
-_pl_installed() { command -v apk >/dev/null 2>&1 && apk info -e podkop-exp >/dev/null 2>&1 && return 0; command -v opkg >/dev/null 2>&1 && opkg status podkop-exp 2>/dev/null | grep -q '^Status: install ok installed' && return 0; return 1; }
-_pl_luci_installed() { command -v apk >/dev/null 2>&1 && apk info -e luci-app-podkop-exp >/dev/null 2>&1 && return 0; command -v opkg >/dev/null 2>&1 && opkg status luci-app-podkop-exp 2>/dev/null | grep -q '^Status: install ok installed' && return 0; return 1; }
-_pl_pkgver() { if command -v apk >/dev/null 2>&1; then apk info -v podkop-exp 2>/dev/null | sed -n '1{s/^podkop-exp-//;p;}'; else opkg status podkop-exp 2>/dev/null | sed -n 's/^Version: //p' | head -n 1; fi; }
-_pl_arch() { . /etc/openwrt_release 2>/dev/null; printf '%s' "${DISTRIB_ARCH:-}" | sed 's/_/-/g'; }
-_pl_family() {
- . /etc/openwrt_release 2>/dev/null
- case "${DISTRIB_RELEASE:-} ${DISTRIB_DESCRIPTION:-}" in *25.*) echo apk ;; *24.*) echo ipk ;; *) command -v apk >/dev/null 2>&1 && ! command -v opkg >/dev/null 2>&1 && echo apk || echo ipk ;; esac
-}
-_pl_json() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\r/\\r/g; s/\n/\\n/g'; }
-podkoplite_status() {
- local inst=false luci=false ver="" fam arch owrt en=false busy=false conflicts="" c
- _pl_installed && { inst=true; ver="$(_pl_pkgver)"; }
- _pl_luci_installed && luci=true
- [ "$inst" = true ] && [ "$luci" = true ] || inst=false
- . /etc/openwrt_release 2>/dev/null; owrt="${DISTRIB_RELEASE:-unknown}"
- fam="$(_pl_family)"; arch="$(_pl_arch)"
- _job_running podkoplite && busy=true
- [ -x /etc/init.d/podkop ] && /etc/init.d/podkop enabled 2>/dev/null && en=true
- for c in podkop luci-app-podkop podkop-engine podkop-engine-full https-dns-proxy nextdns luci-app-xray; do
-  if { command -v apk >/dev/null 2>&1 && apk info -e "$c" >/dev/null 2>&1; } || { command -v opkg >/dev/null 2>&1 && opkg status "$c" 2>/dev/null | grep -q '^Status: install ok installed'; }; then conflicts="$conflicts${conflicts:+,}\"$c\""; fi
- done
- printf '{"installed":%s,"luci_installed":%s,"version":"%s","openwrt":"%s","family":"%s","arch":"%s","enabled":%s,"busy":%s,"conflicts":[%s],"config":%s}\n' "$inst" "$luci" "$(esc "$ver")" "$(esc "$owrt")" "$fam" "$(esc "$arch")" "$en" "$busy" "$conflicts" "$([ -s /etc/config/podkop ] && echo true || echo false)"
-}
-podkoplite_config() {
- [ -s /etc/config/podkop ] || { echo '{"exists":false,"sources":[],"rules":[]}'; return 0; }
- local data
- data="$(uci -q show podkop 2>/dev/null | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' '|')"
- printf '{"exists":true,"uci":"%s"}\n' "$data"
-}
-_pl_download() {
- local url="$1" out="$2"
- if command -v curl >/dev/null 2>&1; then curl -fL --connect-timeout 8 --max-time 180 -A 'Mozilla/5.0' -o "$out" "$url"; else wget -q -T 180 -U 'Mozilla/5.0' -O "$out" "$url"; fi
-}
-_pl_asset_url() {
- local json="$1" name="$2"
- printf '%s' "$json" | jsonfilter -e "@.assets[@.name='$name'].browser_download_url" 2>/dev/null | head -n 1
-}
-_pl_install() {
- local fam arch json tag ver core luci ru coreurl luciurl ruurl tmp=/tmp/podkoplite-install
- arch="$(_pl_arch)"; fam="$(_pl_family)"
- [ -n "$arch" ] || { echo 'ОШИБКА: не удалось определить архитектуру роутера'; return 1; }
- for c in podkop luci-app-podkop podkop-engine podkop-engine-full https-dns-proxy nextdns luci-app-xray; do
-  if { command -v apk >/dev/null 2>&1 && apk info -e "$c" >/dev/null 2>&1; } || { command -v opkg >/dev/null 2>&1 && opkg status "$c" 2>/dev/null | grep -q '^Status: install ok installed'; }; then echo "ОШИБКА: обнаружен конфликтующий пакет $c. Автоматически удалять его небезопасно — сначала удалите его или разберитесь с DNS."; return 1; fi
- done
- echo '==> Получаем список релизов Podkop Experimental с GitHub'
- json="$(_pl_fetch_api 2>/dev/null)" || { echo 'ОШИБКА: GitHub API недоступен'; return 1; }
- tag="$(printf '%s' "$json" | jsonfilter -e '@.tag_name' 2>/dev/null)"
- ver="${tag#v}"
- [ -n "$ver" ] || { echo 'ОШИБКА: GitHub не вернул версию релиза'; return 1; }
- if [ "$fam" = apk ]; then ext=apk; else ext=ipk; fi
- core=""; luci=""; ru=""
- for c in $(printf '%s' "$json" | jsonfilter -e '@.assets[*].name' 2>/dev/null); do
-  case "$c" in podkop-exp-*-${arch}.${ext}) core="$c" ;; esac
-  case "$c" in luci-app-podkop-exp-*.${ext}) luci="$c" ;; esac
-  case "$c" in luci-i18n-podkop-exp-ru-*.${ext}) ru="$c" ;; esac
- done
- [ -n "$core" ] && [ -n "$luci" ] || { echo "ОШИБКА: в релизе $tag не найдены пакеты для $arch ($fam). Установка остановлена."; return 1; }
- coreurl="$(_pl_asset_url "$json" "$core")"; luciurl="$(_pl_asset_url "$json" "$luci")"; ruurl=""; [ -z "$ru" ] || ruurl="$(_pl_asset_url "$json" "$ru")"
- [ -n "$coreurl" ] && [ -n "$luciurl" ] || { echo "ОШИБКА: в релизе $tag не найдены пакеты для $arch ($fam). Установка остановлена."; return 1; }
- mkdir -p "$tmp" || return 1
- echo "==> Версия: $ver; архитектура: $arch; формат: $fam"
- echo "==> Скачиваем $core"
- _pl_download "$coreurl" "$tmp/$core" || { echo 'ОШИБКА: не удалось скачать основной пакет'; rm -rf "$tmp"; return 1; }
- echo "==> Скачиваем $luci"
- _pl_download "$luciurl" "$tmp/$luci" || { echo 'ОШИБКА: не удалось скачать пакет LuCI'; rm -rf "$tmp"; return 1; }
- if [ -n "$ru" ] && [ -n "$ruurl" ]; then
-  echo "==> Скачиваем русский перевод $ru"
-  _pl_download "$ruurl" "$tmp/$ru" || { echo 'ОШИБКА: не удалось скачать русский перевод'; rm -rf "$tmp"; return 1; }
- fi
- if [ "$fam" = apk ]; then
-  echo '==> Устанавливаем пакеты через apk'
-  if [ -n "$ru" ] && [ -f "$tmp/$ru" ]; then apk add --allow-untrusted "$tmp/$core" "$tmp/$luci" "$tmp/$ru"; else apk add --allow-untrusted "$tmp/$core" "$tmp/$luci"; fi || { echo 'ОШИБКА: apk не смог установить пакеты'; rm -rf "$tmp"; return 1; }
- else
-  echo '==> Устанавливаем пакеты через opkg'
-  if [ -n "$ru" ] && [ -f "$tmp/$ru" ]; then opkg install "$tmp/$core" "$tmp/$luci" "$tmp/$ru"; else opkg install "$tmp/$core" "$tmp/$luci"; fi || { echo 'ОШИБКА: opkg не смог установить пакеты'; rm -rf "$tmp"; return 1; }
- fi
- rm -rf "$tmp"
- /etc/init.d/rpcd reload >/dev/null 2>&1
- rm -f /tmp/luci-indexcache.*
- echo '✓ Podkop Experimental установлен. Страница Podkop Experimental доступна во вкладке PodkopLite Zapret Manager.'
-}
-_pl_fetch_api() { if command -v curl >/dev/null 2>&1; then curl -fsL --connect-timeout 8 --max-time 30 -A 'Mozilla/5.0' "$_PL_API"; else wget -q -T 30 -U 'Mozilla/5.0' -O - "$_PL_API"; fi; }
-podkoplite_action() {
- local action="$1" value="$2"
- case "$action" in
-  install) job_start podkoplite do_podkoplite_install ;;
-  start) [ -x /etc/init.d/podkop ] && /etc/init.d/podkop start && echo '{"ok":true}' || { echo '{"error":"Служба Podkop не найдена"}'; return 1; } ;;
-  stop) [ -x /etc/init.d/podkop ] && /etc/init.d/podkop stop && echo '{"ok":true}' || { echo '{"error":"Служба Podkop не найдена"}'; return 1; } ;;
-  restart) [ -x /etc/init.d/podkop ] && /etc/init.d/podkop restart && echo '{"ok":true}' || { echo '{"error":"Служба Podkop не найдена"}'; return 1; } ;;
-  enable) [ -x /etc/init.d/podkop ] && /etc/init.d/podkop enable && echo '{"ok":true}' || { echo '{"error":"Служба Podkop не найдена"}'; return 1; } ;;
-  disable) [ -x /etc/init.d/podkop ] && /etc/init.d/podkop disable && echo '{"ok":true}' || { echo '{"error":"Служба Podkop не найдена"}'; return 1; } ;;
-  update) job_start podkoplite do_podkoplite_install ;;
-  *) echo '{"error":"Неизвестное действие"}'; return 1 ;;
- esac
-}
-do_podkoplite_install() { _pl_install; }
 ZM_INSTALLER_EOF
 cat > "$_zmi_st/mod/forkozz.sh" << 'ZM_INSTALLER_EOF'
 _fk_guard_on() { grep -q "option zm_ut_guard '1'" /etc/config/netshift 2>/dev/null; }
@@ -19777,6 +19881,19 @@ _zao_off() {
 		[ "$e$r" = 00 ] && continue
 		_zao_rec init "$n" "$e" "$r"
 		echo "==> $(_zao_name "$n")"
+		if [ "$n" = zapret2 ]; then
+			# у Zapret2 штатный stop ничего не убивает, если procd потерял
+			# службу, поэтому останавливаем через _z2_stop и проверяем
+			# результат по процессам, а не по коду возврата.
+			# Модуль zapret мог ещё не загружаться — _z2_stop живёт в нём.
+			_zmE zapret >/dev/null 2>&1
+			_z2_stop >/dev/null 2>&1
+			"$i" disable >/dev/null 2>&1
+			if pgrep -f '^/opt/zapret2/' >/dev/null 2>&1 || pidof nfqws2 >/dev/null 2>&1; then
+				echo "!! $(_zao_name "$n") не остановился"; bad="$bad $(_zao_name "$n")"
+			else echo "   ✓ Остановлен и убран из автозапуска"; fi
+			continue
+		fi
 		"$i" stop >/dev/null 2>&1
 		"$i" disable >/dev/null 2>&1
 		echo "   ✓ Остановлен и убран из автозапуска"
@@ -22664,12 +22781,17 @@ zapret2_action() {
 			for p in 1 2 3 4 5 6; do _z2_run && break; sleep 1; done
 			status ;;
 		stop)
-			/etc/init.d/zapret2 stop >/dev/null 2>&1
-			for p in 1 2 3 4 5 6; do _z2_run || break; sleep 1; done
+			[ -x /etc/init.d/zapret2 ] || { echo '{"error":"Zapret2 не установлен"}'; return 1; }
+			# _z2_stop сам вызывает init-скрипт, ждёт и добивает демонов,
+			# если procd остановку не выполнил
+			_z2_stop
 			status ;;
 		restart)
 			[ -x /etc/init.d/zapret2 ] || { echo '{"error":"Zapret2 не установлен"}'; return 1; }
-			/etc/init.d/zapret2 restart >/dev/null 2>&1
+			# через _z2_stop, а не init restart: иначе потерянный procd-записью
+			# nfqws2 остался бы работать и рядом поднялся бы второй
+			_z2_stop
+			/etc/init.d/zapret2 start >/dev/null 2>&1
 			for p in 1 2 3 4 5; do _z2_run && break; sleep 1; done
 			status ;;
 		boot_on|boot_off) _zp_boot_set zapret2 Zapret2 "$action" ;;
@@ -26167,10 +26289,15 @@ _fs2_job_done() {
 }
 
 fs2_job() {
-	local pct done lines result
+	local pct done lines result alive tok
 	pct="$(cat "$FS2_DIR/job.pct" 2>/dev/null)"
 	done=0
 	[ -s "$FS2_DIR/job.result" ] && done=1
+	# alive — задача ещё работает; по нему панель отличает «ещё идёт» от
+	# «прервалась, не записав итог» (нехватка памяти, перезапуск rpcd).
+	alive=false
+	command -v _job_running >/dev/null 2>&1 && _job_running fs2 && alive=true
+	tok="$(cat "$FS2_DIR/job.token" 2>/dev/null)"
 	lines="$(awk 'BEGIN { sep = "" }
 		{
 			gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, " ")
@@ -26178,8 +26305,8 @@ fs2_job() {
 		}' "$FS2_DIR/job.log" 2>/dev/null)"
 	result="$(cat "$FS2_DIR/job.result" 2>/dev/null)"
 	[ -n "$result" ] || result="null"
-	printf '{"ok":true,"pct":%s,"done":%s,"lines":[%s],"result":%s}\n' \
-		"${pct:-0}" "$([ "$done" = 1 ] && echo true || echo false)" "$lines" "$result"
+	printf '{"ok":true,"pct":%s,"done":%s,"alive":%s,"tok":"%s","lines":[%s],"result":%s}\n' \
+		"${pct:-0}" "$([ "$done" = 1 ] && echo true || echo false)" "$alive" "$tok" "$lines" "$result"
 }
 
 FS2_BINS="quic_initial_4pda_to.bin
@@ -26567,7 +26694,35 @@ _fs2_err() {
 	return 1
 }
 
+# Замена стратегии Flowseal — длинная операция: скачать .bat, разложить блобы,
+# переписать конфиг, перезапустить zapret2. Держать её внутри ubus-вызова
+# нельзя: rpcd ждёт ответ на вложенный вызов ограниченное время и на медленном
+# роутере не дожидается — отдаёт пустой ответ, и панель показывает
+# «ubus zapret-manager.fs2_replace: нет данных», хотя работа идёт дальше.
+# Поэтому через RPC только запускаем фоновую задачу, а ход и итог забираем
+# опросом fs2_job (job.log / job.pct / job.result).
 fs2_replace() {
+	local tok
+	if [ -t 1 ] || [ "${ZM_FS2_SYNC:-0}" = 1 ]; then
+		do_fs2_replace "$@"
+		return $?
+	fi
+	mkdir -p "$FS2_DIR" 2>/dev/null
+	# Замена уже идёт — не трогаем её журнал и итог, отдаём ту же метку:
+	# вторая вкладка должна просто продолжить смотреть за той же задачей.
+	if command -v _job_running >/dev/null 2>&1 && _job_running fs2; then
+		printf '{"started":true,"job":"fs2","already_running":true,"tok":"%s"}\n' "$(cat "$FS2_DIR/job.token" 2>/dev/null)"
+		return 0
+	fi
+	_fs2_job_reset
+	tok="$(date +%s 2>/dev/null)-$$-${RANDOM:-0}"
+	printf '%s\n' "$tok" > "$FS2_DIR/job.token" 2>/dev/null
+	job_start fs2 do_fs2_replace "$@" >/dev/null
+	printf '{"started":true,"job":"fs2","already_running":false,"tok":"%s"}\n' "$tok"
+	return 0
+}
+
+do_fs2_replace() {
 	local path="$1" gf="$2" gft="$3" gfu="$4" ovg="$5" ovd="$6" yt="$7" ul="$8"
 	local f out map need role_map body bl sec role lname lp n skipn total rc tcp udp gmf
 	local drop missing_bl missing_lua p h meta en cur vsec blst res_json
@@ -33946,6 +34101,8 @@ _st_install_awg() {
 		_rb_say "Устанавливаем AmneziaWG для OpenWrt $rel ($arch)"
 		mkdir -p "$ST_RUN"
 		_awg_legacy_feeds
+		# что стоит на роутере до установки — чтобы потом знать, что приехало с ней
+		_awg_deps_before "$ST_RUN/awg.deps.before"
 		_rb_say "Обновляем список пакетов"
 		$UPDATE || _rb_warn "Список пакетов обновился не полностью — продолжаем"
 		bases=""
@@ -34011,6 +34168,7 @@ _st_install_awg() {
 			return 1
 		fi
 	fi
+	_awg_deps_track "$ST_RUN/awg.deps.before"
 	kver1="$(_awg_kmod_ver)"
 	if [ "$was_loaded" = 1 ] && [ -n "$kver0" ] && [ "$kver0" != "$kver1" ]; then
 		if [ -z "$(awg show interfaces 2>/dev/null)" ] && rmmod amneziawg >/dev/null 2>&1; then
@@ -36173,6 +36331,7 @@ do_steer_warp_remove() {
 				_zm_pkg_purge "$p" >/dev/null 2>&1 && sed -i "\|^pkg $p\$|d" "$ST_OWNED" 2>/dev/null
 			done
 			_pkg_is_installed kmod-amneziawg || _awg_kmod_manual_rm
+			_awg_deps_purge >/dev/null 2>&1
 			_pkg_is_installed amneziawg-tools || _pkg_is_installed kmod-amneziawg || echo "   ✓ AmneziaWG удалён"
 			_pkg_is_installed kmod-amneziawg && _rb_warn "AmneziaWG ставил не Steer — удалить его можно на вкладке AmneziaWG"
 		fi
@@ -36850,6 +37009,7 @@ _do_steer_remove_core() {
 		for p in luci-i18n-amneziawg-ru luci-proto-amneziawg luci-app-amneziawg amneziawg-tools kmod-amneziawg; do
 			_st_owns "pkg $p" && { _zm_pkg_purge "$p" || rc=1; }
 		done
+		_awg_deps_purge >/dev/null 2>&1
 		_pkg_is_installed kmod-amneziawg || _awg_kmod_manual_rm
 	fi
 	_rb_rpcd_ensure
@@ -40478,6 +40638,7 @@ do_awg_remove() {
 		_pkg_is_installed "$p" || continue
 		_zm_pkg_purge "$p" || rc=1
 	done
+	_awg_deps_purge || rc=1
 	_awg_say "Выгружаем модуль ядра и чистим файлы"
 	rmmod amneziawg >/dev/null 2>&1
 	_awg_kmod_manual_rm
@@ -40806,8 +40967,14 @@ _awg_keys_get() {
 	mkdir -p "$AWG_RUN"
 	if [ -z "$(_awg_keygen_tool)" ] && [ "$ZM_KEYS_INSTALL" = 1 ]; then
 		_awg_say "Ставим wireguard-tools, чтобы создавать ключи на роутере"
+		# wireguard-tools в OpenWrt зависит от kmod-wireguard — без записи в awg.deps
+		# этот модуль оставался на роутере после удаления AmneziaWG
+		local wg_track=0
+		{ _awg_kmod_have || _pkg_is_installed amneziawg-tools; } && wg_track=1
+		[ "$wg_track" = 1 ] && _awg_deps_before "$AWG_RUN/wg.deps.before"
 		$UPDATE >/dev/null 2>&1
 		$INSTALL wireguard-tools >&2 || echo "   wireguard-tools не установился"
+		[ "$wg_track" = 1 ] && _awg_deps_track "$AWG_RUN/wg.deps.before"
 	fi
 	if [ -n "$(_awg_keygen_tool)" ]; then
 		_awg_say "Получаем ключи WARP: Cloudflare, ключ создаётся на роутере"
@@ -42973,7 +43140,9 @@ _ab_stats_cron() {
 		grep -qF "$AB_STATS_CRON" "$CRON_FILE" 2>/dev/null || return 0
 		grep -vF "$AB_STATS_CRON" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
 	fi
+	[ -x /etc/init.d/cron ] && /etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
+	_ab_cron_alive || logger -t zapret-manager "Блокировка рекламы: cron не запущен — статистика запросов не будет разбираться, включите cron (/etc/init.d/cron enable)"
 	return 0
 }
 
@@ -42992,8 +43161,48 @@ _ab_jtrim() {
 	rm -f "$1.t"
 }
 
+AB_STATS_CAP=${AB_STATS_CAP:-$((4 * 1024 * 1024))}
+AB_STATS_CAP_OFF=${AB_STATS_CAP_OFF:-262144}
+
+_ab_stats_logsz() {
+	local n
+	[ -f "$AB_STATS_LOG" ] || { echo 0; return 0; }
+	n="$(wc -c 2>/dev/null < "$AB_STATS_LOG")"
+	case "$n" in ''|*[!0-9]*) n=0 ;; esac
+	echo "$n"
+}
+
+_ab_cron_alive() {
+	pgrep -x crond >/dev/null 2>&1 && return 0
+	pgrep -x cron >/dev/null 2>&1 && return 0
+	[ -n "$(pidof crond 2>/dev/null)$(pidof cron 2>/dev/null)" ]
+}
+
+# Аварийный ограничитель журнала dnsmasq. В норме журнал разбирает
+# adblock_stats_tick раз в две минуты и он не растёт. Если журнал всё же
+# распух — тик не работает (cron остановлен или выключен) либо журнал никто
+# не читает (статистика выключена, а log-facility остался). Журнал лежит в
+# /var/run (tmpfs), поэтому без ограничителя он съедает всю свободную память
+# и роутер приходится перезагружать.
+_ab_stats_logcap() {
+	local sz
+	sz="$(_ab_stats_logsz)"
+	[ "${sz:-0}" -gt 0 ] 2>/dev/null || return 0
+	if _ab_stats_on; then
+		[ "$sz" -gt "$AB_STATS_CAP" ] || return 0
+		: > "$AB_STATS_LOG" 2>/dev/null || return 0
+		logger -t zapret-manager "Блокировка рекламы: журнал dnsmasq вырос до $((sz / 1024)) КБ — разбор статистики не успевает (проверьте, что cron запущен и включён), лишнее отброшено"
+	else
+		[ "$sz" -gt "$AB_STATS_CAP_OFF" ] || return 0
+		: > "$AB_STATS_LOG" 2>/dev/null || return 0
+		logger -t zapret-manager "Блокировка рекламы: статистика выключена, а журнал dnsmasq всё ещё пишется ($((sz / 1024)) КБ) — журнал очищен, проверьте log-facility в настройках dnsmasq"
+	fi
+	return 0
+}
+
 adblock_stats_tick() {
-	local lk="$AB_STATS_DIR/.lock" tmp hf hour lan t=0 jc now sod
+	local lk="$AB_STATS_DIR/.lock" tmp hf hour lan t=0 jc now sod lz
+	_ab_stats_logcap
 	_ab_stats_on || return 0
 	mkdir -p "$AB_STATS_DIR"
 	while ! mkdir "$lk" 2>/dev/null; do
@@ -43003,7 +43212,20 @@ adblock_stats_tick() {
 	done
 	tmp="$AB_STATS_DIR/chunk.$$"
 	if [ -s "$AB_STATS_LOG" ]; then
-		cat "$AB_STATS_LOG" > "$tmp" 2>/dev/null && : > "$AB_STATS_LOG"
+		lz="$(_ab_stats_logsz)"
+		if [ "${lz:-0}" -gt "$AB_STATS_CAP" ]; then
+			: > "$AB_STATS_LOG" 2>/dev/null
+			logger -t zapret-manager "Блокировка рекламы: журнал dnsmasq был больше $((AB_STATS_CAP / 1024)) КБ — разобрать его целиком не хватило бы памяти, журнал очищен"
+			rmdir "$lk" 2>/dev/null
+			return 0
+		fi
+		cat "$AB_STATS_LOG" > "$tmp" 2>/dev/null
+		: > "$AB_STATS_LOG" 2>/dev/null
+		if [ ! -s "$tmp" ]; then
+			rm -f "$tmp" "$tmp.other" "$tmp.j"
+			rmdir "$lk" 2>/dev/null
+			return 0
+		fi
 		hour=$(( $(date +%s) / 3600 )); hf="$AB_STATS_DIR/h.$hour"
 		lan="$(sed -n 's#^local=/\([^/]*\)/$#\1#p' /var/etc/dnsmasq.conf.* 2>/dev/null | sort -u | tr '\n' ' ')"
 		jc="$(_ab_jcap)"; now="$(date +%s)"; sod="$(date +%H:%M:%S | awk -F: '{ print $1 * 3600 + $2 * 60 + $3 }')"
@@ -43639,6 +43861,7 @@ do_ab_apply() {
 
 adblock_status() {
 	local on=false applied=false auto=false tif=false doh=false job=false ram avail have="" sep="" id err errat
+	_ab_stats_logcap
 	_ab_on && on=true
 	_ab_applied && applied=true
 	[ "$(_ab_get auto 1)" = 1 ] && auto=true
@@ -43831,6 +44054,7 @@ _ab_auto_due() {
 
 _ab_watch() {
 	local stamp="$JOBS_DIR/adblock.watch" r
+	_ab_stats_logcap
 	if ! _ab_on; then
 		{ _ab_free_alive || nft list table inet "$AB_FREE_NFT" >/dev/null 2>&1; } && _ab_free_stop
 		nft list table inet "$AB_IP_NFT" >/dev/null 2>&1 && _ab_ip_stop
@@ -48209,9 +48433,6 @@ list_methods() {
 	json_add_object "steer_status";           json_close_object
 	json_add_object "steer_action";           json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
 	json_add_object "bytetube_action";        json_add_string "action" "string"; json_close_object
-	json_add_object "podkoplite_status";      json_close_object
-	json_add_object "podkoplite_action";      json_add_string "action" "string"; json_add_string "value" "string"; json_close_object
-	json_add_object "podkoplite_config";      json_close_object
 	json_add_object "forkop_status";          json_close_object
 	json_add_object "forkop_config_get";      json_close_object
 	json_add_object "forkop_config_set";      json_add_string "content" "string"; json_close_object
@@ -48338,25 +48559,27 @@ call_method() {
 		zapret_list_restore)           json_get_var id id; "$BACKEND" zapret_list_restore "$id" ;;
 		nfqws_opt_set)                 json_get_var content content; printf '%s' "$content" | "$BACKEND" nfqws_opt_set @stdin ;;
 		z2_conf_get)                   "$BACKEND" z2_conf_get ;;
-		z2_conf_set)                   json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_conf_set @stdin ;;
-		z2_conf_restore)               "$BACKEND" z2_conf_restore ;;
+		# Всё, что перезапускает Zapret2 или тянет файлы с GitHub, уходит в фоновую
+		# задачу: иначе на слабом роутере вызов не успевает ответить (см. _zmj_spawn).
+		z2_conf_set)                   json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2conf z2_conf_set ;;
+		z2_conf_restore)               "$BACKEND" _zmj_spawn z2confdef z2_conf_restore ;;
 		z2_strat_get)                  "$BACKEND" z2_strat_get ;;
 		z2_blob_get)                  "$BACKEND" z2_blob_get ;;
 		z2_blob_check)                  "$BACKEND" z2_blob_check ;;
 		z2_blob_check_result)                  "$BACKEND" z2_blob_check_result ;;
-		z2_strat_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_strat_set @stdin ;;
+		z2_strat_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2strat z2_strat_set ;;
 		z2_strat_block_get)             json_get_var name name; "$BACKEND" z2_strat_block_get "$name" ;;
-		z2_strat_block_set)             json_get_var name name; json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_strat_block_set "$name" @stdin ;;
-		z2_blob_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_blob_set @stdin ;;
-		fs2_list)                     "$BACKEND" fs2_list ;;
-		fs2_preview)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; "$BACKEND" fs2_preview "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" ;;
+		z2_strat_block_set)             json_get_var name name; json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2stratblk z2_strat_block_set "$name" ;;
+		z2_blob_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2blob z2_blob_set ;;
+		fs2_list)                     "$BACKEND" _zmj_spawn fs2list fs2_list ;;
+		fs2_preview)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; "$BACKEND" _zmj_spawn fs2prev fs2_preview "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" ;;
 		fs2_replace)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; json_get_var ul ulist; "$BACKEND" fs2_replace "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" "$ul" ;;
 		fs2_bins)                     "$BACKEND" fs2_bins ;;
 		fs2_job)                      "$BACKEND" fs2_job ;;
-		fs2_check)                    "$BACKEND" fs2_check ;;
-		fs2_ulist)                    json_get_var on on; "$BACKEND" fs2_ulist "$on" ;;
-		fs2_default)                  "$BACKEND" fs2_default ;;
-		ws_toggle)                    json_get_var on on; "$BACKEND" ws_toggle "$on" ;;
+		fs2_check)                    "$BACKEND" _zmj_spawn fs2chk fs2_check ;;
+		fs2_ulist)                    json_get_var on on; "$BACKEND" _zmj_spawn fs2ul fs2_ulist "$on" ;;
+		fs2_default)                  "$BACKEND" _zmj_spawn fs2def fs2_default ;;
+		ws_toggle)                    json_get_var on on; "$BACKEND" _zmj_spawn fs2ws ws_toggle "$on" ;;
 		tg_status)                     "$BACKEND" tg_status ;;
 		tg_action)                     json_get_var variant variant; json_get_var action action; "$BACKEND" tg_action "$variant" "$action" ;;
 		tg_restart_all)                "$BACKEND" tg_restart_all ;;
@@ -48444,9 +48667,6 @@ call_method() {
 		steer_status)            "$BACKEND" steer_status ;;
 		steer_action)            json_get_var action action; json_get_var mode mode; printf '%s' "$mode" | "$BACKEND" steer_action "$action" @stdin ;;
 		bytetube_action)         json_get_var action action; "$BACKEND" bytetube_action "$action" ;;
-		podkoplite_status)       "$BACKEND" podkoplite_status ;;
-		podkoplite_action)       json_get_var action action; json_get_var value value; "$BACKEND" podkoplite_action "$action" "$value" ;;
-		podkoplite_config)       "$BACKEND" podkoplite_config ;;
 		forkop_status)           "$BACKEND" forkop_status ;;
 		forkop_config_get)       "$BACKEND" forkop_config_get ;;
 		forkop_config_set)       json_get_var content content; printf '%s' "$content" | "$BACKEND" forkop_config_set @stdin ;;
@@ -48555,8 +48775,6 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"tsc_status",
 					"adblock_status",
 					"steer_status",
-					"podkoplite_status",
-					"podkoplite_config",
 					"forkop_status",
 					"forkop_config_get",
 					"sysinfo_get",
@@ -48675,7 +48893,6 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"adblock_action",
 					"zm_pages",
 					"steer_action",
-					"podkoplite_action",
 					"forkop_config_set",
 					"forkop_action",
 					"sysinfo_run",
@@ -48735,11 +48952,6 @@ cat > '/usr/share/luci/menu.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF
 		"title": "Forkozz",
 		"order": 27,
 		"action": { "type": "view", "path": "zapret-manager/forkozz" }
-	},
-	"admin/services/zapret-manager/podkoplite": {
-		"title": "PodkopLite",
-		"order": 28,
-		"action": { "type": "view", "path": "zapret-manager/podkoplite" }
 	},
 	"admin/services/zapret-manager/zapret2": {
 		"title": "Zapret2",
@@ -48830,6 +49042,62 @@ var MULTI_RX = /^(status|system_info|health|versions|zm_update_status|lan_ip|byt
 var MULTI_ARG = /^[A-Za-z0-9_.:@-]{1,64}$/;
 var MULTI_NO = { system_info: 1, job_status: 1, log_tail: 1 };
 var _mq = null, _multiOff = false, _multiFails = 0, _callMulti = null, _inflight = {};
+// Методы, которые на роутере работают дольше, чем rpcd ждёт ответ (см. _zmj_spawn
+// в backend.sh), отвечают сразу меткой _zmjob — делаем вид, что ответ обычный.
+var _jobStFn = null, _jobTailFn = null;
+function zmJobStatusCall(name) {
+	if (!_jobStFn) _jobStFn = rpc.declare({ object: 'zapret-manager', method: 'job_status', params: ['job'], expect: {}, filter: function(r) { return r == null ? {} : r; } });
+	return _jobStFn(name);
+}
+function zmJobTailCall(name) {
+	if (!_jobTailFn) _jobTailFn = rpc.declare({ object: 'zapret-manager', method: 'log_tail', params: ['job'], expect: {}, filter: function(r) { return r == null ? {} : r; } });
+	return _jobTailFn(name);
+}
+// последняя JSON-строка журнала задачи и есть ответ метода
+function zmLastJson(txt) {
+	var ls = String(txt || '').split('\n'), i, s;
+	for (i = ls.length - 1; i >= 0; i--) {
+		s = ls[i].replace(/\r$/, '').replace(/^\s+|\s+$/g, '');
+		if (s.charAt(0) !== '{' || s.charAt(s.length - 1) !== '}') continue;
+		try { return JSON.parse(s); } catch (e) {}
+	}
+	return null;
+}
+function zmJobResult(name, done, rc) {
+	return zmJobTailCall(name).then(function(r) {
+		var v = r && r.lines, txt = Array.isArray(v) ? v.join('\n') : String(v || '');
+		var j = zmLastJson(txt);
+		if (j) return j;
+		if (!done) return { error: 'Операция прервалась на роутере — попробуйте ещё раз' };
+		return { error: 'Операция завершилась с ошибкой' + (rc ? ' (код ' + rc + ')' : '') };
+	}).catch(function() { return { error: 'Роутер не ответил' }; });
+}
+function zmAwaitJob(name) {
+	var t0 = Date.now(), idle = 0, errs = 0;
+	return new Promise(function(ok) {
+		function step() {
+			zmJobStatusCall(name).then(function(st) {
+				st = st || {}; errs = 0;
+				if (st.done) return zmJobResult(name, true, st.rc).then(ok);
+				// задача не работает и итога нет — её прервали (память, перезапуск rpcd)
+				if (!st.running && ++idle >= 3) return zmJobResult(name, false).then(ok);
+				if (st.running) idle = 0;
+				if (Date.now() - t0 > 1800000) return ok({ error: 'Операция идёт слишком долго — задача «' + name + '» на роутере' });
+				setTimeout(step, 1000);
+			}).catch(function() {
+				if (++errs >= 6) return ok({ error: 'Роутер не ответил' });
+				setTimeout(step, 2000);
+			});
+		}
+		step();
+	});
+}
+function zmJobWait(p) {
+	return p.then(function(res) {
+		if (!res || !res._zmjob) return res;
+		return zmAwaitJob(res._zmjob);
+	});
+}
 function multiRun(q) {
 	if (!_callMulti) _callMulti = rpc.declare({ object: 'zapret-manager', method: 'multi', params: [ 'calls' ], expect: {} });
 	var direct = function(it) { it.direct().then(it.ok, it.bad); };
@@ -48863,7 +49131,7 @@ function zmDeclare(o) {
 	var canBatch = MULTI_RX.test(o.method || '') && !MULTI_NO[o.method] && (o.params || []).length <= 1;
 	function single(self, args) {
 		var left = 6;
-		if (document.body.classList.contains('zmw-body')) return fn.apply(self, args);
+		if (document.body.classList.contains('zmw-body')) return zmJobWait(fn.apply(self, args));
 		function go() {
 			return fn.apply(self, args).catch(function(e) {
 				if (left-- > 0 && /Object not found/i.test(String((e && e.message) || e)))
@@ -48876,8 +49144,8 @@ function zmDeclare(o) {
 	return function() {
 		var self = this, args = arguments, a = args.length ? args[0] : null;
 		if (!canBatch || args.length > 1 || (a != null && a !== '' && !MULTI_ARG.test(String(a))))
-			return single(self, args);
-		if (_multiOff) return single(self, args);
+			return zmJobWait(single(self, args));
+		if (_multiOff) return zmJobWait(single(self, args));
 		var key = o.method + '\t' + (a != null ? String(a) : '');
 		var p = _inflight[key];
 		if (!p) {
@@ -48886,7 +49154,7 @@ function zmDeclare(o) {
 				_mq.push({ m: o.method, a: a != null && a !== '' ? String(a) : null, ok: ok, bad: bad, direct: function() { return single(self, args); } });
 			});
 		}
-		return p.then(function(v) { return v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v; });
+		return zmJobWait(p.then(function(v) { return v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v; }));
 	};
 }
 
@@ -49076,9 +49344,6 @@ var callHealth = zmDeclare({ object: 'zapret-manager', method: 'health', expect:
 var callSystemReboot = zmDeclare({ object: 'zapret-manager', method: 'system_reboot', expect: {} });
 var callRebootHintClear = zmDeclare({ object: 'zapret-manager', method: 'reboot_hint_clear', expect: {} });
 var callBoardInfo = rpc.declare({ object: 'system', method: 'info', expect: {} });
-var callPodkopLiteStatus = zmDeclare({ object: 'zapret-manager', method: 'podkoplite_status', expect: {} });
-var callPodkopLiteAction = zmDeclare({ object: 'zapret-manager', method: 'podkoplite_action', params: ['action', 'value'], expect: {} });
-var callPodkopLiteConfig = zmDeclare({ object: 'zapret-manager', method: 'podkoplite_config', expect: {} });
 var callForkopStatus = zmDeclare({ object: 'zapret-manager', method: 'forkop_status', expect: {} });
 var callForkopConfigGet = zmDeclare({ object: 'zapret-manager', method: 'forkop_config_get', expect: {} });
 var callForkopConfigSet = zmDeclare({ object: 'zapret-manager', method: 'forkop_config_set', params: ['content'], expect: {} });
@@ -52032,9 +52297,6 @@ return baseclass.extend({
 	autoupd: callAutoupd,
 	steerAction: bigArg2(callSteerAction),
 	boardInfo: callBoardInfo,
-	podkopLiteStatus: callPodkopLiteStatus,
-	podkopLiteAction: bigArg2(callPodkopLiteAction),
-	podkopLiteConfig: callPodkopLiteConfig,
 	forkopStatus: callForkopStatus,
 	forkopConfigGet: callForkopConfigGet,
 	forkopConfigSet: bigText(callForkopConfigSet),
@@ -64345,6 +64607,9 @@ function z2StratCard(view) {
 
 		function z2FlowsealCard(view) {
 			var busy = false, poll = null, ulOn = false, cur = {}, guardUntil = 0;
+			// pendingTok — метка запуска: итог берём только от своей замены,
+			// pendingStart — когда нажали «Применить» (для проверки «задача умерла»)
+			var pendingTok = '', pendingStart = 0;
 			// logText — единственный источник правды для журнала; settled — итог уже дописан
 			var logText = '', settled = false;
 			// снимок формы: пока он совпадает с текущими полями, применять нечего
@@ -64411,7 +64676,7 @@ function z2StratCard(view) {
 			function why(e) {
 				var m = String((e && e.message) || '');
 				if (/\u043d\u0435\u0442 \u0434\u0430\u043d\u043d\u044b\u0445/i.test(m))
-					return 'Роутер вернул пустой ответ — служба rpcd держит старую версию панели. Выполните /etc/init.d/rpcd restart и обновите страницу.';
+					return 'Роутер не дождался ответа на вызов. Если журнал ещё идёт — замена продолжается фоном и итог появится здесь. Если повторяется всегда — перезапустите rpcd (/etc/init.d/rpcd restart) и проверьте свободную память.';
 				if (/\u043c\u0435\u0442\u043e\u0434 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d/i.test(m))
 					return 'Служба rpcd не знает про этот метод — перезапустите rpcd и обновите страницу.';
 				return m || 'Роутер не ответил';
@@ -64664,12 +64929,44 @@ function z2StratCard(view) {
 
 			// первые ~секунду после «Применить стратегию» может прилететь ещё результат прошлой операции:
 			// его не показываем и не даём ему остановить опрос.
+			// метка своего запуска: чужой (прошлый) итог в job.result не принимаем
+			function tokOk(j) {
+				return !pendingTok || pendingTok === '*' || String(j.tok || '') === pendingTok;
+			}
+
 			function drawJob(j) {
 				if (!j || !j.ok) return;
 				if (settled) { stopPoll(); return; }
-				if (j.done && Date.now() < guardUntil) return;
 				drawAll(j.lines || []);
-				if (j.done) stopPoll();
+				// Итог пишет сама задача в job.result — вызов только её запускает.
+				if (j.done) {
+					if (pendingTok && tokOk(j)) { stopPoll(); finishJob(j.result); }
+					return;
+				}
+				// задача на роутере уже не работает, а итога нет — её прервали
+				if (!j.alive && pendingStart && Date.now() - pendingStart > 5000 && tokOk(j)) {
+					stopPoll();
+					settle();
+					lock(false);
+					appendLog(['', '   ! Замена прервана: задача на роутере завершилась без итога']);
+					say('Замена прервана — задача на роутере завершилась без итога', true);
+				}
+			}
+
+			// Одна точка завершения операции — сюда приходит job.result
+			function finishJob(r) {
+				if (r && r.error) {
+					settle();
+					lock(false);
+					appendLog(['', '   ! Замена не выполнена: ' + r.error]);
+					say(r.error, true);
+					return;
+				}
+				if (r && r.ok) { afterOk(r); return; }
+				settle();
+				lock(false);
+				appendLog(['', '   ! Замена не выполнена: роутер не записал итог']);
+				say('Роутер не записал итог операции', true);
 			}
 
 			function startPoll() {
@@ -64749,6 +65046,8 @@ function z2StratCard(view) {
 				lock(true);
 				say('');
 				guardUntil = Date.now() + 900;
+				pendingTok = '';
+				pendingStart = Date.now();
 				openOut('Замена стратегии на «' + nm + '»');
 				startPoll();
 				zm.fs2Replace(p.path, p.gf, p.gfTcp, p.gfUdp, p.game, p.disc, p.yt, ulOn ? 1 : 0)
@@ -64760,12 +65059,27 @@ function z2StratCard(view) {
 							say((res && res.error) || 'Роутер не ответил', true);
 							return;
 						}
-						afterOk(res);
+						// Задача запущена — ответ на этот вызов итога не несёт:
+						// его отдаст job.result через опрос fs2_job.
+						pendingTok = res.tok ? String(res.tok) : '*';
+						pendingStart = Date.now();
 					}).catch(function(e) {
-						settle();
-						lock(false);
-						appendLog(['', '   ! Замена не выполнена: ' + why(e)]);
-						say(why(e), true);
+						// rpcd мог не дождаться ответа (на слабом роутере замена идёт
+						// дольше, чем он ждёт), а задача при этом жива — тогда не
+						// объявляем ошибку, а доводим дело до итога опросом.
+						zm.fs2Job().then(function(j) {
+							if (j && j.ok && j.done) { pendingTok = '*'; finishJob(j.result); return; }
+							if (j && j.ok && !j.done && j.alive) { pendingTok = '*'; return; }
+							settle();
+							lock(false);
+							appendLog(['', '   ! Замена не выполнена: ' + why(e)]);
+							say(why(e), true);
+						}).catch(function() {
+							settle();
+							lock(false);
+							appendLog(['', '   ! Замена не выполнена: ' + why(e)]);
+							say(why(e), true);
+						});
 					});
 			}
 
@@ -64793,6 +65107,17 @@ function z2StratCard(view) {
 			drawUl();
 			lock(false);
 			loadBins().then(function() { return loadFiles(); });
+			// Замена стратегии идёт в фоне на роутере: если она ещё работает
+			// (страницу перезагрузили посреди операции), снова показываем журнал.
+			zm.fs2Job().then(function(j) {
+				if (j && j.ok && j.alive && !j.done) {
+					pendingTok = '*';
+					pendingStart = Date.now();
+					lock(true);
+					openOut('Замена стратегии — идёт на роутере');
+					startPoll();
+				}
+			}).catch(function() {});
 			// обновление по явному действию: переоткрытие панели. При смене полей ничего не читаем.
 			// Обновление по внешнему событию (сменили конфиг, перезапустили Zapret2):
 			// выбор в списке файлов не сбрасываем, частые вызовы гасим.
@@ -72965,81 +73290,6 @@ return view.extend({
 });
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/tgproxy.js'
-
-cat > '/www/luci-static/resources/view/zapret-manager/podkoplite.js' << 'ZM_INSTALLER_EOF'
-'use strict';
-'require view';
-'require zapret-manager.common as zm';
-var E = (function(raw) { return function() { var a = Array.prototype.slice.call(arguments), i = a.length - 1; if (i >= 1 && (typeof a[i] === 'string' || typeof a[i] === 'number')) a[i] = [ String(a[i]) ]; return raw.apply(null, a); }; })(window.E);
-
-return view.extend({
- load: function() { return zm.podkopLiteStatus(); },
- render: function(st) {
-  st = st || {};
-  var wrap = E('div', { 'class': 'zm-page zm-podkoplite-page' }, []);
-  function card(title, body) { wrap.appendChild(E('div', { 'class': 'zm-card' }, [ E('h3', {}, title), body ])); }
-  function refresh() { window.location.reload(); }
-  function action(a, label) {
-   var b = E('button', { 'class': 'cbi-button', 'click': function() {
-    b.disabled = true;
-    zm.podkopLiteAction(a, '').then(function(r) {
-     if (r && r.error) { b.disabled = false; zm.toast(r.error, 'error'); return; }
-     if (a !== 'install' && a !== 'update') { b.disabled = false; zm.toast('Команда выполнена', 'info'); window.setTimeout(refresh, 700); return; }
-     var out = E('pre', { 'class': 'zm-output' }, 'Установка запущена…');
-     card('Ход установки', out);
-     function poll(n) {
-      Promise.all([ zm.jobStatus('podkoplite'), zm.logTail('podkoplite') ]).then(function(v) {
-       var job = v[0] || {}, log = v[1] || {};
-       out.textContent = log.lines || 'Ожидание вывода…';
-       if (job.done) { b.disabled = false; zm.toast(job.rc === '0' ? 'Podkop установлен' : 'Установка завершилась с ошибкой', job.rc === '0' ? 'info' : 'error'); if (job.rc === '0') window.setTimeout(refresh, 1000); return; }
-       if (!job.running || n > 600) { b.disabled = false; zm.toast('Установка прервалась — проверьте журнал', 'error'); return; }
-       window.setTimeout(function() { poll(n + 1); }, 1000);
-      }).catch(function(e) { b.disabled = false; zm.toast('Не удалось получить журнал установки: ' + String(e), 'error'); });
-     }
-     poll(0);
-    }).catch(function(e) { b.disabled = false; zm.toast(String(e), 'error'); });
-   } }, label);
-   return b;
-  }
-  card('Podkop Experimental', E('div', {}, [
-   E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Состояние'), E('strong', {}, st.installed ? 'Установлен' : 'Не установлен') ]),
-   E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Версия'), E('strong', {}, st.version || '—') ]),
-   E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'OpenWrt'), E('strong', {}, st.openwrt || '—') ]),
-   E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Формат пакета / архитектура'), E('strong', {}, (st.family || '—') + ' · ' + (st.arch || 'архитектура не определена')) ]),
-   E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'LuCI-модуль'), E('strong', {}, st.luci_installed ? 'Установлен' : 'Не установлен') ]),
-   E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Служба'), E('strong', {}, st.enabled ? 'Включена' : 'Не включена') ]),
-   st.conflicts && st.conflicts.length ? E('p', { 'class': 'zm-hint' }, 'Обнаружены конфликтующие пакеты: ' + st.conflicts.join(', ') + '. Перед установкой их нужно удалить вручную. Панель не удаляет их автоматически.') : E('p', { 'class': 'zm-hint' }, 'Podkop Experimental работает на собственном backend. Управление ниже использует штатный интерфейс и API установленной версии Podkop.'),
-   E('div', { 'class': 'zm-actions' }, st.installed ? [ action('restart', 'Перезапустить'), action('stop', 'Остановить'), action('start', 'Запустить'), st.enabled ? action('disable', 'Отключить автозапуск') : action('enable', 'Включить автозапуск'), action('update', 'Обновить Podkop') ] : [ action('install', st.busy ? 'Установка выполняется…' : 'Установить с GitHub') ])
-  ]));
-  if (!st.installed) {
-   card('Установка', E('p', { 'class': 'zm-hint' }, 'После установки здесь появится полноценное управление подписками, серверами, правилами, DNS, диагностикой и состоянием Podkop — без перехода на другую страницу LuCI.'));
-   return wrap;
-  }
-  var panel = E('div', { 'class': 'zm-card zm-podkoplite-console' }, [
-   E('h3', {}, 'Управление Podkop'),
-   E('p', { 'class': 'zm-hint' }, 'Встроенная страница Podkop Experimental. Здесь доступны штатные разделы: серверы и подписки, правила и сервисы, настройки, диагностика и панель состояния. Сохранение и применение выполняются штатными средствами Podkop.')
-  ]);
-  var content = E('div', { 'class': 'zm-podkoplite-content' }, [ E('div', { 'class': 'zm-hint' }, 'Загрузка интерфейса Podkop…') ]);
-  panel.appendChild(content);
-  wrap.appendChild(panel);
-  return L.require('view.podkop.podkop').then(function(podkopView) {
-   if (!podkopView || typeof podkopView.render !== 'function') throw new Error('В установленном пакете не найден основной интерфейс Podkop');
-   return Promise.resolve(podkopView.render.call(podkopView)).then(function(nodes) {
-    content.innerHTML = '';
-    (Array.isArray(nodes) ? nodes : [ nodes ]).forEach(function(node) { if (node) content.appendChild(node); });
-    return wrap;
-   });
-  }).catch(function(err) {
-   content.innerHTML = '';
-   content.appendChild(E('p', { 'class': 'alert-message warning' }, 'Не удалось встроить интерфейс Podkop: ' + String(err)));
-   content.appendChild(E('p', { 'class': 'zm-hint' }, 'Проверьте, что пакет luci-app-podkop-exp установлен полностью и файлы /www/luci-static/resources/view/podkop/ доступны. После переустановки обновите страницу Zapret Manager.'));
-   return wrap;
-  });
- }
-});
-
-ZM_INSTALLER_EOF
-chmod 0644 '/www/luci-static/resources/view/zapret-manager/podkoplite.js'
 
 cat > '/www/luci-static/resources/view/zapret-manager/forkozz.js' << 'ZM_INSTALLER_EOF'
 'use strict';
