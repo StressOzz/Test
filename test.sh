@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.115
+# Version: 5.116
 ZM_VERSION_EOF
 set -e
 
@@ -13933,7 +13933,7 @@ podkoplite_status() {
  fam="$(_pl_family)"; arch="$(_pl_arch)"
  _job_running podkoplite && busy=true
  [ -x /etc/init.d/podkop ] && /etc/init.d/podkop enabled 2>/dev/null && en=true
- for c in podkop luci-app-podkop podkop-engine https-dns-proxy nextdns luci-app-xray; do
+ for c in podkop luci-app-podkop podkop-engine podkop-engine-full https-dns-proxy nextdns luci-app-xray; do
   if { command -v apk >/dev/null 2>&1 && apk info -e "$c" >/dev/null 2>&1; } || { command -v opkg >/dev/null 2>&1 && opkg status "$c" 2>/dev/null | grep -q '^Status: install ok installed'; }; then conflicts="$conflicts${conflicts:+,}\"$c\""; fi
  done
  printf '{"installed":%s,"luci_installed":%s,"version":"%s","openwrt":"%s","family":"%s","arch":"%s","enabled":%s,"busy":%s,"conflicts":[%s],"config":%s}\n' "$inst" "$luci" "$(esc "$ver")" "$(esc "$owrt")" "$fam" "$(esc "$arch")" "$en" "$busy" "$conflicts" "$([ -s /etc/config/podkop ] && echo true || echo false)"
@@ -13956,7 +13956,7 @@ _pl_install() {
  local fam arch json tag ver core luci ru coreurl luciurl ruurl tmp=/tmp/podkoplite-install
  arch="$(_pl_arch)"; fam="$(_pl_family)"
  [ -n "$arch" ] || { echo 'ОШИБКА: не удалось определить архитектуру роутера'; return 1; }
- for c in podkop luci-app-podkop podkop-engine https-dns-proxy nextdns luci-app-xray; do
+ for c in podkop luci-app-podkop podkop-engine podkop-engine-full https-dns-proxy nextdns luci-app-xray; do
   if { command -v apk >/dev/null 2>&1 && apk info -e "$c" >/dev/null 2>&1; } || { command -v opkg >/dev/null 2>&1 && opkg status "$c" 2>/dev/null | grep -q '^Status: install ok installed'; }; then echo "ОШИБКА: обнаружен конфликтующий пакет $c. Автоматически удалять его небезопасно — сначала удалите его или разберитесь с DNS."; return 1; fi
  done
  echo '==> Получаем список релизов Podkop Experimental с GitHub'
@@ -13994,7 +13994,7 @@ _pl_install() {
  rm -rf "$tmp"
  /etc/init.d/rpcd reload >/dev/null 2>&1
  rm -f /tmp/luci-indexcache.*
- echo '✓ Podkop Experimental установлен. Полное управление доступно во вкладке PodkopLite Zapret Manager.'
+ echo '✓ Podkop Experimental установлен. Страница Podkop Experimental доступна во вкладке PodkopLite Zapret Manager.'
 }
 _pl_fetch_api() { if command -v curl >/dev/null 2>&1; then curl -fsL --connect-timeout 8 --max-time 30 -A 'Mozilla/5.0' "$_PL_API"; else wget -q -T 30 -U 'Mozilla/5.0' -O - "$_PL_API"; fi; }
 podkoplite_action() {
@@ -48555,6 +48555,8 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"tsc_status",
 					"adblock_status",
 					"steer_status",
+					"podkoplite_status",
+					"podkoplite_config",
 					"forkop_status",
 					"forkop_config_get",
 					"sysinfo_get",
@@ -48673,6 +48675,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"adblock_action",
 					"zm_pages",
 					"steer_action",
+					"podkoplite_action",
 					"forkop_config_set",
 					"forkop_action",
 					"sysinfo_run",
@@ -48732,6 +48735,11 @@ cat > '/usr/share/luci/menu.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF
 		"title": "Forkozz",
 		"order": 27,
 		"action": { "type": "view", "path": "zapret-manager/forkozz" }
+	},
+	"admin/services/zapret-manager/podkoplite": {
+		"title": "PodkopLite",
+		"order": 28,
+		"action": { "type": "view", "path": "zapret-manager/podkoplite" }
 	},
 	"admin/services/zapret-manager/zapret2": {
 		"title": "Zapret2",
@@ -73009,7 +73017,7 @@ return view.extend({
   }
   var panel = E('div', { 'class': 'zm-card zm-podkoplite-console' }, [
    E('h3', {}, 'Управление Podkop'),
-   E('p', { 'class': 'zm-hint' }, 'Полный интерфейс Podkop Experimental встроен непосредственно в эту вкладку Zapret Manager. Здесь доступны все штатные разделы: серверы и подписки, правила и сервисы, настройки, диагностика и панель состояния. Сохранение и применение выполняются штатными средствами Podkop.')
+   E('p', { 'class': 'zm-hint' }, 'Встроенная страница Podkop Experimental. Здесь доступны штатные разделы: серверы и подписки, правила и сервисы, настройки, диагностика и панель состояния. Сохранение и применение выполняются штатными средствами Podkop.')
   ]);
   var content = E('div', { 'class': 'zm-podkoplite-content' }, [ E('div', { 'class': 'zm-hint' }, 'Загрузка интерфейса Podkop…') ]);
   panel.appendChild(content);
