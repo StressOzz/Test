@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.120
+# Version: 5.121
 ZM_VERSION_EOF
 set -e
 
@@ -22308,6 +22308,12 @@ _z2_core_install() {
 	cd /
 	rm -rf "$tmp"
 	if [ "$run" = 1 ]; then
+		# список стратегий Flowseal тянем в фоне уже сейчас: панель после установки
+		# откроется с готовым списком, а не с ожиданием GitHub
+		if [ -r /opt/zapret-manager-luci/mod/fs2.sh ] && command -v _zmL >/dev/null 2>&1; then
+			echo "   → список стратегий Flowseal и fake-файлы обновляем в фоне"
+			( _zmL fs2 >/dev/null 2>&1 && _fs2_prefetch ) >/dev/null 2>&1 </dev/null &
+		fi
 		echo "==> Готово, Zapret2 установлен и запущен за $(_z2_dur $(( $(date +%s) - t0 )))"
 		return 0
 	fi
@@ -24942,6 +24948,10 @@ FS2_DEF_URL="https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/hea
 FS2_ALISTS="https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/lists"
 FS2_REPO="Flowseal/zapret-discord-youtube"
 FS2_BRANCH="main"
+# Списки Flowseal (стратегии, fake-файлы): успешный кэш живёт сутки, после неудачной
+# попытки в GitHub не стучимся 15 минут — панель всё это время показывает кэш/встроенный набор.
+FS2_LIST_TTL=86400
+FS2_LIST_RETRY=900
 
 FS2_GF_DEF="disabled"
 FS2_GF_PORTS="1024-65535"
@@ -26101,7 +26111,7 @@ $want_sec	$FS2_IPSET/$want_file"
 }
 
 _fs2_list_file() {
-	local role="$1" src ex f t
+	local role="$1" src ex f t n
 	case "$role" in
 		user) src="list-general.txt"; ex="list-general-user.txt"; f="$FS2_IPSET/zapret_hosts_user.txt" ;;
 		user_exclude) src="list-exclude.txt"; ex="list-exclude-user.txt"; f="$FS2_IPSET/zapret_hosts_user_exclude.txt" ;;
@@ -26109,19 +26119,34 @@ _fs2_list_file() {
 		discord) src="list-discord.txt"; ex=""; f="$FS2_IPSET/zapret_hosts_discord.txt" ;;
 		*) return 0 ;;
 	esac
-	[ -f "$f" ] || {
+	if [ -f "$f" ]; then
+		n="$(grep -c . "$f" 2>/dev/null || true)"
+		_fs2_say 28 "   · список $role: уже есть локально — $f (${n:-0} строк)"
+	else
 		mkdir -p "$FS2_IPSET" 2>/dev/null
-		_zm_fetch "$FS2_ALISTS/$src" "$f.zmdl" 25 && mv -f "$f.zmdl" "$f" 2>/dev/null
+		if _zm_fetch "$FS2_ALISTS/$src" "$f.zmdl" 25; then
+			mv -f "$f.zmdl" "$f" 2>/dev/null
+			n="$(grep -c . "$f" 2>/dev/null || true)"
+			_fs2_say 28 "   ✓ список $role скачан из Flowseal: lists/$src → $f (${n:-0} строк)"
+		else
+			_fs2_say 28 "   ! список $role не скачался: lists/$src (${ZM_FETCH_ERR:-нет связи}) — будет пустой"
+		fi
 		rm -f "$f.zmdl" 2>/dev/null
 		[ -f "$f" ] || : > "$f" 2>/dev/null
-	}
+	fi
 	if [ -n "$ex" ] && [ -s "$f" ]; then
 		t="$f.zmex"
 		if _zm_fetch "$FS2_ALISTS/$ex" "$t" 20; then
 			grep -v '^[[:space:]]*#' "$t" 2>/dev/null | grep -v '^[[:space:]]*$' |
 				grep -vxF -f "$f" > "$t.new" 2>/dev/null || true
-			[ -s "$t.new" ] && cat "$t.new" >> "$f"
+			if [ -s "$t.new" ]; then
+				n="$(grep -c . "$t.new" 2>/dev/null || true)"
+				_fs2_say 28 "   ✓ исключения $ex: добавлено ${n:-0} доменов в список $role"
+				cat "$t.new" >> "$f"
+			fi
 			rm -f "$t.new"
+		else
+			_fs2_say 28 "   ! исключения $ex не скачались: ${ZM_FETCH_ERR:-нет связи}"
 		fi
 		rm -f "$t"
 	fi
@@ -26209,6 +26234,11 @@ _fs2_blobmap() {
 			print name "\t" file
 		}' "$f" > "$f.map" 2>/dev/null
 	[ -s "$f.map" ] && FS2_BLMAPF="$f.map"
+	if [ -n "$FS2_BLMAPF" ]; then
+		_fs2_say 14 "   · карта блобов blobs.lua (Flowseal): соответствий $(grep -c . "$FS2_BLMAPF" 2>/dev/null || true)"
+	else
+		_fs2_say 14 "   · карта блобов blobs.lua не получена — алиасы blob= разбираем как есть"
+	fi
 	return 0
 }
 
@@ -26245,12 +26275,14 @@ _fs2_blob_path() {
 	local b="$1" f u
 	f="$FS2_FAKE/$b"
 	if [ -s "$f" ] && [ "$(wc -c < "$f" 2>/dev/null)" -ge 1 ]; then
+		_fs2_say 40 "   · блоб $b — уже есть: $f"
 		printf '%s' "$f"
 		return 0
 	fi
 	mkdir -p "$FS2_BLOB" 2>/dev/null || return 1
 	f="$FS2_BLOB/$b"
 	if [ -s "$f" ] && [ "$(wc -c < "$f" 2>/dev/null)" -ge 1 ]; then
+		_fs2_say 40 "   · блоб $b — уже скачан: $f"
 		printf '%s' "$f"
 		return 0
 	fi
@@ -26263,6 +26295,7 @@ _fs2_blob_path() {
 			if _zm_fetch "$u" "$f.zmdl" 40 && [ "$(wc -c < "$f.zmdl" 2>/dev/null)" -ge 1 ]; then
 				mv -f "$f.zmdl" "$f"
 				chmod 0644 "$f" 2>/dev/null
+				_fs2_say 40 "   ✓ блоб $b скачан из Flowseal: bin/$b → $f"
 				printf '%s' "$f"
 				return 0
 			fi
@@ -26357,8 +26390,14 @@ _fs2_lua_fetch() {
 	local name="$1" f u
 	case "$name" in ''|*/*) return 1 ;; esac
 	f="$FS2_LUA/$name"
-	if [ -s "$f" ]; then FS2_LUA_HIT="$f"; return 0; fi
-	if [ -s "/opt/zapret2/lua/$name" ]; then FS2_LUA_HIT="/opt/zapret2/lua/$name"; return 0; fi
+	if [ -s "$f" ]; then
+		_fs2_say 56 "   · lua $name — уже скачана: $f"
+		FS2_LUA_HIT="$f"; return 0
+	fi
+	if [ -s "/opt/zapret2/lua/$name" ]; then
+		_fs2_say 56 "   · lua $name — из комплекта Zapret2: /opt/zapret2/lua/$name"
+		FS2_LUA_HIT="/opt/zapret2/lua/$name"; return 0
+	fi
 	mkdir -p "$FS2_LUA" 2>/dev/null
 	for u in \
 		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/lua/$name" \
@@ -26369,6 +26408,7 @@ _fs2_lua_fetch() {
 			if _zm_fetch "$u" "$f.zmdl" 30 && grep -q 'function' "$f.zmdl" 2>/dev/null; then
 				mv -f "$f.zmdl" "$f"
 				chmod 0644 "$f" 2>/dev/null
+				_fs2_say 56 "   ✓ lua $name скачана из Flowseal: lua/$name → $f"
 				FS2_LUA_HIT="$f"
 				return 0
 			fi
@@ -26419,6 +26459,10 @@ _fs2_log() {
 	printf '%s\n' "$*" >> "$FS2_DIR/job.log" 2>/dev/null
 	printf '%s\n' "$pct" > "$FS2_DIR/job.pct" 2>/dev/null
 }
+
+# Подробности хода замены пишем только внутри самой замены (FS2_TALK=1 в do_fs2_replace):
+# предпросмотр и проверка в этот журнал не пишут.
+_fs2_say() { [ "${FS2_TALK:-0}" = 1 ] || return 0; _fs2_log "$1" "$2"; }
 
 _fs2_job_done() {
 	printf '%s\n' "$1" > "$FS2_DIR/job.result" 2>/dev/null
@@ -26472,24 +26516,38 @@ tls_clienthello_www_google_com_2.bin
 tls_clienthello_www_google_com_3.bin
 tls_clienthello_www_sferum_ru.bin"
 
-fs2_bins() {
-	local f="$FS2_DIR/bins" now age n sep=""
-	mkdir -p "$FS2_DIR" 2>/dev/null
+_fs2_bins_need_refresh() {
+	local now age atry=999999
 	now="$(date +%s)"
-	age=999999
-	[ -s "$f" ] && age=$((now - $(date -r "$f" +%s 2>/dev/null || echo 0)))
-	if [ "$age" -gt 86400 ]; then
-		if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$f.zmdl" 25; then
-			tr '{},' '\n\n\n' < "$f.zmdl" |
-				sed -n 's/.*"path": *"bin\/\([^"]*\.bin\)".*/\1/p' |
-				awk 'NF && !seen[$0]++' | sort > "$f.new"
-			[ -s "$f.new" ] && mv -f "$f.new" "$f"
-			rm -f "$f.new" "$f.zmdl"
-		fi
+	if [ -f "$FS2_DIR/bins.ok" ]; then
+		age=$((now - $(date -r "$FS2_DIR/bins.ok" +%s 2>/dev/null || echo 0)))
+		[ "$age" -gt "$FS2_LIST_TTL" ] || return 1
 	fi
+	[ -f "$FS2_DIR/bins.try" ] && atry=$((now - $(date -r "$FS2_DIR/bins.try" +%s 2>/dev/null || echo 0)))
+	[ "$atry" -gt "$FS2_LIST_RETRY" ]
+}
+
+_fs2_bsay() {
+	mkdir -p "$FS2_DIR" 2>/dev/null
+	printf '%s\n' "$*" > "$FS2_DIR/bins.status" 2>/dev/null
+	printf '%s\n' "$*"
+}
+
+# Список fake-файлов для полей «Фейк game / Фейк discord»: мгновенно из кэша или
+# встроенного набора, обновление из GitHub — фоновой задачей fs2bins.
+fs2_bins() {
+	local f="$FS2_DIR/bins" refr=false sep="" n
+	mkdir -p "$FS2_DIR" "$JOBS_DIR" 2>/dev/null
 	[ -s "$f" ] || printf '%s\n' "$FS2_BINS" > "$f"
-	printf '{"ok":true,"game":"%s","discord":"%s","items":[' \
-		"$(esc "${FS2_OVRG:-$FS2_FAKE_GAME_DEF}")" "$(esc "${FS2_OVRD:-$FS2_FAKE_DISC_DEF}")"
+	if command -v _job_running >/dev/null 2>&1 && _job_running fs2bins; then
+		refr=true
+	elif _fs2_bins_need_refresh; then
+		: > "$FS2_DIR/bins.try" 2>/dev/null
+		job_start fs2bins do_fs2_bins_refresh >/dev/null 2>&1
+		refr=true
+	fi
+	printf '{"ok":true,"refreshing":%s,"game":"%s","discord":"%s","items":[' \
+		"$refr" "$(esc "${FS2_OVRG:-$FS2_FAKE_GAME_DEF}")" "$(esc "${FS2_OVRD:-$FS2_FAKE_DISC_DEF}")"
 	while IFS= read -r n; do
 		[ -n "$n" ] || continue
 		case "$n" in ACTIVE_GAME_UDP.bin|ACTIVE_DISCORD_UDP.bin) continue ;; esac
@@ -26497,6 +26555,49 @@ fs2_bins() {
 		sep=","
 	done < "$f"
 	printf ']}\n'
+}
+
+# Фоновая задача fs2bins: взять у Flowseal список bin/*.bin (api.github.com, затем jsdelivr).
+do_fs2_bins_refresh() {
+	local f="$FS2_DIR/bins" tmp="$JOBS_DIR/fs2bins.tree.$$" new="$JOBS_DIR/fs2bins.new.$$" got=0 src="" ok=0
+	mkdir -p "$FS2_DIR" "$JOBS_DIR" 2>/dev/null
+	: > "$FS2_DIR/bins.try" 2>/dev/null
+	rm -f "$tmp" "$new"
+	_fs2_bsay "==> Обновляем список fake-файлов Flowseal"
+	_fs2_bsay "   · источник: github.com/$FS2_REPO, папка bin, ветка $FS2_BRANCH"
+	_fs2_bsay "   → запрос 1/2: api.github.com — дерево репозитория"
+	if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$tmp" 25; then
+		tr '{},' '\n\n\n' < "$tmp" |
+			sed -n 's/.*"path": *"bin\/\([^"]*\.bin\)".*/\1/p' |
+			awk 'NF && !seen[$0]++' | sort > "$new"
+		src="api.github.com"
+	else
+		_fs2_bsay "   ! api.github.com не ответил: ${ZM_FETCH_ERR:-не ответил}"
+		_fs2_bsay "   → запрос 2/2: data.jsdelivr.com — список файлов пакета"
+		rm -f "$tmp"
+		if _zm_fetch "https://data.jsdelivr.com/v1/package/gh/$FS2_REPO@$FS2_BRANCH" "$tmp" 25; then
+			tr '{},' '\n\n\n' < "$tmp" |
+				sed -n 's/.*"name": *"\([^"]*\.bin\)".*/\1/p' |
+				awk 'NF && !seen[$0]++' | sort > "$new"
+			src="data.jsdelivr.com"
+		else
+			_fs2_bsay "   ! data.jsdelivr.com не ответил: ${ZM_FETCH_ERR:-не ответил}"
+		fi
+	fi
+	[ -s "$new" ] && got="$(grep -c . "$new" 2>/dev/null || true)"
+	if [ "${got:-0}" -gt 0 ]; then
+		mv -f "$new" "$f"
+		_fs2_bsay "   ✓ получено файлов bin/*.bin: $got ($src)"
+		_fs2_bsay "==> Список fake-файлов обновлён: $got"
+		: > "$FS2_DIR/bins.ok" 2>/dev/null
+		ok=1
+	else
+		[ -s "$f" ] || printf '%s\n' "$FS2_BINS" > "$f"
+		_fs2_bsay "   ! GitHub не отдал список — остаётся встроенный"
+		_fs2_bsay "==> ОШИБКА: список fake-файлов не обновлён"
+	fi
+	rm -f "$tmp" "$new" 2>/dev/null
+	[ "$ok" = 1 ]
 }
 
 _fs2_drop_legacy() {
@@ -26627,35 +26728,119 @@ _fs2_blob_meta_lua() {
 		END { print (p == "" ? "-" : p) }'
 }
 
-fs2_list() {
-	local tmp="$JOBS_DIR/fs2.tree.$$" now age n sep=""
-	mkdir -p "$FS2_BAT" || return 1
+_fs2_list_need_refresh() {
+	local now age atry=999999
 	now="$(date +%s)"
-	age=999999
-	[ -s "$FS2_LIST" ] && age=$((now - $(date -r "$FS2_LIST" +%s 2>/dev/null || echo 0)))
-	if [ "$age" -gt 86400 ]; then
-		if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$tmp" 25; then
-			tr '{},' '\n\n\n' < "$tmp" |
-				sed -n 's/.*"path": *"\(general[^"]*\.bat\)".*/\1/p' > "$FS2_LIST.new"
-		elif _zm_fetch "https://data.jsdelivr.com/v1/package/gh/$FS2_REPO@$FS2_BRANCH" "$tmp" 25; then
-			tr '{},' '\n\n\n' < "$tmp" |
-				sed -n 's/.*"name": *"\(general[^"]*\.bat\)".*/\1/p' > "$FS2_LIST.new"
-		fi
-		[ -s "$FS2_LIST.new" ] && { printf '%s\n' "$FS2_ALIST"; cat "$FS2_LIST.new"; } |
-			awk 'NF && !seen[$0]++' > "$FS2_LIST.zm" && mv -f "$FS2_LIST.zm" "$FS2_LIST"
-		rm -f "$FS2_LIST.new" "$tmp"
+	if [ -f "$FS2_DIR/list.ok" ]; then
+		age=$((now - $(date -r "$FS2_DIR/list.ok" +%s 2>/dev/null || echo 0)))
+		[ "$age" -gt "$FS2_LIST_TTL" ] || return 1
 	fi
+	[ -f "$FS2_DIR/list.try" ] && atry=$((now - $(date -r "$FS2_DIR/list.try" +%s 2>/dev/null || echo 0)))
+	[ "$atry" -gt "$FS2_LIST_RETRY" ]
+}
+
+_fs2_lsay() {
+	mkdir -p "$FS2_DIR" 2>/dev/null
+	printf '%s\n' "$*" > "$FS2_DIR/list.status" 2>/dev/null
+	printf '%s\n' "$*"
+}
+
+# Список стратегий отдаём мгновенно — то, что уже есть (встроенный набор + кэш с GitHub).
+# Кэша нет или он старше суток — запускаем фоновую задачу fs2list и сразу отдаём то, что
+# есть; панель сама подхватит обновлённый список, когда задача закончится, без перезагрузки.
+fs2_list() {
+	local sep="" n ws_on=true refr=false st="" updated=0 total=0
+	mkdir -p "$FS2_BAT" "$FS2_DIR" "$JOBS_DIR" 2>/dev/null || return 1
 	[ -s "$FS2_LIST" ] || printf '%s\n' "$FS2_ALIST" > "$FS2_LIST"
-	ws_on=true
+	if command -v _job_running >/dev/null 2>&1 && _job_running fs2list; then
+		refr=true
+	elif _fs2_list_need_refresh; then
+		: > "$FS2_DIR/list.try" 2>/dev/null
+		job_start fs2list do_fs2_list_refresh >/dev/null 2>&1
+		refr=true
+	fi
+	[ -s "$FS2_DIR/list.status" ] && st="$(tail -n 1 "$FS2_DIR/list.status" 2>/dev/null)"
+	[ -f "$FS2_DIR/list.ok" ] && updated="$(date -r "$FS2_DIR/list.ok" +%s 2>/dev/null || echo 0)"
+	total="$(grep -c . "$FS2_LIST" 2>/dev/null || true)"
 	_ws_off && ws_on=false
-	printf '{"ok":true,"ws_on":%s,"ulist":%s,%s"last":{%s},"now":"%s","items":[' \
-		"$ws_on" "$(_fs2_ulist_cur)" "$(_fs2_cur_json)" "$(_fs2_last_json)" "$(esc "$(_fs2_cur)")"
+	printf '{"ok":true,"refreshing":%s,"status":"%s","updated":%s,"total":%s,"ws_on":%s,"ulist":%s,%s"last":{%s},"now":"%s","items":[' \
+		"$refr" "$(esc "$st")" "${updated:-0}" "${total:-0}" "$ws_on" "$(_fs2_ulist_cur)" "$(_fs2_cur_json)" "$(_fs2_last_json)" "$(esc "$(_fs2_cur)")"
 	while IFS= read -r n; do
 		[ -n "$n" ] || continue
 		printf '%s{"path":"%s","name":"%s"}' "$sep" "$(esc "$n")" "$(esc "$(_fs2_short "$n")")"
 		sep=","
 	done < "$FS2_LIST"
 	printf ']}\n'
+}
+
+# Фоновая задача fs2list: забрать у Flowseal список general*.bat и обновить кэш.
+# Каждый шаг пишет в $FS2_DIR/list.status — панель показывает эту строку под селектом.
+do_fs2_list_refresh() {
+	local tmp="$JOBS_DIR/fs2list.tree.$$" new="$JOBS_DIR/fs2list.new.$$" old="$JOBS_DIR/fs2list.old.$$"
+	local got=0 src="" added=0 total=0 ok=0
+	mkdir -p "$FS2_DIR" "$FS2_BAT" "$JOBS_DIR" 2>/dev/null
+	: > "$FS2_DIR/list.try" 2>/dev/null
+	[ -s "$FS2_LIST" ] && cp -f "$FS2_LIST" "$old" 2>/dev/null || printf '%s\n' "$FS2_ALIST" > "$old"
+	rm -f "$tmp" "$new"
+	_fs2_lsay "==> Обновляем список стратегий Flowseal"
+	_fs2_lsay "   · источник: github.com/$FS2_REPO, ветка $FS2_BRANCH"
+	_fs2_lsay "   → запрос 1/2: api.github.com — дерево репозитория"
+	if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$tmp" 25; then
+		tr '{},' '\n\n\n' < "$tmp" |
+			sed -n 's/.*"path": *"\(general[^"]*\.bat\)".*/\1/p' > "$new"
+		src="api.github.com"
+	else
+		_fs2_lsay "   ! api.github.com не ответил: ${ZM_FETCH_ERR:-не ответил}"
+		_fs2_lsay "   → запрос 2/2: data.jsdelivr.com — список файлов пакета"
+		rm -f "$tmp"
+		if _zm_fetch "https://data.jsdelivr.com/v1/package/gh/$FS2_REPO@$FS2_BRANCH" "$tmp" 25; then
+			tr '{},' '\n\n\n' < "$tmp" |
+				sed -n 's/.*"name": *"\(general[^"]*\.bat\)".*/\1/p' > "$new"
+			src="data.jsdelivr.com"
+		else
+			_fs2_lsay "   ! data.jsdelivr.com не ответил: ${ZM_FETCH_ERR:-не ответил}"
+		fi
+	fi
+	[ -s "$new" ] && got="$(grep -c . "$new" 2>/dev/null || true)"
+	if [ "${got:-0}" -gt 0 ]; then
+		_fs2_lsay "   ✓ получено имён general*.bat: $got ($src)"
+		{ printf '%s\n' "$FS2_ALIST"; cat "$new"; } | awk 'NF && !seen[$0]++' > "$FS2_LIST.zm" &&
+			mv -f "$FS2_LIST.zm" "$FS2_LIST"
+		added="$(awk 'NR == FNR { a[$0] = 1; next } !($0 in a)' "$old" "$FS2_LIST" 2>/dev/null | grep -c . 2>/dev/null || true)"
+		[ "${added:-0}" -gt 0 ] && _fs2_lsay "   ✓ новых имён в списке: $added"
+		total="$(grep -c . "$FS2_LIST" 2>/dev/null || true)"
+		_fs2_lsay "   · всего в списке: ${total:-0} (встроенных в панель: $(printf '%s\n' "$FS2_ALIST" | grep -c . || true))"
+		_fs2_lsay "==> Список стратегий обновлён: ${total:-0}"
+		: > "$FS2_DIR/list.ok" 2>/dev/null
+		ok=1
+	else
+		total="$(grep -c . "$FS2_LIST" 2>/dev/null || true)"
+		_fs2_lsay "   ! GitHub не отдал список — остаётся прежний"
+		_fs2_lsay "   · в списке: ${total:-0} имён (встроенных в панель: $(printf '%s\n' "$FS2_ALIST" | grep -c . || true))"
+		_fs2_lsay "   · следующая попытка — через $((FS2_LIST_RETRY / 60)) мин"
+		_fs2_lsay "==> ОШИБКА: список стратегий не обновлён"
+	fi
+	rm -f "$tmp" "$new" "$old" "$FS2_LIST.zm" 2>/dev/null
+	[ "$ok" = 1 ]
+}
+
+# Запустить фоновое обновление списков, если кэш пуст или устарел.
+# Вызывается после установки Zapret2: панель откроется уже с готовым списком.
+_fs2_prefetch() {
+	mkdir -p "$FS2_DIR" "$JOBS_DIR" 2>/dev/null
+	if command -v _job_running >/dev/null 2>&1 && _job_running fs2list; then
+		:
+	elif _fs2_list_need_refresh; then
+		: > "$FS2_DIR/list.try" 2>/dev/null
+		job_start fs2list do_fs2_list_refresh >/dev/null 2>&1
+	fi
+	if command -v _job_running >/dev/null 2>&1 && _job_running fs2bins; then
+		:
+	elif _fs2_bins_need_refresh; then
+		: > "$FS2_DIR/bins.try" 2>/dev/null
+		job_start fs2bins do_fs2_bins_refresh >/dev/null 2>&1
+	fi
+	return 0
 }
 
 _fs2_get() {
@@ -26665,9 +26850,11 @@ _fs2_get() {
 	mkdir -p "$FS2_BAT" || return 1
 	f="$FS2_BAT/$(printf '%s' "$p" | sed 's/[^A-Za-z0-9._-]/_/g')"
 	if [ -s "$f" ] && grep -qE -- '--name=|winws\.exe' "$f" 2>/dev/null; then
+		_fs2_say 8 "   · файл стратегии уже в кэше: $p"
 		printf '%s' "$f"
 		return 0
 	fi
+	_fs2_say 8 "   → скачиваем файл стратегии с GitHub: $p"
 	enc="$(_fs2_enc "$p")"
 	for u in \
 		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/$enc" \
@@ -26677,6 +26864,7 @@ _fs2_get() {
 			rm -f "$f.zmdl"
 			if _zm_fetch "$u" "$f.zmdl" 30 && grep -qE -- '--name=|winws\.exe' "$f.zmdl" 2>/dev/null; then
 				mv -f "$f.zmdl" "$f"
+				_fs2_say 8 "   ✓ файл стратегии скачан: $p → $f"
 				printf '%s' "$f"
 				return 0
 			fi
@@ -26864,9 +27052,10 @@ do_fs2_replace() {
 	local f out map need role_map body bl sec role lname lp n skipn total rc tcp udp gmf
 	local drop missing_bl missing_lua p h meta en cur vsec blst res_json
 	local badded=0 benabled=0 bdl=0 bskip=0 fixed=0 ladded=0
-	local dmap dxmap imap dline df hsh ips ipf domn ipn lsec dkeep ulw ulm fpnow
+	local dmap dxmap imap dline df hsh ips ipf domn ipn lsec dkeep ulw ulm fpnow nblk
 	_fs2_job_reset
-	_fs2_log 3 "==> Ставим стратегию Flowseal: $path"
+	FS2_TALK=1
+	_fs2_log 3 "==> Конвертируем стратегию Flowseal «$(_fs2_short "$path")» в конфиг Zapret2"
 	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
 	case "$path" in general*.bat) ;; *) _fs2_err "неверный файл Flowseal"; return 1 ;; esac
 	case "$gf" in disabled|tcp|udp|all) ;; *) gf="$FS2_GF_DEF" ;; esac
@@ -26879,14 +27068,16 @@ do_fs2_replace() {
 	FS2_OVRG="$ovg"; FS2_OVRD="$ovd"
 	mkdir -p "$FS2_DIR" 2>/dev/null
 	case "$ul" in 0|1) printf '%s\n' "$ul" > "$FS2_DIR/ulist" ;; esac
+	_fs2_log 5 "   · файл: $path · игровой фильтр: $gf · YouTube WS: ${FS2_YTWS:-disabled} · фейк game: $ovg · фейк discord: $ovd"
 
 	_fs2_drop_legacy
-	_fs2_log 8 "   ✓ файл стратегии на месте"
 	f="$(_fs2_get "$path")" || { _fs2_err "файл не скачался: $FS2_ERR"; return 1; }
-	_fs2_log 15 "   ✓ блоки разобраны"
+	_fs2_log 10 "   ✓ файл .bat на месте: $f"
 	_fs2_blobmap
 	out="$(_fs2_parse_ytws "$gf" "$gft" "$gfu" "$f")"
 	[ -n "$out" ] || { _fs2_err "файл не разобрался"; return 1; }
+	nblk="$(printf '%s\n' "$out" | awk -F'\t' '$1 != 0 && $2 == "NAME" { n++ } END { print n + 0 }')"
+	_fs2_log 15 "   ✓ .bat разобран: блоков с --name ${nblk:-0} → секции конфига Zapret2"
 	mkdir -p "$ZM_STATE_DIR" "$FS2_IPSET" "$FS2_BLOB"
 	FS2_LMAP="$(_fs2_list_map)"
 
@@ -26936,7 +27127,9 @@ do_fs2_replace() {
 		_fs2_err "в этом файле нет ни одной переносимой стратегии"
 		return 1
 	}
+	_fs2_log 23 "   ✓ секций стратегий к записи: $(wc -l < "$map" | tr -d ' ')"
 
+	_fs2_log 24 "   → списки доменов и IP:"
 	while IFS= read -r role; do
 		[ -n "$role" ] || continue
 		sec="$(_fs2_ensure_list "$role")" || {
@@ -26995,7 +27188,7 @@ E
 
 	ipf="$FS2_IPSET/ipset-all.txt"
 
-
+	_fs2_log 38 "   → fake-файлы (blob-секции):"
 	for bl in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "BLOB" { print $3 }' | sort -u); do
 		case "$bl" in ''|*/*) continue ;; esac
 		sec="blob_$(printf '%s' "${bl%.bin}" | sed 's/[^A-Za-z0-9]/_/g')"
@@ -27020,6 +27213,7 @@ E
 
 	lp="$ZM_STATE_DIR/fs2.luakeep.$$"
 	: > "$lp"
+	_fs2_log 54 "   → lua-скрипты:"
 	for lname in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "LUA" { print $3 }' | sort -u); do
 		[ -n "$lname" ] || continue
 		sec="$(_fs2_lua_sec "$lname")"
@@ -27134,6 +27328,7 @@ E
 	tcp="$(_fs2_ports_calc "$out" tcp)"
 	udp="$(_fs2_ports_calc "$out" udp)"
 	[ -n "$tcp" ] && [ -n "$udp" ] && _fs2_ports_write "$tcp" "$udp"
+	_fs2_say 64 "   · порты захвата из --wf-tcp-out/--wf-udp-out: TCP ${tcp:-—} / UDP ${udp:-—}"
 
 	if [ ! -s "$body" ]; then
 		[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$gmf" "$lp" "$body"
@@ -27157,7 +27352,8 @@ E
 		fi
 		rm -f "$body.u"
 	fi
-	_fs2_log 70 "   ✓ стратегии записаны в /etc/config/zapret2"
+	_fs2_log 68 "   ✓ собрано секций: стратегий $(grep -c '^config strategy ' "$body" 2>/dev/null || true), блобов $(grep -c '^config blob ' "$body" 2>/dev/null || true), lua $(grep -c '^config luascript ' "$body" 2>/dev/null || true), списков $(grep -c '^config list ' "$body" 2>/dev/null || true)"
+	_fs2_log 70 "   → записываем /etc/config/zapret2 и перезапускаем Zapret2"
 	FS2_RUN=false
 	rc=0
 	_fs2_put "$body" || rc=1
@@ -27168,6 +27364,7 @@ E
 		return 1
 	fi
 	_fs2_stamp_put flowseal "$(_fs2_short "$path")"
+	_fs2_log 74 "   ✓ конфиг записан: /etc/config/zapret2"
 	fpnow="$(sed -n 3p "$FS2_DIR/applied" 2>/dev/null)"
 
 	if [ -s "$gmf" ]; then
@@ -27243,7 +27440,7 @@ E
 		"$(esc "$(printf '%s' "$missing_bl" | sed 's/^ //; s/ /, /g')")" \
 		"$(esc "$(printf '%s' "$missing_lua" | sed 's/^ //; s/ /, /g')")" \
 		"$badded" "$benabled" "$bdl" "$fixed" "$ladded" "$bad" "$FS2_RUN" "$fpnow")"
-	_fs2_log 98 "==> Готово: встало блоков $n, пропущено $skipn"
+	_fs2_log 98 "==> Готово: блоков стратегий в конфиге $n, пропущено $skipn"
 	printf '%s\n' "$res_json"
 	_fs2_job_done "$res_json"
 }
@@ -48708,7 +48905,8 @@ call_method() {
 		z2_strat_block_get)             json_get_var name name; "$BACKEND" z2_strat_block_get "$name" ;;
 		z2_strat_block_set)             json_get_var name name; json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2stratblk z2_strat_block_set "$name" ;;
 		z2_blob_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2blob z2_blob_set ;;
-		fs2_list)                     "$BACKEND" _zmj_spawn fs2list fs2_list ;;
+		# fs2_list отвечает сразу (кэш + встроенный список), сеть уходит в фоновую задачу fs2list
+		fs2_list)                     "$BACKEND" fs2_list ;;
 		fs2_preview)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; "$BACKEND" _zmj_spawn fs2prev fs2_preview "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" ;;
 		fs2_replace)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; json_get_var ul ulist; "$BACKEND" fs2_replace "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" "$ul" ;;
 		fs2_bins)                     "$BACKEND" fs2_bins ;;
@@ -64749,6 +64947,9 @@ function z2StratCard(view) {
 
 		function z2FlowsealCard(view) {
 			var busy = false, poll = null, ulOn = false, cur = {}, guardUntil = 0;
+			// опрос фонового обновления списков: стратегий (fs2list) и fake-файлов (fs2bins).
+			// Форму они не блокируют — просто подменяют пункты, когда список придёт.
+			var listPoll = null, binsPoll = null;
 			// pendingTok — метка запуска: итог берём только от своей замены,
 			// pendingStart — когда нажали «Применить» (для проверки «задача умерла»)
 			var pendingTok = '', pendingStart = 0;
@@ -64778,6 +64979,8 @@ function z2StratCard(view) {
 			var checkB = E('button', { 'class': 'cbi-button', 'click': function() { runCheck(); } }, 'Проверить');
 			var note = E('p', { 'class': 'zm-hint zm-fs2-note', 'style': 'margin:8px 0 0' });
 			var whyEl = E('p', { 'class': 'zm-hint zm-fs2-why', 'style': 'margin:8px 0 0; display:none' });
+			// строка состояния списка стратегий: что уже есть, откуда и идёт ли обновление
+			var lstat = E('div', { 'class': 'zm-fs2-lstat' });
 			var logEl = E('pre', { 'class': 'zm-log' });
 			var YT = {
 				'ws-disorder': 'disorder',
@@ -65015,15 +65218,72 @@ function z2StratCard(view) {
 			function loadBins() {
 				return zm.fs2Bins().then(function(r) {
 					if (!r || !r.items || !r.items.length) return;
-					fillSel(gameSel, r.items, r.game);
-					fillSel(discSel, r.items, r.discord);
+					var kg = gameSel.value, kd = discSel.value;
+					fillSel(gameSel, r.items, kg || r.game);
+					fillSel(discSel, r.items, kd || r.discord);
+					// роутер обновляет список в фоне — ещё раз спросим, когда он закончит
+					if (r.refreshing && !binsPoll) binsPoll = setTimeout(function() { binsPoll = null; loadBins(); }, 2500);
 				}).catch(function() {});
+			}
+
+			// Строка под селектом «Стратегия»: сколько файлов в списке, откуда он.
+			// Пока роутер обновляет список с GitHub — спиннер и текущий шаг, форма при этом живая.
+			function drawLstat(res) {
+				var r = res || {}, n = (r.items || []).length, upd = Number(r.updated) || 0;
+				var st = String(r.status || ''), d, when = '', p2 = function(x) { return (x < 10 ? '0' : '') + x; };
+				lstat.innerHTML = '';
+				if (r.refreshing) {
+					lstat.className = 'zm-fs2-lstat zm-fs2-lstat-on zm-fs2-lstat-run';
+					lstat.appendChild(E('span', { 'class': 'zm-fs2-spin' }));
+					lstat.appendChild(E('span', {}, 'Обновляем список с GitHub' + (st ? ' — ' + st.replace(/^[\s→✓·!=—–-]+/, '') : '…')));
+					return;
+				}
+				if (!n) { lstat.className = 'zm-fs2-lstat'; return; }
+				if (upd) {
+					d = new Date(upd * 1000);
+					when = ' · обновлён ' + p2(d.getDate()) + '.' + p2(d.getMonth() + 1) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
+				}
+				lstat.appendChild(E('span', {}, 'Стратегий в списке: ' + n + when));
+				if (/ОШИБКА|не обновл/i.test(st)) lstat.appendChild(E('span', { 'class': 'zm-fs2-lstat-warn' }, 'GitHub недоступен — показан кэш'));
+				lstat.className = 'zm-fs2-lstat zm-fs2-lstat-on';
+			}
+
+			// Пришёл обновлённый список — перерисовываем пункты, выбранный файл сохраняем.
+			function softList(res) {
+				var files = res.items || [], c = res.cur || {}, old = fileSel.value;
+				var has = function(x) { return !!x && files.some(function(f) { return f.path === x; }); };
+				fileSel.innerHTML = '';
+				files.forEach(function(f) {
+					var o = document.createElement('option');
+					o.value = f.path;
+					o.textContent = f.name + (c.origin === 'flowseal' && c.path === f.path ? '  ·  установлена' : '');
+					fileSel.appendChild(o);
+				});
+				if (has(old)) fileSel.value = old;
+				else if (has(c.path)) fileSel.value = c.path;
+				if (fileSel.zmTip) fileSel.zmTip();
+				refreshB();
+				drawLstat(res);
+			}
+
+			// Роутер обновляет список в фоне (задача fs2list). Раз в 2 с спрашиваем, готов ли он,
+			// и как только обновление закончилось — подставляем список без перезагрузки страницы.
+			function listWatch() {
+				if (listPoll) return;
+				listPoll = setInterval(function() {
+					zm.fs2List().then(function(res) {
+						if (!res || !res.items) return;
+						if (res.refreshing) { drawLstat(res); return; }
+						clearInterval(listPoll); listPoll = null;
+						softList(res);
+					}).catch(function() {});
+				}, 2000);
 			}
 
 			// Один запрос при открытии вкладки: список файлов + что стоит сейчас. Дальше — только по «Применить стратегию».
 			function loadFiles(keepPick) {
 				var pick = keepPick ? String(fileSel.value || '') : '';
-				if (!fileSel.options.length) say('Спрашиваем список стратегий у GitHub…');
+				if (!fileSel.options.length) say('Получаем список стратегий…');
 				return zm.fs2List().then(function(res) {
 					if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
 					var files = res.items || [], last = res.last || {}, c = res.cur || {};
@@ -65062,6 +65322,9 @@ function z2StratCard(view) {
 						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', ports_tcp: c.ports_tcp || '', ports_udp: c.ports_udp || '', blocks: c.blocks || '', path: c.path || ''
 					};
 					drawCur();
+					drawLstat(res);
+					// список обновляется на роутере в фоне — сами подхватим новый, когда придёт
+					if (res.refreshing) listWatch();
 					say('');
 					// не было ни одной замены — пустой снимок, кнопка сразу живая
 					base = last.path ? snap() : '';
@@ -65286,7 +65549,7 @@ function z2StratCard(view) {
 				curBox,
 				// Все поля в одном блоке: подписи одной колонкой, поля одной ширины.
 				E('div', { 'class': 'zm-fs2-form' }, [
-					fsRow('Стратегия', fileSel),
+					fsRow('Стратегия', E('div', { 'class': 'zm-fs2-selw' }, [ fileSel, lstat ])),
 					fsRow('Игровой фильтр', gfSel),
 					fsRow('Порты игры', E('div', { 'class': 'zm-fs2-ports' }, [ tcpWrap, gfTcp, udpWrap, gfUdp ])),
 					fsRow('Фейк game', gameSel),
@@ -66093,6 +66356,19 @@ html.zm-theme-dark .zm-fs2-cur-tag-warn { color: #d29922; border-color: rgba(210
 .zm-fs2-note { opacity: .8; }
 .zm-fs2-note.zm-fs2-note-bad { opacity: 1; color: #cf222e; }
 html.zm-theme-dark .zm-fs2-note.zm-fs2-note-bad { color: #ff7b72; }
+/* Строка состояния списка стратегий под селектом: во время фонового обновления с GitHub
+   крутится спиннер и видно текущий шаг, а форма остаётся живой — список уже можно выбирать. */
+.zm-fs2-selw { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.zm-fs2-lstat { display: none; align-items: center; gap: 6px; min-width: 0; font-size: 11.5px; line-height: 1.4; opacity: .68; }
+.zm-fs2-lstat.zm-fs2-lstat-on { display: flex; flex-wrap: wrap; }
+.zm-fs2-lstat.zm-fs2-lstat-run { color: #0969da; opacity: .95; }
+html.zm-theme-dark .zm-fs2-lstat.zm-fs2-lstat-run { color: #58a6ff; }
+.zm-fs2-lstat-warn { color: #9a6700; }
+html.zm-theme-dark .zm-fs2-lstat-warn { color: #d29922; }
+.zm-fs2-spin { flex: none; width: 11px; height: 11px; box-sizing: border-box; border-radius: 50%;
+	border: 2px solid rgba(127,127,127,.3); border-top-color: #0969da; animation: zm-mon-spin .8s linear infinite; }
+html.zm-theme-dark .zm-fs2-spin { border-top-color: #58a6ff; }
+@media (prefers-reduced-motion: reduce) { .zm-fs2-spin { animation: none; } }
 /* «Заменить»: ничего не трогали — кнопка спит; что-то поменяли — слегка краснеет и оживает.
    !important нужен: темы (micro, ink, oled…) перекрывают .cbi-button-action своими правилами. */
 .zm-z2-fs2 .zm-actions .cbi-button { transition: background-color .18s ease, border-color .18s ease, color .18s ease; }
