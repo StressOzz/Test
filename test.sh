@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.116
+# Version: 5.120
 ZM_VERSION_EOF
 set -e
 
@@ -2703,7 +2703,6 @@ _z2_stop() {
 	# 3. правила снимаем у настоящего скрипта: у обёртки такой команды нет
 	[ -n "$inner" ] && "$inner" stop_fw >/dev/null 2>&1
 	nft delete table inet zapret2 >/dev/null 2>&1
-	nft delete table inet zapret >/dev/null 2>&1
 	p="$(_z2_pids)"
 	[ -z "$p" ] || { echo "!! nfqws2 не завершился (PID:$p)" >&2; return 1; }
 	echo "   ✓ nfqws2 остановлен, правила сняты" >&2
@@ -14122,7 +14121,9 @@ _zm_job_label() {
 	case "$1" in
 		steer) echo "Steer" ;; steer_lists) echo "обновление списков Steer" ;; awg) echo "AmneziaWG" ;; forkop) echo "Forkozz" ;; term) echo "Терминал" ;; tsc) echo "Tailscale" ;; backup) echo "резервная копия" ;;
 		mixomo*) echo "Mixomo" ;; bytetube*) echo "ByeTube" ;;
-		install_zapret2|update_zapret2|remove_zapret2) echo "Zapret2" ;; install_zapret|remove_zapret) echo "Zapret" ;;
+		install_zapret2|update_zapret2|remove_zapret2) echo "Zapret2" ;;
+		zapret2_start) echo "запуск Zapret2" ;; zapret2_stop) echo "остановка Zapret2" ;; zapret2_restart) echo "перезапуск Zapret2" ;;
+		install_zapret|remove_zapret) echo "Zapret" ;;
 		strategy_test) echo "тест стратегий" ;; tg*) echo "TG WS Proxy" ;; doh*) echo "DNS over HTTPS" ;;
 		adblock) echo "блокировка рекламы" ;; mirror_set) echo "смена зеркала" ;; zm_update) echo "обновление панели" ;; pages) echo "страницы панели" ;; au_*) echo "автообновление" ;; zram) echo "ZRAM" ;; *) echo "$1" ;;
 	esac
@@ -21935,7 +21936,7 @@ zapret_action() {
 
 _zp_boot_set() {
 	[ -x "/etc/init.d/$1" ] || { printf '{"error":"%s не установлен"}\n' "$2"; return 1; }
-	_job_running "install_$1" || _job_running "remove_$1" && { printf '{"error":"Идёт установка или удаление %s — дождитесь окончания"}\n' "$2"; return 1; }
+	_job_running "install_$1" || _job_running "remove_$1" || _job_running "update_$1" && { printf '{"error":"Идёт установка или удаление %s — дождитесь окончания"}\n' "$2"; return 1; }
 	_zm_alloff_on && { printf '{"error":"Включено «Всё напрямую» — %s сейчас выключен вместе с автозапуском. Выключите «Всё напрямую», и автозапуск вернётся, каким был"}\n' "$2"; return 1; }
 	if [ "$3" = boot_on ]; then "/etc/init.d/$1" enable >/dev/null 2>&1; _zm_boot "$1"
 	else "/etc/init.d/$1" disable >/dev/null 2>&1; ! _zm_boot "$1"; fi || { printf '{"error":"Не удалось %s автозапуск %s"}\n' "$([ "$3" = boot_on ] && echo включить || echo выключить)" "$2"; return 1; }
@@ -23082,6 +23083,151 @@ z2_blob_set() {
 	return $rc
 }
 
+# --- Запуск / остановка / перезапуск Zapret2 ---------------------------------
+# Делаем ровно то же, что и штатные команды пакета в SSH:
+#   /etc/init.d/zapret2 start | stop
+# (переключатель «Автозапуск вместе с роутером» — это enable/disable в _zp_boot_set,
+#  остановка и запуск автозапуск не меняют).
+# Действие идёт фоновой задачей: панель показывает журнал по шагам и точный итог,
+# а rpcd-вызов не упирается в свой таймаут, пока служба поднимается или гаснет.
+
+# Правила nftables на месте? В режиме FWTYPE=iptables их держит firewall,
+# таблицы inet zapret2 тогда нет — это нормально.
+_z2_fw_ok() {
+	command -v nft >/dev/null 2>&1 || return 0
+	nft list table inet zapret2 >/dev/null 2>&1 && return 0
+	grep -qiE '^[[:space:]]*FWTYPE=.*iptables' /opt/zapret2/config 2>/dev/null && return 0
+	return 1
+}
+
+_z2_log_tail() {
+	command -v logread >/dev/null 2>&1 || return 0
+	local t
+	t="$(logread -e zapret2 2>/dev/null | tail -n 10)"
+	[ -n "$t" ] || return 0
+	echo "   · последние строки системного журнала по zapret2:"
+	printf '%s\n' "$t" | sed 's/^/      /'
+	return 0
+}
+
+# Не даём трогать службу, пока идёт установка/обновление/удаление или другая операция с ней.
+_z2_svc_guard() {
+	local j
+	for j in install_zapret2 update_zapret2 remove_zapret2; do
+		if _job_running "$j"; then
+			echo '{"error":"Идёт установка, обновление или удаление Zapret2 — дождитесь окончания"}'
+			return 1
+		fi
+	done
+	for j in zapret2_start zapret2_stop zapret2_restart; do
+		if _job_running "$j"; then
+			echo '{"error":"Предыдущая операция с Zapret2 ещё выполняется — дождитесь окончания"}'
+			return 1
+		fi
+	done
+	return 0
+}
+
+# Запуск без проверки «уже запущен»: нужен и для «Запустить», и для «Перезапустить».
+_z2_start_do() {
+	local inner rc=0
+	inner="$(_z2_inner)"
+	# Таблица правил от прошлого запуска не даёт службе стартовать заново («File exists»),
+	# поэтому остатки снимаем до старта — тем же stop_fw, что и при остановке.
+	if command -v nft >/dev/null 2>&1 && nft list table inet zapret2 >/dev/null 2>&1; then
+		echo "   · нашли правила от прошлого запуска — снимаем их перед стартом"
+		[ -n "$inner" ] && "$inner" stop_fw >/dev/null 2>&1
+		nft delete table inet zapret2 >/dev/null 2>&1
+	fi
+	echo "   → /etc/init.d/zapret2 start"
+	_zm_run 45 /etc/init.d/zapret2 start || rc=$?
+	[ "$rc" = 0 ] || echo "   ! /etc/init.d/zapret2 start завершился с кодом $rc — всё равно ждём nfqws2"
+	echo "   → ждём, пока поднимется nfqws2"
+	if ! _z2_wait_up 25; then
+		echo "ОШИБКА: Zapret2 не запустился — nfqws2 не появился за 25 с"
+		_z2_log_tail
+		return 1
+	fi
+	echo "   ✓ Zapret2 запущен (PID: $(pidof nfqws2 2>/dev/null | tr ' ' ','))"
+	if _z2_fw_ok; then
+		echo "   ✓ правила обхода в фаерволе на месте (inet zapret2)"
+	else
+		echo "   ! nfqws2 работает, но таблицы правил inet zapret2 нет — обход может не действовать"
+		echo "     выключите и включите службу ещё раз; если не поможет — проверьте /opt/zapret2/config и logread"
+	fi
+	return 0
+}
+
+_z2_start_task() {
+	local rc
+	if _z2_run; then
+		echo "==> Zapret2 уже запущен (PID: $(pidof nfqws2 2>/dev/null | tr ' ' ',')) — ничего не делаем"
+		return 0
+	fi
+	echo "==> Запускаем Zapret2"
+	_zm_alloff_on && echo "   · включён режим «Всё напрямую»: сейчас запустим, но автозапуск остаётся выключенным"
+	_z2_start_do; rc=$?
+	if [ "$rc" = 0 ]; then
+		logger -t zapret-manager "Zapret2: запущен"
+		echo "==> Готово: Zapret2 запущен"
+	else
+		logger -t zapret-manager "Zapret2: не запустился"
+	fi
+	return "$rc"
+}
+
+_z2_stop_task() {
+	local inner
+	if ! _z2_run; then
+		echo "==> Zapret2 уже остановлен"
+		if command -v nft >/dev/null 2>&1 && nft list table inet zapret2 >/dev/null 2>&1; then
+			inner="$(_z2_inner)"
+			[ -n "$inner" ] && "$inner" stop_fw >/dev/null 2>&1
+			nft delete table inet zapret2 >/dev/null 2>&1
+			echo "   · демона нет, а правила nftables висели — сняли"
+		fi
+		return 0
+	fi
+	echo "==> Останавливаем Zapret2"
+	# _z2_stop сам зовёт /etc/init.d/zapret2 stop, ждёт исчезновения nfqws2
+	# и добивает демоны, если procd потерял службу.
+	_z2_stop
+	if _z2_run; then
+		echo "ОШИБКА: Zapret2 не остановился — процесс nfqws2 ещё работает (PID: $(pidof nfqws2 2>/dev/null | tr ' ' ','))"
+		_z2_log_tail
+		return 1
+	fi
+	logger -t zapret-manager "Zapret2: остановлен"
+	echo "==> Готово: Zapret2 остановлен, автозапуск не менялся"
+	return 0
+}
+
+_z2_restart_task() {
+	local rc
+	if ! _z2_run; then
+		echo "==> Zapret2 был остановлен — запускаем"
+		_z2_start_task
+		return $?
+	fi
+	echo "==> Перезапускаем Zapret2"
+	# Через _z2_stop, а не init restart: если procd потерял службу, штатный stop
+	# демонов не убьёт и рядом поднимется второй nfqws2.
+	_z2_stop
+	if _z2_run; then
+		echo "ОШИБКА: не удалось остановить Zapret2 перед перезапуском"
+		_z2_log_tail
+		return 1
+	fi
+	_z2_start_do; rc=$?
+	if [ "$rc" = 0 ]; then
+		logger -t zapret-manager "Zapret2: перезапущен"
+		echo "==> Готово: Zapret2 перезапущен"
+	else
+		logger -t zapret-manager "Zapret2: не перезапустился"
+	fi
+	return "$rc"
+}
+
 zapret2_action() {
 	local action="$1"
 	case "$action" in
@@ -23098,23 +23244,20 @@ zapret2_action() {
 			job_start update_zapret2 do_update_zapret2 ;;
 		remove)         job_start remove_zapret2  do_remove_zapret2 ;;
 		start)
-			/etc/init.d/zapret2 start >/dev/null 2>&1
-			for p in 1 2 3 4 5 6; do _z2_run && break; sleep 1; done
-			status ;;
+			[ -x /etc/init.d/zapret2 ] || { echo '{"error":"Zapret2 не установлен"}'; return 1; }
+			_z2_svc_guard || return 1
+			# /etc/init.d/zapret2 start — фоновой задачей, в журнале панели виден весь ход
+			job_start zapret2_start _z2_start_task ;;
 		stop)
 			[ -x /etc/init.d/zapret2 ] || { echo '{"error":"Zapret2 не установлен"}'; return 1; }
-			# _z2_stop сам вызывает init-скрипт, ждёт и добивает демонов,
-			# если procd остановку не выполнил
-			_z2_stop
-			status ;;
+			_z2_svc_guard || return 1
+			# /etc/init.d/zapret2 stop (+ добивание демонов, если procd потерял службу)
+			job_start zapret2_stop _z2_stop_task ;;
 		restart)
 			[ -x /etc/init.d/zapret2 ] || { echo '{"error":"Zapret2 не установлен"}'; return 1; }
-			# через _z2_stop, а не init restart: иначе потерянный procd-записью
-			# nfqws2 остался бы работать и рядом поднялся бы второй
-			_z2_stop
-			/etc/init.d/zapret2 start >/dev/null 2>&1
-			for p in 1 2 3 4 5; do _z2_run && break; sleep 1; done
-			status ;;
+			_z2_svc_guard || return 1
+			# остановка (см. _z2_stop) и заново /etc/init.d/zapret2 start
+			job_start zapret2_restart _z2_restart_task ;;
 		boot_on|boot_off) _zp_boot_set zapret2 Zapret2 "$action" ;;
 		*) echo '{"error":"неизвестное действие"}' ;;
 	esac
@@ -66285,10 +66428,12 @@ function z2StratCard(view) {
 				}, 'Удалить'));
 				z2Actions.push(E('button', {
 					'class': 'cbi-button',
+					'title': d.zapret2_running ? 'Остановить службу: /etc/init.d/zapret2 stop. Автозапуск при этом не меняется' : 'Запустить службу: /etc/init.d/zapret2 start. Автозапуск при этом не меняется',
 					'click': function() { view.doAction2(d.zapret2_running ? 'stop' : 'start'); }
 				}, d.zapret2_running ? 'Остановить' : 'Запустить'));
 				if (d.zapret2_running) z2Actions.push(E('button', {
 					'class': 'cbi-button',
+					'title': 'Перезапустить службу: остановить и запустить заново (/etc/init.d/zapret2 start), настройки не меняются',
 					'click': function() { view.doAction2('restart'); }
 				}, 'Перезапустить'));
 				if (d.zapret2_upd) z2Actions.push(E('button', {
@@ -66418,53 +66563,42 @@ function z2StratCard(view) {
 	doAction2: function(action) {
 		var view = this;
 		if (view.busy2) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
-		var job = action === 'install' ? 'install_zapret2'
-			: action === 'update' ? 'update_zapret2'
-			: (action === 'remove') ? 'remove_zapret2' : null;
+		// Все действия идут фоновой задачей роутера: панель показывает её журнал и точный итог.
+		// start/stop/restart — это штатные команды /etc/init.d/zapret2, а не долгий вызов rpcd.
+		var JOBS = { install: 'install_zapret2', update: 'update_zapret2', remove: 'remove_zapret2',
+			start: 'zapret2_start', stop: 'zapret2_stop', restart: 'zapret2_restart' };
+		var job = JOBS[action];
+		if (!job) { zm.toast('Неизвестное действие', 'error'); return; }
 		var LABELS = { install: 'Устанавливаем Zapret2', update: 'Обновляем Zapret2', remove: 'Удаляем Zapret2', start: 'Запускаем Zapret2', stop: 'Останавливаем Zapret2', restart: 'Перезапускаем Zapret2' };
+		var OK = { install: 'Zapret2 установлен', update: 'Zapret2 обновлён', remove: 'Zapret2 удалён', start: 'Zapret2 запущен', stop: 'Zapret2 остановлен', restart: 'Zapret2 перезапущен' };
+		var BAD = { install: 'Zapret2 не установился', update: 'Zapret2 не обновился', remove: 'Zapret2 не удалён', start: 'Zapret2 не запустился', stop: 'Zapret2 не остановился', restart: 'Zapret2 не перезапустился' };
 		zm.toast(LABELS[action] || 'Выполняем', 'warning');
-		if (!job) {
-			var want = action !== 'stop', isNow = function(d) { return (d && d.zapret2_running === true) === want; };
-			var OK = { start: 'Zapret2 запущен', stop: 'Zapret2 остановлен', restart: 'Zapret2 перезапущен' };
-			var fin = function(d, ok) {
-				view.busy2 = false;
-				if (d && !d.error) view.renderCards(d);
-				zm.toast(ok ? OK[action] || 'Готово' : (want ? 'Zapret2 не запустился' : 'Zapret2 не остановился — попробуйте ещё раз'), ok ? 'info' : 'error');
-				zm.changed({ svc: 'zapret2' });
-				if (ok && view.z2RefreshAll) view.z2RefreshAll(600);
-			};
-			view.busy2 = true;
-			zm.zapret2Action(action).then(function(res) {
-				if (!res || res.error) { view.busy2 = false; zm.toast((res && res.error) || 'Роутер не ответил', 'error'); return; }
-				if (isNow(res)) { fin(res, true); return; }
-				view.renderCards(res);
-				zm.settle(zm.status, isNow, null, 20000).then(function(x) { fin(x.r || res, x.ok); });
-			}).catch(function() {
-				zm.settle(zm.status, isNow, null, 20000).then(function(x) { fin(x.r, x.ok); });
-			});
-			return;
-		}
 		view.busy2 = true;
 
 		zm.zapret2Action(action).then(function(res) {
 			if (res && res.error) { view.busy2 = false; zm.toast(res.error, 'error'); return; }
-			if (job && res && res.started) {
-				zm.pollJob(job, view.logEl, function(ok) {
-					view.busy2 = false;
-					zm.toast(ok ? 'Готово' : 'Операция завершилась с ошибкой', ok ? 'info' : 'error');
-					zm.status().then(function(d) { view.renderCards(d); });
-					if (ok && (action === 'install' || action === 'remove')) {
-						view.bannerEl.innerHTML = '';
-						view.bannerEl.appendChild(action === 'install'
-							? zm.refreshBanner('Пункт Zapret2 добавлен в меню LuCI — обновите страницу, чтобы он появился.')
-							: zm.refreshBanner('Пункт Zapret2 убран из меню LuCI — обновите страницу.', false));
-					}
-				});
-			} else if (res) {
+			if (!res || !res.started) {
 				view.busy2 = false;
-				view.renderCards(res);
+				zm.status().then(function(d) { if (d && !d.error) view.renderCards(d); });
+				return;
 			}
-		}).catch(function() { view.busy2 = false; });
+			zm.pollJob(job, view.logEl, function(ok) {
+				view.busy2 = false;
+				zm.toast(ok ? (OK[action] || 'Готово') : (BAD[action] + ' — причина в журнале'), ok ? 'info' : 'error');
+				zm.changed({ svc: 'zapret2' });
+				zm.status().then(function(d) {
+					if (!d || d.error) return;
+					view.renderCards(d);
+					if (ok && view.z2RefreshAll) view.z2RefreshAll(600);
+				});
+				if (ok && (action === 'install' || action === 'remove')) {
+					view.bannerEl.innerHTML = '';
+					view.bannerEl.appendChild(action === 'install'
+						? zm.refreshBanner('Пункт Zapret2 добавлен в меню LuCI — обновите страницу, чтобы он появился.')
+						: zm.refreshBanner('Пункт Zapret2 убран из меню LuCI — обновите страницу.', false));
+				}
+			});
+		}).catch(function() { view.busy2 = false; zm.toast('Роутер не ответил', 'error'); });
 	}
 });
 ZM_INSTALLER_EOF
