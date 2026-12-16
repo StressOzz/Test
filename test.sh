@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.120
+# Version: 5.116
 ZM_VERSION_EOF
 set -e
 
@@ -1135,6 +1135,7 @@ _pend_cancel() { _zmL remote && _pend_cancel "$@"; }
 zapret_pending() { _zmL zapret && zapret_pending "$@"; }
 do_install_zapret() { _zmL zapret && do_install_zapret "$@"; }
 do_install_zapret2() { _zmL zapret && do_install_zapret2 "$@"; }
+do_update_zapret2() { _zmL zapret && do_update_zapret2 "$@"; }
 do_install_zapret_full() { _zmL zapret && do_install_zapret_full "$@"; }
 do_remove_zapret() { _zmL zapret && do_remove_zapret "$@"; }
 zapret_action() { _zmL zapret && zapret_action "$@"; }
@@ -13022,7 +13023,7 @@ $BK_DIR/$i.meta
 _bk_auto_why() {
 	case "$1" in
 		do_install_zapret_full) echo "перед установкой Zapret" ;; do_install_zapret) echo "перед обновлением Zapret" ;;
-		do_remove_zapret) echo "перед удалением Zapret" ;; do_install_zapret2) echo "перед установкой Zapret2" ;; do_remove_zapret2) echo "перед удалением Zapret2" ;;
+		do_remove_zapret) echo "перед удалением Zapret" ;; do_install_zapret2) echo "перед установкой Zapret2" ;; do_update_zapret2) echo "перед обновлением Zapret2" ;; do_remove_zapret2) echo "перед удалением Zapret2" ;;
 		do_bytetube_install) echo "перед установкой ByeTube" ;; do_bytetube_purge|do_bytetube_uninstall) echo "перед удалением ByeTube" ;;
 		do_steer_install) echo "перед установкой Steer" ;; do_steer_remove) echo "перед удалением Steer" ;;
 		do_fk_install) [ "$2" = install ] && echo "перед установкой Forkozz" || echo "перед обновлением Forkozz" ;; do_fk_remove) echo "перед удалением Forkozz" ;;
@@ -14121,7 +14122,7 @@ _zm_job_label() {
 	case "$1" in
 		steer) echo "Steer" ;; steer_lists) echo "обновление списков Steer" ;; awg) echo "AmneziaWG" ;; forkop) echo "Forkozz" ;; term) echo "Терминал" ;; tsc) echo "Tailscale" ;; backup) echo "резервная копия" ;;
 		mixomo*) echo "Mixomo" ;; bytetube*) echo "ByeTube" ;;
-		install_zapret2|remove_zapret2) echo "Zapret2" ;; install_zapret|remove_zapret) echo "Zapret" ;;
+		install_zapret2|update_zapret2|remove_zapret2) echo "Zapret2" ;; install_zapret|remove_zapret) echo "Zapret" ;;
 		strategy_test) echo "тест стратегий" ;; tg*) echo "TG WS Proxy" ;; doh*) echo "DNS over HTTPS" ;;
 		adblock) echo "блокировка рекламы" ;; mirror_set) echo "смена зеркала" ;; zm_update) echo "обновление панели" ;; pages) echo "страницы панели" ;; au_*) echo "автообновление" ;; zram) echo "ZRAM" ;; *) echo "$1" ;;
 	esac
@@ -21588,6 +21589,175 @@ do_install_zapret() {
 	return $rc
 }
 
+# Обновление Zapret2 — ТОЛЬКО пакеты.
+# Скачиваем свежий релиз и ставим zapret2 + luci-app-zapret2 поверх установленных.
+# Ничего не настраиваем и не переустанавливаем: /etc/config/zapret2, списки, стратегия,
+# блобы, автозапуск и расписание остаются ровно такими, какими были до обновления.
+_z2_core_update() {
+	local arch rel br tag pick file pkarch url tmp zdir main_f luci_f ext t0 was_up=0 bak cfg_rest=0 run=0
+	t0="$(date +%s)"
+	arch="$(_z2_arch)"
+	if [ -z "$arch" ]; then
+		echo "ОШИБКА: не удалось определить архитектуру роутера (DISTRIB_ARCH в /etc/openwrt_release)"
+		return 1
+	fi
+	rel="$(_z2_rel)"; br="$(_z2_branch)"
+	if [ -z "$rel" ]; then
+		echo "ОШИБКА: не удалось прочитать /etc/openwrt_release — версия OpenWrt неизвестна"
+		return 1
+	fi
+	if ! _z2_ver_ok; then
+		echo "ОШИБКА: Zapret2 собирается под OpenWrt 24 или 25, а здесь $rel"
+		return 1
+	fi
+	_ensure_deps
+
+	echo "==> Обновление Zapret2 — только пакеты"
+	echo "    OpenWrt $rel, архитектура $arch, пакеты $PKG"
+	echo "    Конфиг, списки, стратегия, блобы и автозапуск не меняются"
+	_z2_run && was_up=1
+
+	echo "==> Ищем последний релиз"
+	if ! tag="$(_z2_gh_tag)"; then
+		echo "ОШИБКА: не удалось узнать последний релиз — нет связи с github.com"
+		echo "        проверьте интернет на роутере и повторите"
+		_z2_snap_note
+		return 1
+	fi
+	echo "   ✓ последняя версия Zapret2: ${tag#v}"
+
+	echo "==> Подбираем файл под этот роутер"
+	if ! pick="$(_z2_gh_pick "$tag" "$arch")"; then
+		if _z2_snapshot; then
+			echo "ОШИБКА: в релизе ${tag#v} нет сборки для $arch в формате $PKG"
+		else
+			echo "ОШИБКА: в релизе ${tag#v} нет сборки для $arch под OpenWrt $br"
+		fi
+		echo "        что есть в релизе: https://github.com/$Z2_GH_REPO/releases/tag/$tag"
+		_z2_snap_note
+		return 1
+	fi
+	file="${pick%% *}"; pkarch="${pick##* }"
+	echo "   ✓ $file"
+	if [ "$pkarch" != "$arch" ]; then
+		echo "     · отдельной сборки для $arch нет — взята совместимая $pkarch"
+	fi
+
+	tmp="$JOBS_DIR/update_z2_tmp"
+	rm -rf "$tmp"; mkdir -p "$tmp" || { echo "ОШИБКА: не создать $tmp"; return 1; }
+	cd "$tmp" || return 1
+
+	echo "==> Скачиваем"
+	url="$Z2_GH_DL/$tag/$file"
+	if ! _z2_dl "$url" "$tmp/$file" "" "" "$file"; then
+		echo "ОШИБКА: архив не скачался"
+		cd /; rm -rf "$tmp"
+		return 1
+	fi
+
+	echo "==> Распаковываем"
+	zdir="$tmp/pkg"
+	rm -rf "$zdir"; mkdir -p "$zdir"
+	if ! unzip -o -q "$tmp/$file" -d "$zdir" 2>/dev/null; then
+		echo "ОШИБКА: не удалось распаковать архив — проверьте, что установлен unzip"
+		cd /; rm -rf "$tmp"
+		return 1
+	fi
+	ls -1 "$zdir" | sed 's/^/     · /'
+
+	case "$PKG" in apk) ext=apk ;; *) ext=ipk ;; esac
+	main_f="$(_z2_one_file "$zdir" zapret2 "$ext")"
+	luci_f="$(_z2_one_file "$zdir" luci-app-zapret2 "$ext")"
+	if [ -z "$main_f" ]; then
+		echo "ОШИБКА: в архиве нет пакета zapret2 (искали *.$ext)"
+		cd /; rm -rf "$tmp"
+		return 1
+	fi
+	_zm_arch_accept "$pkarch" >/dev/null 2>&1 || true
+
+	# Настройки — наши, пакет их не перезаписывает. Подстраховка: копия конфига до установки;
+	# если после установки он всё-таки изменился — возвращаем копию.
+	bak="$tmp/zapret2.conf.keep"
+	rm -f "$bak"
+	if [ -f /etc/config/zapret2 ]; then
+		cp -p /etc/config/zapret2 "$bak" 2>/dev/null || bak=""
+	fi
+
+	echo "==> Ставим zapret2"
+	if ! _z2_install_pkg "$main_f" "zapret2"; then
+		echo "ОШИБКА: пакет zapret2 не установился"
+		cd /; rm -rf "$tmp"
+		return 1
+	fi
+	if [ -x /opt/zapret2/nfq2/nfqws2 ] && [ -f /etc/init.d/zapret2 ]; then
+		echo "     ✓ файлы на месте: /opt/zapret2/nfq2/nfqws2, /etc/init.d/zapret2"
+	else
+		echo "     !! пакет отчитался об установке, но /opt/zapret2/nfq2/nfqws2 или init-скрипта нет"
+	fi
+
+	if [ -n "$luci_f" ]; then
+		echo "==> Ставим luci-app-zapret2"
+		if ! _z2_install_pkg "$luci_f" "luci-app-zapret2"; then
+			echo "     ! панель не встала — Zapret2 работает, но своего экрана в LuCI не будет"
+		fi
+	fi
+
+	echo "==> Проверяем, что настройки остались как были"
+	if [ -n "$bak" ] && [ -s "$bak" ]; then
+		if [ ! -f /etc/config/zapret2 ] || ! cmp -s "$bak" /etc/config/zapret2; then
+			cp -p "$bak" /etc/config/zapret2 2>/dev/null && cfg_rest=1
+			echo "   · настройки Zapret2 возвращены как были — /etc/config/zapret2 из пакета не принимаем"
+		else
+			echo "   ✓ настройки Zapret2 не тронуты — /etc/config/zapret2 остался прежним"
+		fi
+		rm -f /etc/config/zapret2-opkg /etc/config/zapret2.apk-new 2>/dev/null
+	fi
+
+	if [ "$was_up" = 1 ]; then
+		echo "==> Перезапускаем службу на новой версии"
+		_z2_svc restart >/dev/null 2>&1 || true
+		_z2_wait_up 25 && run=1
+		if [ "$run" != 1 ]; then
+			echo "   ! не поднялся с первого раза — пробуем ещё раз"
+			_z2_svc restart >/dev/null 2>&1 || true
+			_z2_wait_up 20 && run=1
+		fi
+		if [ "$run" = 1 ]; then
+			echo "   ✓ Zapret2 запущен на новой версии"
+		else
+			echo "   !! Zapret2 не запустился — настройки не менялись, службу попробуйте запустить кнопкой «Запустить»"
+			if command -v logread >/dev/null 2>&1; then
+				logread -e zapret2 2>/dev/null | tail -n 8 | sed 's/^/      /'
+			fi
+		fi
+	else
+		echo "   · Zapret2 был остановлен — оставляем остановленным, ничего не запускаем"
+		run=1
+	fi
+
+	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
+	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1
+
+	cd /
+	rm -rf "$tmp"
+	if [ "$run" = 1 ]; then
+		echo "==> Готово: Zapret2 обновлён до ${tag#v} за $(_z2_dur $(( $(date +%s) - t0 )))"
+		[ "$cfg_rest" = 1 ] && echo "    Конфиг остался прежним (восстановлен из копии)"
+		return 0
+	fi
+	echo "==> Zapret2 обновлён до ${tag#v}, но служба не поднялась за $(_z2_dur $(( $(date +%s) - t0 )))"
+	return 1
+}
+
+# Обновление из панели и из автообновления: только если Zapret2 уже стоит.
+do_update_zapret2() {
+	if [ ! -f /etc/config/zapret2 ] && [ ! -x /etc/init.d/zapret2 ]; then
+		echo "ОШИБКА: Zapret2 не установлен — обновлять нечего"
+		return 1
+	fi
+	_z2_core_update
+}
+
 do_install_zapret2() {
 	local rc
 	_nochange_save zapret2 /opt/zapret2/ipset /etc/config/zapret2
@@ -22915,11 +23085,17 @@ z2_blob_set() {
 zapret2_action() {
 	local action="$1"
 	case "$action" in
-		install|update)
+		install)
 			if [ ! -f /etc/init.d/zapret2 ] && [ -f /etc/init.d/zapret ] && [ ! -f "$EXPERT_MODE_FILE" ]; then
 				echo '{"error":"Стоит Zapret — он несовместим с Zapret2. Чтобы поставить Zapret2, удалите Zapret."}'; return 1
 			fi
 			job_start install_zapret2 do_install_zapret2 ;;
+		update)
+			# Обновление — это только замена пакетов. Конфиг, списки, стратегия и автозапуск не трогаются.
+			if [ ! -f /etc/config/zapret2 ] && [ ! -x /etc/init.d/zapret2 ]; then
+				echo '{"error":"Zapret2 не установлен — обновлять нечего. Нажмите «Установить»."}'; return 1
+			fi
+			job_start update_zapret2 do_update_zapret2 ;;
 		remove)         job_start remove_zapret2  do_remove_zapret2 ;;
 		start)
 			/etc/init.d/zapret2 start >/dev/null 2>&1
@@ -28951,7 +29127,7 @@ _au_byedpi() {
 _au_comp() {
 	local v
 	case "$1" in
-		Zapret2) _au_one "$1" "$2" "$3" install_zapret2 zapret2_action update ;;
+		Zapret2) _au_one "$1" "$2" "$3" update_zapret2 zapret2_action update ;;
 		Mihomo|MagiTrickle|hev-socks5-tunnel)
 			if _mx_installed; then
 				[ -f "$AU_LOCK/mx" ] && return 0
@@ -65287,14 +65463,26 @@ function z2StratCard(view) {
 			function drawLstat(res) {
 				var r = res || {}, n = (r.items || []).length, upd = Number(r.updated) || 0;
 				var st = String(r.status || ''), d, when = '', p2 = function(x) { return (x < 10 ? '0' : '') + x; };
-				lstat.innerHTML = '';
 				setListBtn(!!r.refreshing);
 				if (r.refreshing) {
+					// Текст шага: статус задачи fs2list без служебных значков в начале.
+					var stp = st ? st.replace(/^[\s>→✓·!=—–-]+/, '') : '';
+					if (/^обновляем список/i.test(stp)) stp = '';
+					var s2 = 'Обновляем список с GitHub' + (stp ? ' — ' + stp : '…');
+					// Спиннер уже на экране — не пересоздаём его (иначе вращение каждый раз
+					// начинается с нуля и выглядит как замерший круг), а меняем только текст шага.
+					var tx = lstat.querySelector('.zm-fs2-lrun-t');
+					if (lstat.className.indexOf('zm-fs2-lstat-run') >= 0 && tx && lstat.querySelector('.zm-fs2-spin')) {
+						if (tx.textContent !== s2) tx.textContent = s2;
+						return;
+					}
+					lstat.innerHTML = '';
 					lstat.className = 'zm-fs2-lstat zm-fs2-lstat-on zm-fs2-lstat-run';
-					lstat.appendChild(E('span', { 'class': 'zm-fs2-spin' }));
-					lstat.appendChild(E('span', {}, 'Обновляем список с GitHub' + (st ? ' — ' + st.replace(/^[\s>→✓·!=—–-]+/, '') : '…')));
+					lstat.appendChild(E('span', { 'class': 'zm-fs2-spin', 'aria-hidden': 'true' }));
+					lstat.appendChild(E('span', { 'class': 'zm-fs2-lrun-t' }, s2));
 					return;
 				}
+				lstat.innerHTML = '';
 				if (!n) { lstat.className = 'zm-fs2-lstat'; return; }
 				if (upd) {
 					d = new Date(upd * 1000);
@@ -66105,7 +66293,7 @@ function z2StratCard(view) {
 				}, 'Перезапустить'));
 				if (d.zapret2_upd) z2Actions.push(E('button', {
 					'class': 'cbi-button cbi-button-action',
-					'title': 'Скачать и поставить новую версию из репозитория alex0310/zapret2-openwrt',
+					'title': 'Скачать и поставить новую версию из репозитория alex0310/zapret2-openwrt — только пакеты, настройки остаются как были',
 					'click': function() { view.doAction2('update'); }
 				}, 'Обновить'));
 			} else {
@@ -66230,7 +66418,8 @@ function z2StratCard(view) {
 	doAction2: function(action) {
 		var view = this;
 		if (view.busy2) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
-		var job = (action === 'install' || action === 'update') ? 'install_zapret2'
+		var job = action === 'install' ? 'install_zapret2'
+			: action === 'update' ? 'update_zapret2'
 			: (action === 'remove') ? 'remove_zapret2' : null;
 		var LABELS = { install: 'Устанавливаем Zapret2', update: 'Обновляем Zapret2', remove: 'Удаляем Zapret2', start: 'Запускаем Zapret2', stop: 'Останавливаем Zapret2', restart: 'Перезапускаем Zapret2' };
 		zm.toast(LABELS[action] || 'Выполняем', 'warning');
@@ -66487,10 +66676,10 @@ html.zm-theme-dark .zm-fs2-note.zm-fs2-note-bad { color: #ff7b72; }
 html.zm-theme-dark .zm-fs2-lstat.zm-fs2-lstat-run { color: #58a6ff; }
 .zm-fs2-lstat-warn { color: #9a6700; }
 html.zm-theme-dark .zm-fs2-lstat-warn { color: #d29922; }
-.zm-fs2-spin { flex: none; width: 11px; height: 11px; box-sizing: border-box; border-radius: 50%;
-	border: 2px solid rgba(127,127,127,.3); border-top-color: #0969da; animation: zm-mon-spin .8s linear infinite; }
+.zm-fs2-spin { flex: none; width: 12px; height: 12px; box-sizing: border-box; border-radius: 50%;
+	border: 2px solid rgba(127,127,127,.3); border-top-color: #0969da; animation: zm-mon-spin .8s linear infinite; will-change: transform; }
 html.zm-theme-dark .zm-fs2-spin { border-top-color: #58a6ff; }
-@media (prefers-reduced-motion: reduce) { .zm-fs2-spin { animation: none; } }
+@media (prefers-reduced-motion: reduce) { html .zm-fs2-spin { animation-name: zm-mon-spin !important; animation-duration: 1.1s !important; animation-iteration-count: infinite !important; } }
 /* «Заменить»: ничего не трогали — кнопка спит; что-то поменяли — слегка краснеет и оживает.
    !important нужен: темы (micro, ink, oled…) перекрывают .cbi-button-action своими правилами. */
 .zm-z2-fs2 .zm-actions .cbi-button { transition: background-color .18s ease, border-color .18s ease, color .18s ease; }
@@ -84419,6 +84608,7 @@ html.zm-theme-dark .zmw-body .zm-toast-spin, html.zm-theme-dark.zmw-body .zm-toa
 @media (prefers-reduced-motion: reduce) {
 	*, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 	html .zm-toast-spin, html .zm-reboot-spin, html .zmw-btn-primary.zmw-loading::after { animation-duration: 1.4s !important; animation-iteration-count: infinite !important; }
+	html .zm-fs2-spin { animation-name: zmw-spin !important; animation-duration: 1s !important; animation-iteration-count: infinite !important; }
 	html .zm-tsc-spin { animation-duration: 1.2s !important; animation-iteration-count: infinite !important; }
 	html .zmw-nav-item[data-route="thanks"] .zmw-nav-ico .zmw-i, html .zm-kv-thx .zm-kv-i svg { animation-duration: 1.8s !important; animation-iteration-count: infinite !important; }
 	html .zm-ok .zm-dot::after, html .zm-sx-info .zm-dot::after, html .zmw-nav-dot.zmw-on::after { animation-duration: 2.4s !important; animation-iteration-count: infinite !important; }
@@ -85838,6 +86028,7 @@ html[data-zm-tint]:not(.zm-dust-on) .zmw-top { --zmw-top-bg: var(--bg) !importan
 html[data-zm-tint]:not(.zm-dust-on) :is(#zmw-view .zm-card, .zmw-theme-menu, #zmw-view .zm-actions.zmw-tabs) { background-color: var(--surface-solid) !important; }
 html[data-zm-motion="0"] *, html[data-zm-motion="0"] *::before, html[data-zm-motion="0"] *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 html[data-zm-motion="0"] .zm-toast-spin, html[data-zm-motion="0"] .zm-reboot-spin, html[data-zm-motion="0"] .zmw-btn-primary.zmw-loading::after, html[data-zm-motion="0"] .zm-find-spin { animation-duration: 1.2s !important; animation-iteration-count: infinite !important; }
+html[data-zm-motion="0"] .zm-fs2-spin { animation-name: zmw-spin !important; animation-duration: 1s !important; animation-iteration-count: infinite !important; }
 html[data-zm-motion="0"] .zm-chk-bar > i { animation-duration: 1.15s !important; animation-iteration-count: infinite !important; }
 html.zm-dust-on[data-zm-glass="0"] { --zm-glass: 100% !important; --zm-glass-side: 100% !important; --zm-glass-auto: 100% !important; --zm-glass-on: 100% !important; --zm-glass-in: 100% !important; --zm-glass-in3: 100% !important; }
 html.zm-dust-on[data-zm-glass="0"] .zmw-top { --zmw-top-bg: var(--bg) !important; }
