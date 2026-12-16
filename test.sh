@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.121
+# Version: 5.120
 ZM_VERSION_EOF
 set -e
 
@@ -1151,6 +1151,7 @@ z2_strat_set() { _zmL zapret && z2_strat_set "$@"; }
 z2_strat_block_get() { _zmL zapret && z2_strat_block_get "$@"; }
 z2_strat_block_set() { _zmL zapret && z2_strat_block_set "$@"; }
 fs2_list() { _zmE zapret fs2 && fs2_list "$@"; }
+fs2_list_refresh() { _zmE zapret fs2 && fs2_list_refresh "$@"; }
 fs2_preview() { _zmE zapret fs2 && fs2_preview "$@"; }
 fs2_replace() { _zmE zapret fs2 && fs2_replace "$@"; }
 fs2_default() { _zmE zapret fs2 && fs2_default "$@"; }
@@ -10069,6 +10070,7 @@ case "$cmd" in
 	z2_strat_block_get)                              z2_strat_block_get "$1" ;;
 	z2_strat_block_set)                              z2_strat_block_set "$1" "$2" ;;
 	fs2_list)                                      fs2_list ;;
+	fs2_list_refresh)                              fs2_list_refresh ;;
 	fs2_preview)                                   fs2_preview "$1" "$2" "$3" "$4" "$5" "$6" "$7" ;;
 	fs2_replace)                                   fs2_replace "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" ;;
 	fs2_default)                                   fs2_default ;;
@@ -24952,6 +24954,10 @@ FS2_BRANCH="main"
 # попытки в GitHub не стучимся 15 минут — панель всё это время показывает кэш/встроенный набор.
 FS2_LIST_TTL=86400
 FS2_LIST_RETRY=900
+# Что Flowseal реально кладёт в lists/ (сверено с репозиторием). Файлов list-discord.txt,
+# list-general-user.txt, list-exclude-user.txt там нет: их не запрашиваем, чтобы не получать
+# 404 и не ждать сеть впустую, — в журнале пишем «Flowseal не поставляет».
+FS2_ALISTS_HAVE=" list-general.txt list-exclude.txt list-google.txt ipset-all.txt ipset-exclude.txt "
 
 FS2_GF_DEF="disabled"
 FS2_GF_PORTS="1024-65535"
@@ -26110,6 +26116,11 @@ $want_sec	$FS2_IPSET/$want_file"
 	printf '%s' "$cur"
 }
 
+_fs2_alist_have() {
+	case "$FS2_ALISTS_HAVE" in *" $1 "*) return 0 ;; esac
+	return 1
+}
+
 _fs2_list_file() {
 	local role="$1" src ex f t n
 	case "$role" in
@@ -26122,33 +26133,44 @@ _fs2_list_file() {
 	if [ -f "$f" ]; then
 		n="$(grep -c . "$f" 2>/dev/null || true)"
 		_fs2_say 28 "   · список $role: уже есть локально — $f (${n:-0} строк)"
-	else
+	elif _fs2_alist_have "$src"; then
 		mkdir -p "$FS2_IPSET" 2>/dev/null
 		if _zm_fetch "$FS2_ALISTS/$src" "$f.zmdl" 25; then
 			mv -f "$f.zmdl" "$f" 2>/dev/null
 			n="$(grep -c . "$f" 2>/dev/null || true)"
 			_fs2_say 28 "   ✓ список $role скачан из Flowseal: lists/$src → $f (${n:-0} строк)"
 		else
-			_fs2_say 28 "   ! список $role не скачался: lists/$src (${ZM_FETCH_ERR:-нет связи}) — будет пустой"
+			_fs2_say 28 "   ! список $role не скачался: lists/$src (${ZM_FETCH_ERR:-нет связи}) — список будет пустой"
 		fi
 		rm -f "$f.zmdl" 2>/dev/null
 		[ -f "$f" ] || : > "$f" 2>/dev/null
+	else
+		mkdir -p "$FS2_IPSET" 2>/dev/null
+		[ -f "$f" ] || : > "$f" 2>/dev/null
+		n="$(grep -c . "$f" 2>/dev/null || true)"
+		_fs2_say 28 "   · список $role: Flowseal lists/$src не поставляет — остаётся локальный файл ($f, ${n:-0} строк)"
 	fi
 	if [ -n "$ex" ] && [ -s "$f" ]; then
-		t="$f.zmex"
-		if _zm_fetch "$FS2_ALISTS/$ex" "$t" 20; then
-			grep -v '^[[:space:]]*#' "$t" 2>/dev/null | grep -v '^[[:space:]]*$' |
-				grep -vxF -f "$f" > "$t.new" 2>/dev/null || true
-			if [ -s "$t.new" ]; then
-				n="$(grep -c . "$t.new" 2>/dev/null || true)"
-				_fs2_say 28 "   ✓ исключения $ex: добавлено ${n:-0} доменов в список $role"
-				cat "$t.new" >> "$f"
-			fi
-			rm -f "$t.new"
+		if ! _fs2_alist_have "$ex"; then
+			_fs2_say 28 "   · исключения для $role: Flowseal lists/$ex не поставляет — пропускаем"
 		else
-			_fs2_say 28 "   ! исключения $ex не скачались: ${ZM_FETCH_ERR:-нет связи}"
+			t="$f.zmex"
+			if _zm_fetch "$FS2_ALISTS/$ex" "$t" 20; then
+				grep -v '^[[:space:]]*#' "$t" 2>/dev/null | grep -v '^[[:space:]]*$' |
+					grep -vxF -f "$f" > "$t.new" 2>/dev/null || true
+				if [ -s "$t.new" ]; then
+					n="$(grep -c . "$t.new" 2>/dev/null || true)"
+					_fs2_say 28 "   ✓ исключения $ex: добавлено ${n:-0} доменов в список $role"
+					cat "$t.new" >> "$f"
+				else
+					_fs2_say 28 "   · исключения $ex: новых доменов нет"
+				fi
+				rm -f "$t.new"
+			else
+				_fs2_say 28 "   ! исключения $ex не скачались: ${ZM_FETCH_ERR:-нет связи}"
+			fi
+			rm -f "$t"
 		fi
-		rm -f "$t"
 	fi
 	return 0
 }
@@ -26822,6 +26844,23 @@ do_fs2_list_refresh() {
 	fi
 	rm -f "$tmp" "$new" "$old" "$FS2_LIST.zm" 2>/dev/null
 	[ "$ok" = 1 ]
+}
+
+# Принудительное обновление списка стратегий — кнопка «Обновить список стратегий»:
+# не ждём суток кэша и 15-минутной паузы после неудачной попытки, запускаем задачу fs2list
+# сразу. Если она уже идёт — вторую не плодим, просто отвечаем already_running.
+fs2_list_refresh() {
+	if command -v _job_running >/dev/null 2>&1 && _job_running fs2list; then
+		printf '{"started":true,"already_running":true}\n'
+		return 0
+	fi
+	mkdir -p "$FS2_DIR" "$JOBS_DIR" 2>/dev/null
+	: > "$FS2_DIR/list.try" 2>/dev/null
+	# статус пишем сразу, чтобы панель с первой же секунды показала «идёт обновление»
+	_fs2_lsay "==> Обновляем список стратегий Flowseal" >/dev/null
+	job_start fs2list do_fs2_list_refresh </dev/null >/dev/null 2>&1
+	printf '{"started":true,"already_running":false}\n'
+	return 0
 }
 
 # Запустить фоновое обновление списков, если кэш пуст или устарел.
@@ -48689,6 +48728,7 @@ list_methods() {
 	json_add_object "z2_strat_block_set";           json_add_string "name" "string"; json_add_string "content" "string"; json_close_object
 	json_add_object "z2_blob_set";                   json_add_string "content" "string"; json_close_object
 	json_add_object "fs2_list";                     json_close_object
+	json_add_object "fs2_list_refresh";             json_close_object
 	json_add_object "fs2_preview";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_add_string "ytws" "string"; json_close_object
 	json_add_object "fs2_replace";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_add_string "ytws" "string"; json_add_string "ulist" "string"; json_close_object
 	json_add_object "fs2_ulist";                    json_add_string "on" "string"; json_close_object
@@ -48907,6 +48947,7 @@ call_method() {
 		z2_blob_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2blob z2_blob_set ;;
 		# fs2_list отвечает сразу (кэш + встроенный список), сеть уходит в фоновую задачу fs2list
 		fs2_list)                     "$BACKEND" fs2_list ;;
+		fs2_list_refresh)             "$BACKEND" fs2_list_refresh ;;
 		fs2_preview)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; "$BACKEND" _zmj_spawn fs2prev fs2_preview "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" ;;
 		fs2_replace)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; json_get_var ul ulist; "$BACKEND" fs2_replace "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" "$ul" ;;
 		fs2_bins)                     "$BACKEND" fs2_bins ;;
@@ -49076,6 +49117,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"z2_strat_get",
 					"z2_blob_get",
 					"fs2_list",
+					"fs2_list_refresh",
 					"fs2_preview",
 					"fs2_bins",
 					"fs2_job",
@@ -49143,6 +49185,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"zapret_action",
 					"zapret2_action",
 					"fs2_replace",
+					"fs2_list_refresh",
 					"fs2_ulist",
 					"fs2_default",
 					"ws_toggle",
@@ -49589,6 +49632,7 @@ var callZ2ConfSet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_set',
 var callZ2ConfRestore = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_restore', expect: {} });
 var callZ2StratGet = zmDeclare({ object: 'zapret-manager', method: 'z2_strat_get', expect: {} });
 var callFs2List = zmDeclare({ object: 'zapret-manager', method: 'fs2_list', expect: {} });
+var callFs2ListRefresh = zmDeclare({ object: 'zapret-manager', method: 'fs2_list_refresh', expect: {} });
 var callFs2Job = zmDeclare({ object: 'zapret-manager', method: 'fs2_job', expect: {} });
 var callFs2Bins = zmDeclare({ object: 'zapret-manager', method: 'fs2_bins', expect: {} });
 var callFs2Check = zmDeclare({ object: 'zapret-manager', method: 'fs2_check', expect: {} });
@@ -52535,6 +52579,7 @@ return baseclass.extend({
 	z2ConfRestore: callZ2ConfRestore,
 	z2StratGet: callZ2StratGet,
 	fs2List: callFs2List,
+	fs2ListRefresh: callFs2ListRefresh,
 	wsToggle: callWsToggle,
 	fs2Preview: callFs2Preview,
 	fs2Replace: callFs2Replace,
@@ -64977,6 +65022,8 @@ function z2StratCard(view) {
 			var ulBox = E('div', {});
 			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Применить стратегию');
 			var checkB = E('button', { 'class': 'cbi-button', 'click': function() { runCheck(); } }, 'Проверить');
+			// рядом: принудительно запросить у Flowseal свежий список стратегий, не дожидаясь суточного кэша
+			var listB = E('button', { 'class': 'cbi-button zm-fs2-listbtn', 'click': function() { forceList(); } }, 'Обновить список стратегий');
 			var note = E('p', { 'class': 'zm-hint zm-fs2-note', 'style': 'margin:8px 0 0' });
 			var whyEl = E('p', { 'class': 'zm-hint zm-fs2-why', 'style': 'margin:8px 0 0; display:none' });
 			// строка состояния списка стратегий: что уже есть, откуда и идёт ли обновление
@@ -65226,16 +65273,26 @@ function z2StratCard(view) {
 				}).catch(function() {});
 			}
 
+			// Кнопка «Обновить список стратегий» на время фоновой задачи блокируется и меняет
+			// подпись — видно, что запрос к GitHub уже идёт.
+			function setListBtn(run) {
+				listB.disabled = !!run;
+				listB.textContent = run ? 'Обновляем список…' : 'Обновить список стратегий';
+				listB.title = run ? 'Список уже обновляется — как только будет готов, он появится здесь'
+					: 'Запросить у Flowseal свежий список стратегий прямо сейчас — не дожидаясь суточного кэша';
+			}
+
 			// Строка под селектом «Стратегия»: сколько файлов в списке, откуда он.
 			// Пока роутер обновляет список с GitHub — спиннер и текущий шаг, форма при этом живая.
 			function drawLstat(res) {
 				var r = res || {}, n = (r.items || []).length, upd = Number(r.updated) || 0;
 				var st = String(r.status || ''), d, when = '', p2 = function(x) { return (x < 10 ? '0' : '') + x; };
 				lstat.innerHTML = '';
+				setListBtn(!!r.refreshing);
 				if (r.refreshing) {
 					lstat.className = 'zm-fs2-lstat zm-fs2-lstat-on zm-fs2-lstat-run';
 					lstat.appendChild(E('span', { 'class': 'zm-fs2-spin' }));
-					lstat.appendChild(E('span', {}, 'Обновляем список с GitHub' + (st ? ' — ' + st.replace(/^[\s→✓·!=—–-]+/, '') : '…')));
+					lstat.appendChild(E('span', {}, 'Обновляем список с GitHub' + (st ? ' — ' + st.replace(/^[\s>→✓·!=—–-]+/, '') : '…')));
 					return;
 				}
 				if (!n) { lstat.className = 'zm-fs2-lstat'; return; }
@@ -65266,18 +65323,53 @@ function z2StratCard(view) {
 				drawLstat(res);
 			}
 
-			// Роутер обновляет список в фоне (задача fs2list). Раз в 2 с спрашиваем, готов ли он,
+			// Обновление списка завершилось: подставили новый список. Если его запустили кнопкой —
+			// показываем короткий итог всплывашкой (успех или «не удалось, показан прежний»).
+			var listForced = false;
+			function listDone(res) {
+				var st = String((res && res.status) || ''), n = ((res && res.items) || []).length;
+				softList(res);
+				if (listForced) {
+					listForced = false;
+					if (/ОШИБКА|не обновл/i.test(st)) zm.toast('Список стратегий обновить не удалось — показан прежний (' + n + ')', 'warning');
+					else zm.toast('Список стратегий обновлён: ' + n, 'info');
+				}
+			}
+
+			// Кнопка «Обновить список стратегий»: задача fs2list на роутере запускается сразу,
+			// форму не блокирует; итог подставляем сами, без перезагрузки страницы.
+			function forceList() {
+				if (listForced) return;
+				listForced = true;
+				setListBtn(true);
+				zm.fs2ListRefresh().then(function(r) {
+					if (r && r.error) { listForced = false; setListBtn(false); say(why(r), true); return; }
+					drawLstat({ refreshing: true });
+					listWatch();
+				}).catch(function(e) { listForced = false; setListBtn(false); say(why(e), true); });
+			}
+
+			// Роутер обновляет список в фоне (задача fs2list). Раз в 1,5 с спрашиваем, готов ли он,
 			// и как только обновление закончилось — подставляем список без перезагрузки страницы.
 			function listWatch() {
 				if (listPoll) return;
+				var fails = 0;
 				listPoll = setInterval(function() {
 					zm.fs2List().then(function(res) {
+						fails = 0;
 						if (!res || !res.items) return;
 						if (res.refreshing) { drawLstat(res); return; }
 						clearInterval(listPoll); listPoll = null;
-						softList(res);
-					}).catch(function() {});
-				}, 2000);
+						listDone(res);
+					}).catch(function() {
+						// роутер перестал отвечать — не крутим «Обновляем…» вечно
+						if (++fails >= 5) {
+							clearInterval(listPoll); listPoll = null; listForced = false;
+							setListBtn(false);
+							say('Роутер не отвечает — список стратегий обновить не удалось', true);
+						}
+					});
+				}, 1500);
 			}
 
 			// Один запрос при открытии вкладки: список файлов + что стоит сейчас. Дальше — только по «Применить стратегию».
@@ -65494,17 +65586,47 @@ function z2StratCard(view) {
 					});
 			}
 
+			// Короткий итог проверки: числа из её результата (res.result задачи fs2_check) и из
+			// текущего состояния конфига (cur) — всё с реальными значениями, без «?» и «—».
+			function checkSummary(r, c) {
+				if (!r || r.error) return [];
+				if (r.blobs == null && r.lua == null && r.strategies == null) return [];
+				var pr = Number(r.problems) || 0, out = [''], cc = c || {};
+				out.push('   ⇒ Проверка завершена' + (pr ? ': есть замечания — ' + pr : ': всё в порядке'));
+				if (cc.origin === 'flowseal' && cc.name) out.push('      · Стратегия в конфиге: ' + cc.name);
+				if (cc.blocks && Number(cc.blocks) > 0) out.push('      · Блоков в конфиге: ' + cc.blocks);
+				if (cc.ports_tcp || cc.ports_udp) out.push('      · Порты захвата: TCP ' + (cc.ports_tcp || '—') + ' / UDP ' + (cc.ports_udp || '—'));
+				if (r.blobs != null) out.push('      · Блобов: ' + (r.blobs_on != null ? r.blobs_on : '?') + ' из ' + r.blobs + ' — на месте и включены');
+				if (r.lua != null) out.push('      · Lua-скриптов: ' + (r.lua_on != null ? r.lua_on : '?') + ' из ' + r.lua);
+				if (!(cc.blocks && Number(cc.blocks) > 0) && r.strategies != null) out.push('      · Стратегий в конфиге: ' + r.strategies);
+				out.push(r.running ? '      · Zapret2 запущен и работает' : '      ! Zapret2 не запущен — включите службу');
+				return out;
+			}
+
+			// «Проверить» — своя операция, не замена. Метку прошлой замены гасим: иначе её
+			// итог (pendingTok) принимал результат проверки за «Стратегия применена: …» с пустыми
+			// блоками и портами. После проверки показываем честный итог из её результата.
 			function runCheck() {
 				if (busy) return;
 				lock(true);
+				pendingTok = '';
+				pendingStart = 0;
 				openOut('Проверка блобов и lua');
 				startPoll();
 				zm.fs2Check().then(function(res) {
+					var r = (res && res.result) || null;
 					if (res && res.error) { say(res.error, true); }
 					lock(false);
 					stopPoll();
-					zm.fs2Job().then(drawJob).catch(function() {});
-				}).catch(function(e) { lock(false); stopPoll(); say(why(e), true); });
+					settle();
+					zm.fs2Job().then(function(j) {
+						if (j && j.ok) {
+							drawAll(j.lines || []);
+							appendLog(checkSummary(r, cur));
+						}
+						if (r && !r.error) say(r.problems ? ('Проверка: есть замечания — ' + r.problems) : 'Проверка пройдена: всё на месте', !!r.problems);
+					}).catch(function() {});
+				}).catch(function(e) { lock(false); stopPoll(); settle(); say(why(e), true); });
 			}
 
 			// Поля меняют только состояние кнопки: стратегию не читаем, на роутер не летим.
@@ -65557,7 +65679,7 @@ function z2StratCard(view) {
 					fsRow('YouTube WS', ytSel)
 				]),
 				ulBox,
-				E('div', { 'class': 'zm-actions' }, [ applyB, checkB ]),
+				E('div', { 'class': 'zm-actions' }, [ applyB, checkB, listB ]),
 				whyEl,
 				note,
 				logEl
