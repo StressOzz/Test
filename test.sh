@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.120
+# Version: 5.121
 ZM_VERSION_EOF
 set -e
 
@@ -3958,7 +3958,7 @@ _zm_v6_cached() {
 
 _zm_want() { case "$1" in on) echo true ;; off) echo false ;; *) echo "" ;; esac; }
 
-ZM_FLASH_PATHS="/opt/zapret-manager-luci /usr/libexec/rpcd/zapret-manager /usr/share/rpcd/acl.d/luci-app-zapret-manager.json /usr/share/luci/menu.d/luci-app-zapret-manager.json /www/luci-static/resources/view/zapret-manager /www/luci-static/resources/zapret-manager /www/luci-static/resources/bytetube /www/luci-static/resources/view/bytetube /www/zm /www/zm-webui.html /usr/share/zm-redbtn"
+ZM_FLASH_PATHS="/opt/zapret-manager-luci /usr/libexec/rpcd/zapret-manager /usr/libexec/rpcd/podkoplite /usr/libexec/podkoplite /usr/share/rpcd/acl.d/luci-app-zapret-manager.json /usr/share/luci/menu.d/luci-app-zapret-manager.json /www/luci-static/resources/view/zapret-manager /www/luci-static/resources/zapret-manager /www/luci-static/resources/bytetube /www/luci-static/resources/view/bytetube /www/zm /www/zm-webui.html /usr/share/zm-redbtn"
 
 _zm_kb() {
 	[ $# -gt 0 ] || { echo 0; return 0; }
@@ -4019,13 +4019,14 @@ ZPG_V="/www/luci-static/resources/view/zapret-manager"
 ZPG_OFF="$ZM_STATE_DIR/pages.off"
 ZPG_SIZE="$ZM_STATE_DIR/pages.size"
 ZPG_MENU="/usr/share/luci/menu.d/luci-app-zapret-manager.json"
-ZPG_IDS="strategy zapret2 steer forkozz bytetube tgproxy mixomo hosts adblock doh awg tailscale terminal monitor openwrt"
+ZPG_IDS="strategy zapret2 steer forkozz bytetube tgproxy podkoplite mixomo hosts adblock doh awg tailscale terminal monitor openwrt"
 ZPG_LIST='strategy|Zapret|Обход блокировок|Стратегии, тесты, YouTube, Discord, игры и списки
 zapret2|Zapret2|Обход блокировок|Установка и управление Zapret2
 steer|Steer|Обход блокировок|Выбранные сервисы через WARP или VPN
 forkozz|Forkozz|Обход блокировок|Выбранные сервисы через ваш сервер, подписку или туннель
 bytetube|ByeTube|Обход блокировок|YouTube через ByeDPI
 tgproxy|TG WS Proxy|Обход блокировок|Прокси для Telegram
+podkoplite|PodkopLite|Обход блокировок|Podkop через VPN-подписку
 mixomo|Mixomo|Обход блокировок|Mihomo, MagiTrickle и WARP
 hosts|Hosts|Сеть|Домены в hosts и списки GeoHide
 adblock|Блокировка рекламы|Сеть|Реклама, трекеры и фишинг для всей сети
@@ -5778,7 +5779,7 @@ _tg_dash_info() {
 	echo "$l"
 }
 health() {
-	local zr=0 zr2=0 bt=0 tg=0 mx=0 doh=0 hs=0 inst=0 bad=0 out=""
+	local zr=0 zr2=0 bt=0 tg=0 mx=0 pk=0 doh=0 hs=0 inst=0 bad=0 out=""
 	if [ -f /etc/init.d/zapret ]; then zr=2; pgrep -f "/opt/zapre[t]/" >/dev/null 2>&1 && zr=1; fi
 	if [ -f /etc/init.d/zapret2 ]; then zr2=2; _z2_run && zr2=1; fi
 	if [ -x /usr/bin/bytetube ]; then
@@ -5796,6 +5797,10 @@ health() {
 		pidof mihomo >/dev/null 2>&1 || mx=2
 		if [ -x /etc/init.d/magitrickle ]; then /etc/init.d/magitrickle status >/dev/null 2>&1 || mx=2; fi
 		if [ -x /etc/init.d/hev-socks5-tunnel ]; then /etc/init.d/hev-socks5-tunnel status >/dev/null 2>&1 || mx=2; fi
+	fi
+	if [ -x /usr/bin/podkop ] || _pkg_is_installed podkop-exp; then
+		pk=4
+		pgrep -f '/usr/bin/podkop' >/dev/null 2>&1 && pk=1
 	fi
 	if [ "$PKG" = "apk" ]; then apk info -e https-dns-proxy >/dev/null 2>&1 && doh=2
 	elif [ -d /usr/lib/opkg/info ]; then { [ -f /usr/lib/opkg/info/https-dns-proxy.control ] || [ -f /usr/lib/opkg/info/https-dns-proxy.list ]; } && doh=2
@@ -5859,8 +5864,8 @@ health() {
 		if _tsc_running; then if [ "$(cat "$TSC_STATE" 2>/dev/null)" = Running ]; then tss=1; else tss=3; fi
 		elif _tsc_enabled; then tss=2; else tss=5; fi
 	fi
-	printf '{"dots":{"zapret":%s,"zapret2":%s,"bytetube":%s,"tg":%s,"mixomo":%s,"doh":%s,"hosts":%s,"adblock":%s,"steer":%s,"forkop":%s,"awg":%s,"term":%s,"ts":%s},' \
-		"$d_zr" "$d_zr2" "$d_bt" "$d_tg" "$d_mx" "$d_doh" "$hs" "$d_ab" "$d_sr" "${d_fk:-0}" "${d_awg:-0}" "$d_term" "$(_tsc_dot)"
+	printf '{"dots":{"zapret":%s,"zapret2":%s,"bytetube":%s,"tg":%s,"mixomo":%s,"doh":%s,"hosts":%s,"adblock":%s,"steer":%s,"forkop":%s,"awg":%s,"term":%s,"ts":%s,"podkop":%s},' \
+		"$d_zr" "$d_zr2" "$d_bt" "$d_tg" "$d_mx" "$d_doh" "$hs" "$d_ab" "$d_sr" "${d_fk:-0}" "${d_awg:-0}" "$d_term" "$(_tsc_dot)" "$pk"
 	printf '"zapret":%s,"zapret2":%s,"bytetube":%s,"tg":%s,"mixomo":%s,"doh":%s,"hosts":%s,"steer":%s,"steer_off":%s,"steer_fail":%s,"steer_exit":"%s","awg":%s,"forkop":%s,"flow_warn":%s,"steer_flow_warn":%s,"ipv6_warn":%s,"gh_warn":%s,"reboot_hint":"%s","nav_hidden":"%s","pages_off":"%s","tsc":%s,"htop":%s,"fk_info":"%s","tg_info":"%s","oom":%s,"zmw":%s}\n' \
 		"$zr" "$zr2" "$bt" "$tg" "$mx" "$doh" "$hs" "$sr" \
 		"$([ -f /etc/zm-steer/stopped ] && echo true || echo false)" "$sf" "$sx" "$awgj" "$fkh" "$fw" "$fws" "$v6" "$(_zm_ghp_warn && echo true || echo false)" "$(esc "$(_zm_reboot_hint_get)")" "$(esc "$(ui_nav_get)")" "$(esc "$(_zpg_offlist)")" "$tss" "$([ -x /usr/bin/htop ] && echo true || echo false)" \
@@ -12033,6 +12038,7 @@ _zpg_used() {
 		bytetube) [ -x /usr/bin/bytetube ] ;;
 		tgproxy) _tg_any_installed ;;
 		mixomo) _mx_installed || [ -x /etc/init.d/magitrickle ] ;;
+		podkoplite) _pkg_is_installed podkop-exp || [ -x /usr/bin/podkop ] ;;
 		adblock) _ab_on ;;
 		doh) [ -x /etc/init.d/https-dns-proxy ] ;;
 		awg) command -v awg >/dev/null 2>&1 ;;
@@ -12444,14 +12450,14 @@ if [ -n "$ZM_KEEP" ] || { [ -n "$ZM_SAVE" ] && { [ -d "$ZM_OPT/state" ] || [ -d 
 	find "$ZM_OPT" -depth -type d -exec rmdir {} \; 2>/dev/null
 	ZM_OPT=""
 fi
-ZM_PATHS="$ZM_OPT /usr/libexec/rpcd/zapret-manager \
+ZM_PATHS="$ZM_OPT /usr/libexec/rpcd/zapret-manager /usr/libexec/rpcd/podkoplite /usr/libexec/podkoplite \
 	/usr/share/luci/menu.d/luci-app-zapret-manager.json \
 	/usr/share/rpcd/acl.d/luci-app-zapret-manager.json \
 	/www/luci-static/resources/view/zapret-manager \
 	/www/luci-static/resources/zapret-manager \
 	/www/luci-static/resources/bytetube \
 	/www/luci-static/resources/view/bytetube \
-	/tmp/zapret-manager-luci /tmp/luci-indexcache* /tmp/luci-modulecache/* \
+	/tmp/zapret-manager-luci /tmp/podkoplite /tmp/luci-indexcache* /tmp/luci-modulecache/* \
 	/tmp/zm-run.* /tmp/zm-wait.* /tmp/zm-quiet.* /tmp/zm-pkg.* /tmp/zm-rpc.* /tmp/zm_update_install.log \
 	/tmp/zm-rpcd-plugin.stamp /tmp/zm-rpcd-slow /tmp/zm-zash /tmp/zm-doh-failover.* /tmp/zm-doh.* /tmp/zm-dohfo.* \
 	/tmp/zm-adblock-stats /tmp/zm-fk-* /tmp/zm-backup-*.tar.gz /var/run/dnsmasq/zm-queries.log \
@@ -12585,7 +12591,7 @@ _pg_trace() {
 		doh) echo "pkg:luci-i18n-https-dns-proxy-ru pkg:luci-app-https-dns-proxy pkg:https-dns-proxy /usr/sbin/https-dns-proxy /etc/uci-defaults/*https-dns-proxy* $(_zm_luci_files https-dns-proxy) /etc/config/https-dns-proxy /etc/init.d/https-dns-proxy /etc/rc.d/*https-dns-proxy /etc/config/https-dns-proxy-opkg /etc/config/https-dns-proxy.apk-new /etc/config/https-dns-proxy.zm-prev $DOH_FORCE_MODE_FILE $DOH_BOOT_FILE $DOH_FO_FILE $DOH_OWN_FILE $DOH_FO_STATE $DOH_FO_EVENTS /tmp/zm-doh-failover.lock cron:zm-dohwatch" ;;
 		dnsnet) echo "$DN_FILE $DN_OWN" ;;
 		hosts) echo "$HOSTS_FILE.zm-bak $HOSTS_FILE.bak" ;;
-		panel) echo "/opt/zapret-manager-luci /www/zm /www/zm-webui.html /usr/libexec/rpcd/zapret-manager /usr/share/rpcd/acl.d/luci-app-zapret-manager.json /usr/share/luci/menu.d/luci-app-zapret-manager.json /www/luci-static/resources/view/zapret-manager /www/luci-static/resources/zapret-manager /www/luci-static/resources/bytetube /www/luci-static/resources/view/bytetube /usr/share/zm-redbtn /usr/bin/zmw /usr/bin/zms /lib/upgrade/keep.d/zapret-manager uci:uhttpd.zmweb nft:zm_parental cronrx:/opt/zapret-manager-luci/backend.sh" ;;
+		panel) echo "/opt/zapret-manager-luci /www/zm /www/zm-webui.html /usr/libexec/rpcd/zapret-manager /usr/libexec/rpcd/podkoplite /usr/libexec/podkoplite /usr/share/rpcd/acl.d/luci-app-zapret-manager.json /usr/share/luci/menu.d/luci-app-zapret-manager.json /www/luci-static/resources/view/zapret-manager /www/luci-static/resources/zapret-manager /www/luci-static/resources/bytetube /www/luci-static/resources/view/bytetube /usr/share/zm-redbtn /usr/bin/zmw /usr/bin/zms /lib/upgrade/keep.d/zapret-manager uci:uhttpd.zmweb nft:zm_parental cronrx:/opt/zapret-manager-luci/backend.sh" ;;
 	esac
 }
 
@@ -20078,7 +20084,8 @@ start() {
 			mkdir -p "$d" && gzip -dc "$a" | tar -xf - -C "$d" && : > "$d/.ok" ;;
 		tmp)
 			for p in __ZUI_PATHS__ /opt/zapret-manager-luci/backend.sh /opt/zapret-manager-luci/netshift.uc; do [ -L "$p" ] && rm -f "$p"; done
-			rm -f /usr/share/luci/menu.d/luci-app-zapret-manager.json /usr/share/rpcd/acl.d/luci-app-zapret-manager.json /usr/libexec/rpcd/zapret-manager
+			rm -f /usr/share/luci/menu.d/luci-app-zapret-manager.json /usr/share/rpcd/acl.d/luci-app-zapret-manager.json /usr/libexec/rpcd/zapret-manager /usr/libexec/rpcd/podkoplite
+			rm -rf /usr/libexec/podkoplite
 			if grep -q '/opt/zapret-manager-luci/backend.sh' /etc/crontabs/root 2>/dev/null; then
 				grep -F '/opt/zapret-manager-luci/backend.sh' /etc/crontabs/root | grep -v '# zm-rpcd-watch$' > /opt/zapret-manager-luci/state/cron.saved
 				sed -i '\#/opt/zapret-manager-luci/backend.sh#d' /etc/crontabs/root
@@ -25269,9 +25276,9 @@ FS2_DEF_URL="https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/hea
 FS2_ALISTS="https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/lists"
 FS2_REPO="Flowseal/zapret-discord-youtube"
 FS2_BRANCH="main"
-# Списки Flowseal (стратегии, fake-файлы): успешный кэш живёт сутки, после неудачной
-# попытки в GitHub не стучимся 15 минут — панель всё это время показывает кэш/встроенный набор.
-FS2_LIST_TTL=86400
+# Списки Flowseal (стратегии, fake-файлы) сами не обновляются: только по кнопке в панели.
+# Автоматически список подтягивается один раз — если кэша ещё нет совсем (сразу после установки),
+# и не чаще раза в 15 минут после неудачной попытки.
 FS2_LIST_RETRY=900
 # Что Flowseal реально кладёт в lists/ (сверено с репозиторием). Файлов list-discord.txt,
 # list-general-user.txt, list-exclude-user.txt там нет: их не запрашиваем, чтобы не получать
@@ -26858,12 +26865,10 @@ tls_clienthello_www_google_com_3.bin
 tls_clienthello_www_sferum_ru.bin"
 
 _fs2_bins_need_refresh() {
-	local now age atry=999999
+	local now atry=999999
 	now="$(date +%s)"
-	if [ -f "$FS2_DIR/bins.ok" ]; then
-		age=$((now - $(date -r "$FS2_DIR/bins.ok" +%s 2>/dev/null || echo 0)))
-		[ "$age" -gt "$FS2_LIST_TTL" ] || return 1
-	fi
+	# успешный список уже есть — сами больше не обновляем, только по кнопке
+	[ -f "$FS2_DIR/bins.ok" ] && return 1
 	[ -f "$FS2_DIR/bins.try" ] && atry=$((now - $(date -r "$FS2_DIR/bins.try" +%s 2>/dev/null || echo 0)))
 	[ "$atry" -gt "$FS2_LIST_RETRY" ]
 }
@@ -27070,12 +27075,10 @@ _fs2_blob_meta_lua() {
 }
 
 _fs2_list_need_refresh() {
-	local now age atry=999999
+	local now atry=999999
 	now="$(date +%s)"
-	if [ -f "$FS2_DIR/list.ok" ]; then
-		age=$((now - $(date -r "$FS2_DIR/list.ok" +%s 2>/dev/null || echo 0)))
-		[ "$age" -gt "$FS2_LIST_TTL" ] || return 1
-	fi
+	# успешный список уже есть — сами больше не обновляем, только по кнопке
+	[ -f "$FS2_DIR/list.ok" ] && return 1
 	[ -f "$FS2_DIR/list.try" ] && atry=$((now - $(date -r "$FS2_DIR/list.try" +%s 2>/dev/null || echo 0)))
 	[ "$atry" -gt "$FS2_LIST_RETRY" ]
 }
@@ -27087,7 +27090,7 @@ _fs2_lsay() {
 }
 
 # Список стратегий отдаём мгновенно — то, что уже есть (встроенный набор + кэш с GitHub).
-# Кэша нет или он старше суток — запускаем фоновую задачу fs2list и сразу отдаём то, что
+# Кэша нет совсем (первый запуск) — запускаем фоновую задачу fs2list и сразу отдаём то, что
 # есть; панель сама подхватит обновлённый список, когда задача закончится, без перезагрузки.
 fs2_list() {
 	local sep="" n ws_on=true refr=false st="" updated=0 total=0
@@ -27166,7 +27169,7 @@ do_fs2_list_refresh() {
 }
 
 # Принудительное обновление списка стратегий — кнопка «Обновить список стратегий»:
-# не ждём суток кэша и 15-минутной паузы после неудачной попытки, запускаем задачу fs2list
+# не смотрим на кэш и 15-минутную паузу после неудачной попытки, запускаем задачу fs2list
 # сразу. Если она уже идёт — вторую не плодим, просто отвечаем already_running.
 fs2_list_refresh() {
 	if command -v _job_running >/dev/null 2>&1 && _job_running fs2list; then
@@ -27182,7 +27185,7 @@ fs2_list_refresh() {
 	return 0
 }
 
-# Запустить фоновое обновление списков, если кэш пуст или устарел.
+# Запустить фоновое обновление списков, только если кэша ещё нет совсем.
 # Вызывается после установки Zapret2: панель откроется уже с готовым списком.
 _fs2_prefetch() {
 	mkdir -p "$FS2_DIR" "$JOBS_DIR" 2>/dev/null
@@ -49482,6 +49485,13 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"zram_status",
 					"owrt_status"
 				],
+				"podkoplite": [
+					"pl_status",
+					"pl_get",
+					"pl_services",
+					"pl_nodes",
+					"pl_job"
+				],
 				"system": [
 					"info"
 				]
@@ -49606,6 +49616,12 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"events_clear",
 					"zram_action",
 					"owrt_set"
+				],
+				"podkoplite": [
+					"pl_save",
+					"pl_action",
+					"pl_install",
+					"pl_remove"
 				]
 			},
 			"uci": [
@@ -49689,6 +49705,11 @@ cat > '/usr/share/luci/menu.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF
 		"title": "TG WS Proxy",
 		"order": 55,
 		"action": { "type": "view", "path": "zapret-manager/tgproxy" }
+	},
+	"admin/services/zapret-manager/podkoplite": {
+		"title": "PodkopLite",
+		"order": 56,
+		"action": { "type": "view", "path": "zapret-manager/podkoplite" }
 	},
 	"admin/services/zapret-manager/mixomo": {
 		"title": "Mixomo",
@@ -78921,6 +78942,953 @@ return view.extend({
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/bytetube.js'
 
+# PodkopLite: страница панели, backend и rpcd-объект podkoplite
+cat > '/www/luci-static/resources/view/zapret-manager/podkoplite.js' << 'ZM_INSTALLER_EOF'
+'use strict';
+'require view';
+'require poll';
+'require rpc';
+'require zapret-manager.common as zm';
+var E = (function(raw) { return function() { var a = Array.prototype.slice.call(arguments), i = a.length - 1; if (i >= 1 && (typeof a[i] === 'string' || typeof a[i] === 'number')) a[i] = [ String(a[i]) ]; return raw.apply(null, a); }; })(window.E);
+
+var callStatus   = rpc.declare({ object: 'podkoplite', method: 'pl_status', expect: {} });
+var callGet      = rpc.declare({ object: 'podkoplite', method: 'pl_get', expect: {} });
+var callServices = rpc.declare({ object: 'podkoplite', method: 'pl_services', expect: {} });
+var callNodes    = rpc.declare({ object: 'podkoplite', method: 'pl_nodes', params: [ 'data' ], expect: {} });
+var callSave     = rpc.declare({ object: 'podkoplite', method: 'pl_save', params: [ 'data' ], expect: {} });
+var callAction   = rpc.declare({ object: 'podkoplite', method: 'pl_action', params: [ 'data' ], expect: {} });
+var callInstall  = rpc.declare({ object: 'podkoplite', method: 'pl_install', expect: {} });
+var callRemove   = rpc.declare({ object: 'podkoplite', method: 'pl_remove', expect: {} });
+var callJob      = rpc.declare({ object: 'podkoplite', method: 'pl_job', expect: {} });
+
+var SVC = {
+	russia_inside: 'Россия (внутри)',
+	russia_outside: 'Россия (снаружи)',
+	ukraine_inside: 'Украина (внутри)',
+	geoblock: 'Геоблок',
+	block: 'Блок-листы',
+	porn: '18+',
+	news: 'Новости',
+	anime: 'Аниме',
+	youtube: 'YouTube',
+	hdrezka: 'HDrezka',
+	tiktok: 'TikTok',
+	google_ai: 'Google AI (Gemini)',
+	google_play: 'Google Play',
+	google_meet: 'Google Meet',
+	hodca: 'HODCA',
+	discord: 'Discord',
+	meta: 'Meta (FB, Instagram)',
+	twitter: 'X (Twitter)',
+	cloudflare: 'Cloudflare',
+	cloudfront: 'CloudFront',
+	digitalocean: 'DigitalOcean',
+	hetzner: 'Hetzner',
+	ovh: 'OVH',
+	telegram: 'Telegram',
+	roblox: 'Roblox'
+};
+
+var MODES = [
+	{ id: 'fastest',  t: 'По пингу',      h: 'podkop сам меряет задержку и держит самый быстрый сервер из выбранных (sing-box urltest).' },
+	{ id: 'failover', t: 'Если упадёт',   h: 'Работает первый сервер, остальные — резерв: включаются, когда основной перестал отвечать.' },
+	{ id: 'manual',   t: 'Вручную',       h: 'Только выбранный сервер, без переключений. Упал — интернет через прокси не пойдёт.' },
+	{ id: 'balance',  t: 'Баланс',        h: 'Устройства расходятся по лучшим серверам — меньше нагрузка на один.' }
+];
+
+function svcLabel(n) { return SVC[n] || n; }
+function modeOf(id) { for (var i = 0; i < MODES.length; i++) if (MODES[i].id === id) return MODES[i]; return MODES[0]; }
+function shortVer(v) { return String(v || '').replace(/^v/, ''); }
+
+function row(label, value, cls) {
+	return E('div', { 'class': 'zm-row' + (cls ? ' ' + cls : '') }, [ E('span', { 'class': 'zm-label' }, label), E('span', {}, value) ]);
+}
+function card(title, kids) {
+	return E('div', { 'class': 'zm-card' }, [ title ? E('h3', {}, title) : E([]) ].concat(kids || []));
+}
+function btn(text, cls, fn, off) {
+	return E('button', { 'class': 'cbi-button ' + (cls || 'cbi-button-action'), 'disabled': off ? '' : null, 'click': fn }, text);
+}
+function hint(t) { return E('div', { 'class': 'zm-hint' }, t); }
+
+return view.extend({
+	load: function() {
+		zm.injectCss();
+		return callStatus().catch(function() { return {}; });
+	},
+
+	render: function(st) {
+		var self = this;
+		st = st || {};
+		var wrap = E('div', { 'class': 'zm-wrap' });
+
+		function draw(s) {
+			wrap.innerHTML = '';
+			wrap.appendChild(headCard(s, draw));
+			if (!s.installed) wrap.appendChild(installCard(s, draw));
+			else wrap.appendChild(mainCard(s, draw));
+		}
+		draw(st);
+		return wrap;
+	}
+});
+
+/* ------------------------------------------------------------------ шапка */
+function headCard(st, draw) {
+	var badge = st.installed
+		? zm.badge(!!st.running, st.running ? 'работает' : 'остановлен', st.running ? '' : 'не запущен')
+		: zm.badge(false, '', 'не установлен');
+	var rows = [
+		row('Состояние', badge),
+		row('Podkop', st.installed ? (shortVer(st.version) || 'установлен') : 'не установлен'),
+		row('Пакеты', st.fmt === 'apk' ? 'apk — OpenWrt 25 и новее' : 'opkg — OpenWrt 24 и старше'),
+		row('Архитектура', String(st.arch || '—'))
+	];
+	if (st.installed && st.latest && shortVer(st.latest) !== shortVer(st.version))
+		rows.push(row('Обновление', E('span', { 'class': 'zm-badge zm-warn' }, [ E('span', { 'class': 'zm-dot' }), 'есть ' + shortVer(st.latest) ])));
+	if (st.classic) rows.push(E('div', { 'class': 'zm-block-banner' }, 'Стоит обычный podkop (itdoginfo) — он конфликтует с podkop-experimental. Снимите его.'));
+
+	return card('PodkopLite', rows.concat([ hint('Управление podkop-experimental (podkop-exp) прямо с панели: установка с GitHub под вашу архитектуру, подписка, выбор серверов и сервисов.') ]));
+}
+
+/* ------------------------------------------------------------- установка */
+function installCard(st, draw) {
+	var log = E('div', { 'class': 'zm-log' });
+	var acts = E('div', { 'class': 'zm-actions' });
+	var running = false;
+
+	function run() {
+		if (running) return;
+		running = true;
+		acts.innerHTML = '';
+		acts.appendChild(btn('Установка идёт…', 'cbi-button', null, true));
+		acts.appendChild(btn('Свернуть вывод', 'cbi-button', function() { log.classList.toggle('zm-log-collapsed'); }));
+		zm.renderLog(log, '==> Готовим установку…');
+		var bt = zm.busyToast('Ставим PodkopLite', 'пакет качается с GitHub, 1–3 минуты');
+		callInstall().then(function(r) {
+			if (r.error) { bt.close(); zm.toast(r.error, 'error'); running = false; return; }
+			var timer = poll.add(function() {
+				return callJob().then(function(j) {
+					if (j.log) zm.renderLog(log, j.log);
+					if (j.done) {
+						poll.remove(timer);
+						bt.close();
+						running = false;
+						if (j.ok) {
+							zm.toast('PodkopLite установлен', 'ok');
+							callStatus().then(function(s) { draw(s || {}); });
+						} else {
+							zm.toast('Установка не удалась — смотрите вывод выше', 'error');
+							acts.innerHTML = '';
+							acts.appendChild(btn('Повторить установку', 'cbi-button-positive', run));
+						}
+					}
+				});
+			}, 2);
+		}, function() { bt.close(); running = false; zm.toast('Роутер не ответил', 'error'); });
+	}
+
+	acts.appendChild(btn('Установить PodkopLite', 'cbi-button-positive', run));
+	var kids = [
+		row('OpenWrt', String(st.os || '—')),
+		row('Архитектура', String(st.arch || '—')),
+		row('Пакеты', st.fmt === 'apk' ? 'apk' : 'opkg'),
+		hint('Пакет берётся из релизов podkop-net/podkop-experimental: для apk — podkop-exp-<версия>-r1-<архитектура>.apk, для opkg — .ipk. Вместе с ним ставятся luci-app-podkop-exp и русский перевод.'),
+		acts,
+		log
+	];
+	if (st.classic) kids.unshift(E('div', { 'class': 'zm-block-banner' }, 'Сначала снимите обычный podkop: opkg remove podkop luci-app-podkop'));
+	return card('Установка', kids);
+}
+
+/* --------------------------------------------------------------- основное */
+function mainCard(st, draw) {
+	var TABS = [ { id: 'sub', label: 'Подписка' }, { id: 'srv', label: 'Сервера' }, { id: 'svc', label: 'Сервисы' }, { id: 'ctl', label: 'Управление' } ];
+	var S = { tab: 'sub', url: '', label: 'Main', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], svc: [], saved: false, loaded: false };
+	var panes = {}, tabBar = E('div', { 'class': 'zm-actions' }), body = E('div', {});
+
+	// порядок серверов — как в подписке: от него зависит, какой сервер первый
+	function orderedSel() {
+		if (!S.all.length) return S.sel.slice();
+		return S.all.filter(function(n) { return S.sel.indexOf(n.name) >= 0; }).map(function(n) { return n.name; });
+	}
+
+	function refresh() { return callStatus().then(function(s) { draw(s || {}); }); }
+
+	function paintTabs() {
+		tabBar.innerHTML = '';
+		TABS.forEach(function(t) {
+			tabBar.appendChild(E('button', { 'class': 'cbi-button' + (t.id === S.tab ? ' cbi-button-positive' : ''), 'click': function() { S.tab = t.id; paintTabs(); paintPanes(); } }, t.label));
+		});
+	}
+	function paintPanes() {
+		Object.keys(panes).forEach(function(k) { panes[k].style.display = k === S.tab ? '' : 'none'; });
+	}
+
+	/* --- подписка ------------------------------------------------------- */
+	var subPane = E('div', {});
+	var urlIn = E('input', { 'class': 'cbi-input-text', 'style': 'width:100%;box-sizing:border-box', 'placeholder': 'https://sub.example.com/…', 'value': S.url,
+		'input': function(ev) { S.url = ev.target.value; } });
+	var labIn = E('input', { 'class': 'cbi-input-text', 'style': 'width:100%;box-sizing:border-box', 'value': S.label,
+		'input': function(ev) { S.label = ev.target.value; } });
+	var preSel = E('select', { 'class': 'cbi-input-select', 'change': function(ev) { S.preset = ev.target.value; } },
+		[ [ 'happ', 'Happ' ], [ 'incy', 'INCY' ], [ 'sing-box', 'sing-box' ], [ 'podkop', 'как у podkop' ] ].map(function(o) {
+			return E('option', { 'value': o[0], 'selected': o[0] === S.preset ? '' : null }, o[1]);
+		}));
+
+	function saveSub() {
+		if (!S.url) { zm.toast('Вставьте адрес подписки', 'warn'); return; }
+		var bt = zm.busyToast('Записываем подписку');
+		callSave({ data: JSON.stringify({ url: S.url, label: S.label || 'Main', preset: S.preset, mode: S.mode, enabled: S.enabled ? '1' : '0',
+			nodes: orderedSel().join('\n'), services: S.svc.join(' ') }) }).then(function(r) {
+			bt.close();
+			if (r.error) { zm.toast(r.error, 'error'); return; }
+			S.saved = true;
+			zm.toast('Подписка записана', 'ok');
+			loadNodes(true);
+		}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
+	}
+
+	subPane.appendChild(card('Подписка', [
+		E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Адрес'), urlIn ]),
+		E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Название'), labIn ]),
+		E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'User-Agent'), preSel ]),
+		hint('Ссылка на подписку из панели провайдера. User-Agent выбирается под провайдера: Happ и INCY отдают полный список, «как у podkop» — настройку самого podkop.'),
+		E('div', { 'class': 'zm-actions' }, [ btn('Записать и загрузить список', 'cbi-button-positive', saveSub) ])
+	]));
+
+	/* --- сервера -------------------------------------------------------- */
+	var srvPane = E('div', {});
+	var nodeBox = E('div', { 'class': 'zm-svc-grid' });
+	var modeBox = E('div', { 'class': 'zm-grid' });
+	var srvInfo = E('div', { 'class': 'zm-hint' });
+
+	function paintNodes() {
+		nodeBox.innerHTML = '';
+		if (!S.all.length) {
+			nodeBox.appendChild(E('div', { 'class': 'zm-hint' }, S.loaded ? 'В подписке нет серверов' : 'Список ещё не загружен — нажмите «Загрузить список».'));
+			return;
+		}
+		S.all.forEach(function(n) {
+			var on = S.sel.indexOf(n.name) >= 0;
+			nodeBox.appendChild(E('div', { 'class': 'zm-svc' + (on ? ' zm-svc-on' : ''), 'title': n.reason || n.address || n.name,
+				'click': function() {
+					var i = S.sel.indexOf(n.name);
+					if (i >= 0) S.sel.splice(i, 1); else S.sel.push(n.name);
+					paintNodes();
+				} }, [
+				E('div', { 'class': 'zm-svc-ico', 'style': 'background:#8250df' }, (n.scheme || 'link').slice(0, 3)),
+				E('div', { 'class': 'zm-svc-text' }, [
+					E('div', { 'class': 'zm-svc-name' }, n.name),
+					E('div', { 'class': 'zm-svc-sub' }, n.address || (n.reason ? 'не поддерживается' : 'ссылка'))
+				]),
+				E('div', { 'class': 'zm-switch' + (on ? ' zm-switch-on' : '') }, [ E('span') ])
+			]));
+		});
+	}
+	function paintMode() {
+		modeBox.innerHTML = '';
+		MODES.forEach(function(m) {
+			var on = m.id === S.mode;
+			modeBox.appendChild(E('div', { 'class': 'zm-tile' + (on ? ' zm-active' : ''), 'style': 'flex:1 1 180px', 'click': function() { S.mode = m.id; paintMode(); } }, m.t));
+		});
+		srvInfo.innerHTML = '';
+		srvInfo.appendChild(E('span', {}, modeOf(S.mode).h));
+		if (S.sel.length) srvInfo.appendChild(E('span', {}, ' Выбрано: ' + S.sel.length + ' из ' + S.all.length + '.'));
+		else srvInfo.appendChild(E('span', {}, ' Сервера не отмечены — берутся все из подписки.'));
+	}
+
+	function loadNodes(fresh) {
+		var bt = zm.busyToast(fresh ? 'Скачиваем подписку' : 'Читаем список серверов', 'podkop разбирает ссылки и форматы');
+		callNodes({ data: JSON.stringify({ url: S.url, preset: S.preset }) }).then(function(r) {
+			bt.close();
+			S.loaded = true;
+			if (r.error) { zm.toast(r.error, 'error'); paintNodes(); return; }
+			S.all = r.servers || [];
+			var keep = S.sel.filter(function(n) { return S.all.some(function(x) { return x.name === n; }); });
+			if (keep.length) S.sel = keep;
+			else if (!S.sel.length && S.all.length && !fresh) S.sel = [];
+			paintNodes(); paintMode();
+			zm.toast('Серверов в подписке: ' + S.all.length, 'ok');
+		}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
+	}
+
+	function selAll() { S.sel = S.all.map(function(n) { return n.name; }); paintNodes(); paintMode(); }
+	function selNone() { S.sel = []; paintNodes(); paintMode(); }
+	function selBest() { S.sel = S.all.filter(function(n) { return !n.reason; }).map(function(n) { return n.name; }); paintNodes(); paintMode(); }
+
+	srvPane.appendChild(card('Сервера из подписки', [
+		E('div', { 'class': 'zm-actions' }, [
+			btn('Загрузить список', 'cbi-button-action', function() { loadNodes(true); }),
+			btn('Все', 'cbi-button', selAll),
+			btn('Только рабочие', 'cbi-button', selBest),
+			btn('Ничего', 'cbi-button', selNone)
+		]),
+		nodeBox
+	]));
+	srvPane.appendChild(card('Как управлять серверами', [ modeBox, srvInfo ]));
+
+	/* --- сервисы -------------------------------------------------------- */
+	var svcPane = E('div', {});
+	var svcBox = E('div', { 'class': 'zm-svc-grid' });
+	var svcAll = [];
+
+	function paintSvc() {
+		svcBox.innerHTML = '';
+		if (!svcAll.length) { svcBox.appendChild(E('div', { 'class': 'zm-hint' }, 'Список сервисов не получен')); return; }
+		svcAll.forEach(function(s) {
+			var on = S.svc.indexOf(s.name) >= 0;
+			svcBox.appendChild(zm.svcCard({
+				name: svcLabel(s.name),
+				on: on,
+				sub: s.builtin ? '' : 'из релиза allow-domains',
+				click: function() {
+					var i = S.svc.indexOf(s.name);
+					if (i >= 0) S.svc.splice(i, 1); else S.svc.push(s.name);
+					paintSvc();
+				}
+			}));
+		});
+	}
+	function loadSvc() {
+		return callServices().then(function(r) {
+			svcAll = (r.lists || []).filter(function(s) { return s.builtin; });
+			paintSvc();
+		}, function() { paintSvc(); });
+	}
+
+	svcPane.appendChild(card('Сервисы', [
+		hint('Здесь только то, что понимает сам podkop-experimental (встроенные community-списки allow-domains). Отмеченное пойдёт через выбранные сервера, остальное — напрямую.'),
+		svcBox
+	]));
+
+	/* --- управление ----------------------------------------------------- */
+	var ctlPane = E('div', {});
+
+	function act(a) {
+		var bt = zm.busyToast('Отправляем команду', a);
+		callAction({ data: JSON.stringify({ action: a }) }).then(function(r) {
+			bt.close();
+			if (r.error) { zm.toast(r.error, 'error'); return; }
+			zm.toast('Готово: ' + a, 'ok');
+			setTimeout(refresh, 800);
+		}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
+	}
+
+	function removeAll() {
+		zm.dialog({
+			title: 'Удалить PodkopLite?',
+			danger: true,
+			okText: 'Удалить пакеты',
+			blocks: [
+				{ type: 'note', kind: 'warn', text: 'Снимутся podkop-exp, luci-app-podkop-exp и русский перевод. Настройки в /etc/config/podkop останутся — их можно вернуть обратно.' }
+			]
+		}).then(function(v) {
+			if (!v) return;
+			var bt = zm.busyToast('Удаляем PodkopLite');
+			callRemove().then(function(r) {
+				bt.close();
+				zm.toast(r.error || 'Удалено', r.error ? 'error' : 'ok');
+				setTimeout(refresh, 900);
+			}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
+		});
+	}
+
+	ctlPane.appendChild(card('Сервис podkop', [
+		row('Состояние', zm.badge(!!st.running, 'работает', 'остановлен')),
+		row('Автозапуск', st.enabled ? 'включён' : 'выключен'),
+		row('Версия', shortVer(st.version) || '—'),
+		E('div', { 'class': 'zm-actions' }, [
+			btn(st.running ? 'Перезапустить' : 'Запустить', 'cbi-button-positive', function() { act(st.running ? 'restart' : 'start'); }),
+			btn('Остановить', 'cbi-button', function() { act('stop'); }, !st.running),
+			btn(st.enabled ? 'Убрать из автозапуска' : 'В автозапуск', 'cbi-button', function() { act(st.enabled ? 'disable' : 'enable'); }),
+			btn('Обновить списки', 'cbi-button', function() { act('update_lists'); })
+		]),
+		hint('Кнопки работают с init-скриптом podkop. Если меняли настройки в самой панели podkop, здесь достаточно «Перезапустить».')
+	]));
+	ctlPane.appendChild(card('Удаление', [
+		hint('Убирает пакеты podkop-exp с роутера. Сама страница PodkopLite останется — убрать её можно в «Система → Компоненты панели».'),
+		E('div', { 'class': 'zm-actions' }, [ btn('Удалить PodkopLite', 'cbi-button-negative', removeAll) ])
+	]));
+
+	/* --- сборка --------------------------------------------------------- */
+	panes = { sub: subPane, srv: srvPane, svc: svcPane, ctl: ctlPane };
+	body = E('div', {}, [ subPane, srvPane, svcPane, ctlPane ]);
+
+	var saveBar = E('div', { 'class': 'zm-actions' }, [
+		btn('Применить', 'cbi-button-positive', function() {
+			var bt = zm.busyToast('Применяем настройки', 'podkop перезапускает маршруты');
+			callSave({ data: JSON.stringify({ url: S.url, label: S.label || 'Main', preset: S.preset, mode: S.mode,
+				enabled: S.enabled ? '1' : '0', nodes: orderedSel().join('\n'), services: S.svc.join(' ') }) }).then(function(r) {
+				bt.close();
+				if (r.error) { zm.toast(r.error, 'error'); return; }
+				zm.toast('Применено: ' + r.count + ' сервер(ов), режим ' + modeOf(S.mode).t.toLowerCase(), 'ok', 6000);
+				setTimeout(refresh, 1200);
+			}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
+		}),
+		btn('Перечитать из роутера', 'cbi-button', refresh)
+	]);
+
+	var root = E('div', {});
+	root.appendChild(tabBar);
+	root.appendChild(body);
+	root.appendChild(saveBar);
+	paintTabs();
+
+	/* --- первичное чтение ---------------------------------------------- */
+	callGet().then(function(g) {
+		g = g || {};
+		if (g.error) { zm.toast(g.error, 'error'); return; }
+		S.url = (g.sub && g.sub.url) || '';
+		S.label = (g.sub && g.sub.label) || 'Main';
+		S.preset = (g.sub && g.sub.preset) || 'happ';
+		S.mode = g.mode || 'fastest';
+		S.enabled = g.rule && g.rule.enabled ? 1 : 0;
+		S.sel = (g.nodes || []).slice();
+		S.svc = (g.services || []).slice();
+		urlIn.value = S.url;
+		labIn.value = S.label;
+		for (var i = 0; i < preSel.options.length; i++) if (preSel.options[i].value === S.preset) preSel.selectedIndex = i;
+		paintNodes(); paintMode();
+		return loadSvc();
+	}).then(function() {
+		if (S.url) loadNodes(false);
+		paintPanes();
+	});
+	return root;
+}
+ZM_INSTALLER_EOF
+chmod 0644 '/www/luci-static/resources/view/zapret-manager/podkoplite.js'
+mkdir -p /usr/libexec/podkoplite
+chmod 0755 /usr/libexec/podkoplite
+cat > '/usr/libexec/podkoplite/core.sh' << 'ZM_INSTALLER_EOF'
+#!/bin/sh
+# PodkopLite backend: rpcd-объект "podkoplite".
+LC_ALL=C
+export LC_ALL
+STATE=/tmp/podkoplite
+LOG=$STATE/install.log
+JOB=$STATE/job.state
+CONF=/etc/config/podkop
+REPO="podkop-net/podkop-experimental"
+# сервисы, которые знает сам podkop-experimental (plan.CommunityLists)
+BUILTIN="russia_inside russia_outside ukraine_inside geoblock block porn news anime youtube hdrezka tiktok google_ai google_play hodca discord meta twitter cloudflare cloudfront digitalocean hetzner ovh telegram roblox google_meet"
+mkdir -p "$STATE" 2>/dev/null
+
+jb()   { if [ "$1" = 1 ]; then printf true; else printf false; fi; }
+jesc() { sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk 'BEGIN{ORS=""}{if(NR>1)printf "\\n"; printf "%s",$0}'; }
+jstr() { printf '"%s"' "$(printf '%s' "$1" | jesc)"; }
+err()  { printf '{"error":%s}\n' "$(jstr "$1")"; }
+_pm()  { command -v apk >/dev/null 2>&1 && echo apk || echo opkg; }
+
+_env() {
+	PM=opkg; INSTALL="opkg install"; FMT=ipk
+	if command -v apk >/dev/null 2>&1; then
+		PM=apk; INSTALL="apk add --allow-untrusted"; FMT=apk
+	fi
+	[ -f /etc/openwrt_release ] && . /etc/openwrt_release
+	ARCH=${DISTRIB_ARCH:-$(uname -m)}
+	OSREL=${DISTRIB_RELEASE:-0}
+	AARCH=$(printf '%s' "$ARCH" | tr 'A-Z' 'a-z' | tr '_' '-')
+}
+
+pkg_inst() {
+	if [ "$(_pm)" = apk ]; then apk info -e "$1" >/dev/null 2>&1
+	else opkg list-installed 2>/dev/null | grep -q "^$1 "; fi
+}
+
+dl() {
+	if command -v curl >/dev/null 2>&1; then curl -fsSL --max-time 300 -o "$2" "$1" 2>/dev/null
+	else wget -q -O "$2" "$1" 2>/dev/null; fi
+}
+
+latest_ver() {
+	local now at v
+	now=$(date +%s); at=$(cat "$STATE/latest.at" 2>/dev/null || echo 0)
+	if [ -s "$STATE/latest" ] && [ $((now - at)) -lt 21600 ]; then
+		cat "$STATE/latest"; return 0
+	fi
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --max-time 15 -o "$STATE/rel.json" "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null
+	else
+		wget -q -T 15 -O "$STATE/rel.json" "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null
+	fi
+	v=$(sed -n 's/.*"tag_name"[: ]*"\([^"]*\)".*/\1/p' "$STATE/rel.json" 2>/dev/null | head -n1)
+	[ -n "$v" ] && { printf '%s' "$v" > "$STATE/latest"; printf '%s' "$now" > "$STATE/latest.at"; }
+	printf '%s' "$v"
+}
+
+inst_ver() {
+	local v
+	v=$(podkop show_version 2>/dev/null | head -n1 | tr -d ' \r')
+	case "$v" in ''|*[!0-9.vA-Za-z_-]*) v="" ;; esac
+	if [ -z "$v" ]; then
+		if [ "$(_pm)" = apk ]; then
+			v=$(apk list -I 2>/dev/null | sed -n 's/^podkop-exp-\([0-9][^ ]*\)-r[0-9]* .*/\1/p' | head -n1)
+		else
+			v=$(opkg list-installed 2>/dev/null | sed -n 's/^podkop-exp - \(.*\)$/\1/p' | head -n1)
+		fi
+	fi
+	printf '%s' "$v"
+}
+
+_first() {
+	[ -f "$CONF" ] || return 0
+	uci -q show podkop 2>/dev/null | sed -n "s/^podkop\.\([^.=]*\)= *$1\$/\1/p" | head -n1
+}
+_opt()  { [ -n "$1" ] && uci -q get "podkop.$1.$2" 2>/dev/null; }
+uci_list() { uci -q show "$1" 2>/dev/null | awk -F"'" '{for(i=2;i<=NF;i+=2) if($i!="") print $i}'; }
+is_service() { case " $BUILTIN " in *" $1 "*) return 0 ;; esac; return 1; }
+
+_in() { # параметры rpcd: {"data":"<json>"} — достаём внутренний json
+	local raw inner
+	raw=$(cat 2>/dev/null)
+	command -v jsonfilter >/dev/null 2>&1 || { printf '%s' "$raw"; return; }
+	printf '%s' "$raw" > "$STATE/in.json"
+	inner=$(jsonfilter -i "$STATE/in.json" -e '@.data' 2>/dev/null)
+	if [ -n "$inner" ]; then printf '%s' "$inner"; else printf '%s' "$raw"; fi
+}
+
+_pget() { # $1 поле, $2 json
+	if command -v jsonfilter >/dev/null 2>&1; then
+		printf '%s' "$2" > "$STATE/q.json"
+		jsonfilter -i "$STATE/q.json" -e "@.$1" 2>/dev/null
+	else
+		printf '%s' "$2" | sed -n 's/.*"'"$1"'":"\([^"]*\)".*/\1/p'
+	fi
+}
+
+pl_status() {
+	_env
+	local inst=0 run=0 en=0 luci=0 classic=0 sub=0 ver="" job="" latest=""
+	pkg_inst podkop-exp && inst=1
+	pkg_inst luci-app-podkop-exp && luci=1
+	pkg_inst podkop && classic=1
+	[ "$inst" = 1 ] && ver=$(inst_ver)
+	pgrep -f '/usr/bin/podkop' >/dev/null 2>&1 && run=1
+	ls /etc/rc.d/S*podkop >/dev/null 2>&1 && en=1
+	[ -n "$(_first source)" ] && sub=1
+	job=$(cat "$JOB" 2>/dev/null)
+	latest=$(latest_ver)
+	printf '{"installed":%s,"version":%s,"latest":%s,"running":%s,"enabled":%s,"luci":%s,"classic":%s,"sub":%s,"job":"%s","fmt":"%s","arch":%s,"os":%s,"pm":"%s"}\n' \
+		"$(jb $inst)" "$(jstr "${ver#v}")" "$(jstr "${latest#v}")" "$(jb $run)" "$(jb $en)" \
+		"$(jb $luci)" "$(jb $classic)" "$(jb $sub)" "$job" "$FMT" "$(jstr "$ARCH")" "$(jstr "$OSREL")" "$PM"
+}
+
+pl_services() {
+	local raw l n=0
+	raw=""
+	if command -v ubus >/dev/null 2>&1; then
+		ubus -t 15 call podkop run '{"command":"community_lists","params":[]}' 2>/dev/null > "$STATE/cl.json"
+		if [ -s "$STATE/cl.json" ] && command -v jsonfilter >/dev/null 2>&1; then
+			jsonfilter -i "$STATE/cl.json" -e '@.stdout' > "$STATE/cl2.json" 2>/dev/null
+			raw=$(tr -d ' \n' < "$STATE/cl2.json" 2>/dev/null | sed -n 's/.*"lists":\[\([^]]*\)\].*/\1/p')
+		fi
+		if [ -z "$raw" ] && [ -x /usr/bin/podkop ]; then
+			raw=$(/usr/bin/podkop community_lists 2>/dev/null | tr -d ' \n' | sed -n 's/.*"lists":\[\([^]]*\)\].*/\1/p')
+		fi
+	fi
+	if [ -n "$raw" ]; then
+		printf '%s' "$raw" | tr ',' '\n' | tr -d '"' > "$STATE/svc.list"
+	else
+		printf '%s\n' $BUILTIN > "$STATE/svc.list"
+	fi
+	printf '{"lists":['
+	while IFS= read -r l; do
+		[ -z "$l" ] && continue
+		[ $n -gt 0 ] && printf ','
+		if is_service "$l"; then b=1; else b=0; fi
+		printf '{"name":%s,"builtin":%s}' "$(jstr "$l")" "$(jb $b)"
+		n=$((n+1))
+	done < "$STATE/svc.list"
+	printf ']}\n'
+}
+
+pl_get() {
+	local src sec url label preset mode en rl n svc fb=0 first=1
+	src=$(_first source); sec=$(_first section)
+	url=$(_opt "$src" url); label=$(_opt "$src" label); preset=$(_opt "$src" user_agent_preset)
+	rl=$(_opt "$sec" label); en=$(_opt "$sec" enabled)
+	mode=$(_opt "$sec" server_choice); [ -z "$mode" ] && mode=fastest
+	[ -z "$en" ] && en=0
+	uci -q get podkop.p_fb.role >/dev/null 2>&1 && fb=1
+	[ "$fb" = 1 ] && mode=failover
+	[ "$(_opt "$sec" pl_manual)" = "1" ] && mode=manual
+
+	printf '{"sub":{"name":%s,"url":%s,"label":%s,"preset":%s},"rule":{"name":%s,"label":%s,"enabled":%s},"mode":%s,"nodes":[' \
+		"$(jstr "$src")" "$(jstr "$url")" "$(jstr "$label")" "$(jstr "$preset")" \
+		"$(jstr "$sec")" "$(jstr "$rl")" "$(jb $([ "$en" = 1 ] && echo 1 || echo 0))" "$(jstr "$mode")"
+	uci_list podkop.p_srv.include > "$STATE/n.list"
+	if [ ! -s "$STATE/n.list" ]; then
+		local any
+		any=$(uci -q show podkop 2>/dev/null | sed -n 's/^podkop\.\([^.]*\)\.include=.*/\1/p' | head -n1)
+		[ -n "$any" ] && uci_list "podkop.$any.include" > "$STATE/n.list"
+	fi
+	while IFS= read -r n; do
+		[ -z "$n" ] && continue
+		[ $first = 0 ] && printf ','
+		printf '%s' "$(jstr "$n")"; first=0
+	done < "$STATE/n.list"
+	printf '],"services":['
+	first=1
+	uci_list "podkop.$sec.community_lists" > "$STATE/s.list"
+	while IFS= read -r svc; do
+		[ -z "$svc" ] && continue
+		[ $first = 0 ] && printf ','
+		printf '%s' "$(jstr "$svc")"; first=0
+	done < "$STATE/s.list"
+	printf '],"running":%s}\n' "$(jb $([ -n "$(pgrep -f '/usr/bin/podkop' 2>/dev/null)" ] && echo 1 || echo 0))"
+}
+
+_jget() {
+	local s=$2
+	case "$s" in
+		*"\"$1\":\""*) s=${s#*"\"$1\":\""}; printf '%s' "${s%%\"*}" ;;
+		*) printf '' ;;
+	esac
+}
+
+pl_nodes() {
+	local data url preset tmp=$STATE/nodes.txt ln nm ad sc rs n=0 ua extra
+	data=$(_in)
+	url=$(_pget url "$data")
+	preset=$(_pget preset "$data")
+	[ -x /usr/bin/podkop ] || { err "PodkopLite не установлен"; return; }
+	if [ -z "$url" ]; then u=$(_first source); url=$(_opt "$u" url); fi
+	[ -z "$url" ] && { err "нет адреса подписки"; return; }
+
+	: > "$tmp"
+	extra=""
+	[ -n "$preset" ] && extra=",{\"user_agent_preset\":\"$preset\"}"
+	payload=$(printf '{"command":"subscription_load","params":["%s"%s]}' "$(printf '%s' "$url" | sed 's/\\/\\\\/g; s/"/\\"/g')" "$extra")
+	if command -v ubus >/dev/null 2>&1 && ubus -t 90 call podkop run "$payload" > "$STATE/res.json" 2>/dev/null && command -v jsonfilter >/dev/null 2>&1; then
+		jsonfilter -i "$STATE/res.json" -e '@.stdout' > "$STATE/inner.json" 2>/dev/null
+		jsonfilter -i "$STATE/inner.json" -e '@.servers[*]' > "$tmp" 2>/dev/null
+	fi
+
+	if [ ! -s "$tmp" ]; then
+		ua="Happ/4.8.3/Linux"
+		[ "$preset" = incy ] && ua="INCY/1.0"
+		[ "$preset" = sing-box ] && ua="SFA/1.10.0"
+		if command -v curl >/dev/null 2>&1; then
+			curl -fsSL --max-time 25 -A "$ua" -o "$STATE/sub.raw" "$url" 2>/dev/null
+		else
+			wget -q --header="User-Agent: $ua" -O "$STATE/sub.raw" "$url" 2>/dev/null
+		fi
+		if [ -s "$STATE/sub.raw" ] && ! grep -q '://' "$STATE/sub.raw"; then
+			base64 -d "$STATE/sub.raw" > "$STATE/sub.dec" 2>/dev/null && mv "$STATE/sub.dec" "$STATE/sub.raw"
+		fi
+		[ -s "$STATE/sub.raw" ] || { err "подписка не скачалась — проверьте адрес"; return; }
+		sed -n 's/^[a-zA-Z0-9]*:\/\/[^#]*#\(.*\)$/\1/p' "$STATE/sub.raw" | sed 's/%20/ /g' > "$STATE/names.txt"
+		while IFS= read -r nm; do
+			[ -z "$nm" ] && continue
+			printf '{"name":"%s"}\n' "$nm" >> "$tmp"
+		done < "$STATE/names.txt"
+	fi
+
+	[ -s "$tmp" ] || { err "в подписке не нашлось серверов"; return; }
+	printf '{"servers":['
+	while IFS= read -r ln; do
+		[ -z "$ln" ] && continue
+		nm=$(_jget name "$ln"); [ -z "$nm" ] && continue
+		ad=$(_jget address "$ln"); sc=$(_jget scheme "$ln"); rs=$(_jget reason "$ln")
+		[ $n -gt 0 ] && printf ','
+		printf '{"name":%s,"address":%s,"scheme":%s,"reason":%s}' "$(jstr "$nm")" "$(jstr "$ad")" "$(jstr "$sc")" "$(jstr "$rs")"
+		n=$((n+1))
+		[ $n -ge 400 ] && break
+	done < "$tmp"
+	printf ']}\n'
+}
+
+pl_save() {
+	local data url label preset mode enabled nodes svcs src sec i j n found rl
+	data=$(_in)
+	url=$(_pget url "$data")
+	label=$(_pget label "$data")
+	preset=$(_pget preset "$data")
+	mode=$(_pget mode "$data")
+	enabled=$(_pget enabled "$data")
+	nodes=$(_pget nodes "$data" | awk '{gsub(/\\n/,"\n"); print}')
+	svcs=$(_pget services "$data")
+	[ -z "$mode" ] && mode=fastest
+	case "$mode" in fastest|failover|manual|balance) ;; *) mode=fastest ;; esac
+	[ -z "$label" ] && label="Main"
+	[ -z "$enabled" ] && enabled=1
+	[ -f "$CONF" ] || { err "нет $CONF — PodkopLite не установлен"; return; }
+	case "$url" in ''|http*|https*) ;; *) err "адрес подписки должен начинаться с http"; return ;; esac
+
+	src=$(_first source); [ -z "$src" ] && src=src1
+	if [ -n "$url" ]; then
+		uci -q set "podkop.$src=source"
+		uci -q set "podkop.$src.type=subscription"
+		uci -q set "podkop.$src.url=$url"
+		uci -q set "podkop.$src.label=$label"
+		uci -q set "podkop.$src.update_interval=auto"
+		case "$preset" in
+			happ|incy|sing-box|podkop|custom) uci -q set "podkop.$src.user_agent_preset=$preset" ;;
+			*) uci -q delete "podkop.$src.user_agent_preset" ;;
+		esac
+	fi
+
+	sec=$(_first section); [ -z "$sec" ] && { sec=main; uci -q set "podkop.$sec=section"; }
+	rl=$(_opt "$sec" label); [ -z "$rl" ] && rl="PodkopLite"
+	uci -q set "podkop.$sec.label=$rl"
+	uci -q set "podkop.$sec.enabled=$enabled"
+
+	uci -q delete "podkop.$sec.community_lists"
+	for i in $svcs; do
+		is_service "$i" && uci -q add_list "podkop.$sec.community_lists=$i"
+	done
+
+	j=0
+	while [ $j -lt 40 ]; do
+		found=""
+		i=0
+		while [ $i -lt 32 ]; do
+			if [ "$(uci -q get "podkop.@member[$i].section" 2>/dev/null)" = "$sec" ]; then
+				uci -q delete "podkop.@member[$i]"; found=1; break
+			fi
+			i=$((i+1))
+		done
+		[ -z "$found" ] && break
+		j=$((j+1))
+	done
+	uci -q delete podkop.p_srv; uci -q delete podkop.p_fb
+
+	printf '%s\n' "$nodes" | grep -v '^$' > "$STATE/sel.nodes"
+	_apply_members "$sec" "$src" "$mode"
+
+	if [ "$mode" = balance ]; then uci -q set "podkop.$sec.server_choice=balance"
+	else uci -q set "podkop.$sec.server_choice=fastest"; fi
+	[ "$mode" = failover ] || uci -q delete "podkop.$sec.fallback_choice"
+	if [ "$mode" = manual ]; then uci -q set "podkop.$sec.pl_manual=1"
+	else uci -q delete "podkop.$sec.pl_manual"; fi
+
+	uci -q commit podkop || { err "uci не смог сохранить $CONF"; return; }
+
+	rl="ok"
+	if [ -x /etc/init.d/podkop ]; then
+		/etc/init.d/podkop enable >/dev/null 2>&1
+		podkop reload >/dev/null 2>&1 || /etc/init.d/podkop restart >/dev/null 2>&1 || rl="failed"
+	fi
+	printf '{"ok":true,"reload":%s,"mode":%s,"count":%s}\n' "$(jstr "$rl")" "$(jstr "$mode")" "$(wc -l < "$STATE/sel.nodes" | tr -d ' ')"
+}
+
+_apply_members() {
+	local sec=$1 src=$2 mode=$3 n first="" cnt fb=0
+	cnt=$(grep -c . "$STATE/sel.nodes" 2>/dev/null)
+	[ -z "$cnt" ] && cnt=0
+	[ "$cnt" -gt 0 ] || return 0
+	uci -q set podkop.p_srv=member
+	uci -q set "podkop.p_srv.section=$sec"
+	uci -q set podkop.p_srv.role=server
+	uci -q set "podkop.p_srv.source=$src"
+	if [ "$mode" = failover ] && [ "$cnt" -gt 1 ]; then
+		uci -q set podkop.p_fb=member
+		uci -q set "podkop.p_fb.section=$sec"
+		uci -q set podkop.p_fb.role=fallback
+		uci -q set "podkop.p_fb.source=$src"
+		uci -q set "podkop.$sec.fallback_choice=order"
+		fb=1
+	fi
+	while IFS= read -r n; do
+		[ -z "$n" ] && continue
+		if [ "$fb" = 1 ] && [ -n "$first" ]; then
+			uci -q add_list "podkop.p_fb.include=$n"
+			continue
+		fi
+		uci -q add_list "podkop.p_srv.include=$n"
+		[ -z "$first" ] && first=$n
+		[ "$mode" = manual ] && break
+	done < "$STATE/sel.nodes"
+}
+
+pl_action() {
+	local data act
+	data=$(_in)
+	act=$(_pget action "$data")
+	case "$act" in
+		start|stop|restart|enable|disable)
+			[ -x /etc/init.d/podkop ] || { err "нет /etc/init.d/podkop"; return; }
+			if /etc/init.d/podkop "$act" >/dev/null 2>&1; then
+				printf '{"ok":true,"action":%s}\n' "$(jstr "$act")"
+			else
+				err "сервис не ответил на $act"
+			fi ;;
+		reload)
+			podkop reload >/dev/null 2>&1 || /etc/init.d/podkop restart >/dev/null 2>&1
+			printf '{"ok":true,"action":"reload"}\n' ;;
+		update_lists)
+			podkop list_update >/dev/null 2>&1
+			printf '{"ok":true,"action":"update_lists"}\n' ;;
+		*) err "неизвестное действие" ;;
+	esac
+}
+
+pl_install() {
+	_env
+	pkg_inst podkop-exp && { err "PodkopLite уже установлен"; return; }
+	[ "$(cat "$JOB" 2>/dev/null)" = "running" ] && { err "установка уже идёт"; return; }
+	: > "$LOG"; printf 'running' > "$JOB"
+	if command -v setsid >/dev/null 2>&1; then
+		setsid /usr/libexec/podkoplite/core.sh --install >/dev/null 2>&1 < /dev/null &
+	else
+		nohup /usr/libexec/podkoplite/core.sh --install >/dev/null 2>&1 < /dev/null &
+	fi
+	sleep 1
+	printf '{"started":true}\n'
+}
+
+pl_remove() {
+	_env
+	pkill -f '/usr/bin/podkop' >/dev/null 2>&1
+	[ -x /etc/init.d/podkop ] && /etc/init.d/podkop stop >/dev/null 2>&1
+	for p in luci-i18n-podkop-exp-ru luci-app-podkop-exp podkop-exp; do
+		pkg_inst "$p" || continue
+		if [ "$PM" = apk ]; then
+			apk del "$p" >/dev/null 2>&1 || apk del --force-broken-world "$p" >/dev/null 2>&1
+		else
+			opkg remove --force-depends "$p" >/dev/null 2>&1
+		fi
+	done
+	rm -f /tmp/luci-indexcache* 2>/dev/null
+	/etc/init.d/rpcd reload >/dev/null 2>&1
+	printf '{"ok":true,"note":%s}\n' "$(jstr "настройки $CONF оставлены")"
+}
+
+pl_job() {
+	local running=0 done=0 okk=0 tail=""
+	case "$(cat "$JOB" 2>/dev/null)" in
+		running) running=1 ;;
+		ok)      done=1; okk=1 ;;
+		fail)    done=1 ;;
+	esac
+	tail=$(tail -n 200 "$LOG" 2>/dev/null | jesc)
+	printf '{"running":%s,"done":%s,"ok":%s,"log":"%s"}\n' "$(jb $running)" "$(jb $done)" "$(jb $okk)" "$tail"
+}
+
+do_install() {
+	exec >> "$LOG" 2>&1
+	_env
+	local V VN BASE MAIN LUCI I18N
+	put() {
+		local f=$1 url alt
+		url="$BASE/$f"
+		dl "$url" "$STATE/$f" && [ -s "$STATE/$f" ] && return 0
+		echo "→ $f по прямому адресу не взят, ищем в файлах релиза"
+		dl "https://api.github.com/repos/$REPO/releases/tags/$V" "$STATE/assets.json"
+		alt=$(sed -n "s/.*\"browser_download_url\": *\"\([^\"]*$f\)\".*/\1/p" "$STATE/assets.json" | head -n1)
+		[ -n "$alt" ] && dl "$alt" "$STATE/$f"
+		[ -s "$STATE/$f" ]
+	}
+
+	echo "==> Проверяем окружение"
+	echo "→ OpenWrt ${OSREL}, архитектура ${ARCH}, пакеты ${PM} (${FMT})"
+	command -v curl >/dev/null 2>&1 || echo "! curl нет, качаем через wget"
+	if pkg_inst podkop; then
+		echo "✗ Уже стоит обычный podkop (itdoginfo), он конфликтует с podkop-exp"
+		echo "⇒ Снимите его и запустите установку снова"
+		printf 'fail' > "$JOB"; exit 1
+	fi
+
+	echo "==> Зависимости"
+	for d in ca-bundle curl kmod-nft-tproxy kmod-nft-fib kmod-nf-conntrack-netlink; do
+		pkg_inst "$d" && { echo "✓ $d"; continue; }
+		echo "→ ставим $d"
+		$INSTALL "$d" >/dev/null 2>&1 || true
+		pkg_inst "$d" && echo "✓ $d" || echo "! $d не встал (возможно, уже в прошивке)"
+	done
+
+	V=$(latest_ver)
+	[ -z "$V" ] && { echo "✗ Не смог узнать последнюю версию с GitHub"; printf 'fail' > "$JOB"; exit 1; }
+	VN=${V#v}
+	echo "==> Релиз: $V"
+
+	if [ "$FMT" = apk ]; then
+		MAIN="podkop-exp-${VN}-r1-${AARCH}.apk"
+		LUCI="luci-app-podkop-exp-${VN}-r1.apk"
+		I18N="luci-i18n-podkop-exp-ru-${VN}.apk"
+	else
+		MAIN="podkop-exp-${V}-r1-${AARCH}.ipk"
+		LUCI="luci-app-podkop-exp-${V}-r1-all.ipk"
+		I18N="luci-i18n-podkop-exp-ru-${VN}.ipk"
+	fi
+	BASE="https://github.com/$REPO/releases/download/$V"
+
+	echo "→ пакет под эту архитектуру: $MAIN"
+	if ! put "$MAIN"; then
+		echo "✗ Нет пакета под ${AARCH} в релизе $V"
+		echo "⇒ Что есть в релизе:"
+		dl "https://api.github.com/repos/$REPO/releases/tags/$V" "$STATE/assets.json"
+		sed -n "s/.*\/\(podkop-exp-[^\"]*\.${FMT}\)\".*/   \1/p" "$STATE/assets.json" | head -n 40
+		printf 'fail' > "$JOB"; exit 1
+	fi
+	echo "✓ скачан"
+
+	echo "==> Ставим podkop-exp"
+	if [ "$FMT" = apk ]; then
+		apk add --allow-untrusted "$STATE/$MAIN"
+	else
+		opkg install --force-depends "$STATE/$MAIN"
+	fi
+	pkg_inst podkop-exp || { echo "✗ пакет не появился в системе"; printf 'fail' > "$JOB"; exit 1; }
+	echo "✓ podkop-exp установлен"
+
+	echo "==> LuCI-приложение podkop"
+	if put "$LUCI"; then
+		if [ "$FMT" = apk ]; then apk add --allow-untrusted "$STATE/$LUCI" >/dev/null 2>&1
+		else opkg install --force-depends "$STATE/$LUCI" >/dev/null 2>&1; fi
+		pkg_inst luci-app-podkop-exp && echo "✓ luci-app-podkop-exp" || echo "! luci-app не встал"
+	else
+		echo "! luci-app в релизе не нашёлся"
+	fi
+
+	echo "==> Русский перевод"
+	if put "$I18N"; then
+		if [ "$FMT" = apk ]; then apk add --allow-untrusted "$STATE/$I18N" >/dev/null 2>&1
+		else opkg install --force-depends "$STATE/$I18N" >/dev/null 2>&1; fi
+		echo "✓ luci-i18n-podkop-exp-ru"
+	fi
+
+	echo "==> Чистим кэш LuCI и перезапускаем rpcd"
+	rm -f /tmp/luci-indexcache* 2>/dev/null
+	rm -rf /tmp/luci-modulecache/* 2>/dev/null
+	/etc/init.d/rpcd reload >/dev/null 2>&1
+	rm -f "$STATE/$MAIN" "$STATE/$LUCI" "$STATE/$I18N" 2>/dev/null
+	printf 'ok' > "$JOB"
+	echo "✓ готово"
+	echo "⇒ PodkopLite ${VN} установлен — обновите страницу и добавьте подписку"
+}
+
+case "$1" in
+	list)
+		cat <<'PL_METHODS'
+{"pl_status":{},"pl_get":{},"pl_services":{},"pl_nodes":{"data":"string"},"pl_save":{"data":"string"},"pl_action":{"data":"string"},"pl_install":{},"pl_remove":{},"pl_job":{}}
+PL_METHODS
+		;;
+	pl_status)   pl_status ;;
+	pl_get)      pl_get ;;
+	pl_services) pl_services ;;
+	pl_nodes)    pl_nodes ;;
+	pl_save)     pl_save ;;
+	pl_action)   pl_action ;;
+	pl_install)  pl_install ;;
+	pl_remove)   pl_remove ;;
+	pl_job)      pl_job ;;
+	--install)   do_install ;;
+	*)           printf '{}\n' ;;
+esac
+ZM_INSTALLER_EOF
+chmod 0755 '/usr/libexec/podkoplite/core.sh'
+mkdir -p /usr/libexec/rpcd
+cat > '/usr/libexec/rpcd/podkoplite' << 'ZM_INSTALLER_EOF'
+#!/bin/sh
+# rpcd зовёт «podkoplite call <метод>», core.sh ждёт «<метод>»
+[ "$1" = call ] && shift
+exec /usr/libexec/podkoplite/core.sh "$@"
+ZM_INSTALLER_EOF
+chmod 0755 '/usr/libexec/rpcd/podkoplite'
+
 _zmi_ok "Страницы LuCI записаны"
 rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
 ZM_BUILD_ID="$(date +%s)"
@@ -78977,6 +79945,11 @@ if [ -x /etc/init.d/rpcd ] && command -v ubus >/dev/null 2>&1; then
 fi
 if [ -s /etc/zm-steer/owned ]; then
 	/opt/zapret-manager-luci/backend.sh steer_action sync x >/dev/null 2>&1 || true
+fi
+if command -v ubus >/dev/null 2>&1; then
+	_zm_i=0
+	while [ "$_zm_i" -lt 5 ] && ! ubus -t 3 list podkoplite >/dev/null 2>&1; do sleep 1; _zm_i=$((_zm_i + 1)); done
+	if ubus -t 3 list podkoplite >/dev/null 2>&1; then _zmi_ok "PodkopLite: rpcd-объект виден"; else _zmi_warn "PodkopLite: rpcd-объект не виден — выполните /etc/init.d/rpcd restart"; fi
 fi
 
 _zmi_say "Проверяем пакеты, которые нужны панели"
@@ -81866,6 +82839,7 @@ var ROUTES = [
 	{ id: 'forkozz', title: 'Forkozz', sub: 'Сервисы через ваш VPN-сервер', icon: 'fork', group: 'Обход блокировок', dot: 'forkop' },
 	{ id: 'bytetube', title: 'ByeTube', sub: 'YouTube через ByeDPI', icon: 'play', group: 'Обход блокировок', dot: 'bytetube' },
 	{ id: 'tgproxy', title: 'TG WS Proxy', sub: 'Прокси для Telegram', icon: 'send', group: 'Обход блокировок', dot: 'tg' },
+	{ id: 'podkoplite', title: 'PodkopLite', sub: 'Podkop через VPN-подписку', icon: 'route', group: 'Обход блокировок', dot: 'podkop' },
 	{ id: 'mixomo', title: 'Mixomo', sub: 'Mihomo, MagiTrickle и WARP', icon: 'layers', group: 'Обход блокировок', dot: 'mixomo' },
 	{ id: 'hosts', title: 'Hosts', sub: 'Свои IP-адреса для сайтов', icon: 'list', group: 'Сеть', dot: 'hosts' },
 	{ id: 'adblock', title: 'Блокировка рекламы', sub: 'Реклама и трекеры для всей сети', icon: 'adblock', group: 'Сеть', dot: 'adblock' },
