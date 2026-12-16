@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.121
+# Version: 5.122
 ZM_VERSION_EOF
 set -e
 
@@ -79067,10 +79067,13 @@ function installCard(st, draw) {
 		var bt = zm.busyToast('Ставим PodkopLite', 'пакет качается с GitHub, 1–3 минуты');
 		callInstall().then(function(r) {
 			if (r.error) { bt.close(); zm.toast(r.error, 'error'); running = false; return; }
+			var fin = false;
 			var timer = poll.add(function() {
+				if (fin) return;
 				return callJob().then(function(j) {
 					if (j.log) zm.renderLog(log, j.log);
 					if (j.done) {
+						fin = true;
 						poll.remove(timer);
 						bt.close();
 						running = false;
@@ -79334,6 +79337,7 @@ function mainCard(st, draw) {
 	root.appendChild(body);
 	root.appendChild(saveBar);
 	paintTabs();
+	paintPanes();
 
 	/* --- первичное чтение ---------------------------------------------- */
 	callGet().then(function(g) {
@@ -80334,13 +80338,14 @@ function pollEnsure() {
 }
 var poll = {
 	add: function (fn, interval) {
-		pollJobs.push({ fn: fn, interval: Math.max(1, +interval || 5), busy: false });
+		var job = { fn: fn, interval: Math.max(1, +interval || 5), busy: false };
+		pollJobs.push(job);
 		pollEnsure();
-		return true;
+		return job;
 	},
-	remove: function (fn) {
+	remove: function (h) {
 		var n = pollJobs.length;
-		pollJobs = pollJobs.filter(function (j) { return j.fn !== fn; });
+		pollJobs = pollJobs.filter(function (j) { return j !== h && j.fn !== h; });
 		return n !== pollJobs.length;
 	},
 	start: function () { pollEnsure(); return true; },
