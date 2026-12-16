@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.117
+# Version: 5.120
 ZM_VERSION_EOF
 set -e
 
@@ -696,7 +696,7 @@ _zmj_spawn() {
 	# Вывод job_start нельзя забирать через $(...): фоновый потомок наследует
 	# канал ответа rpcd, и вызов будет ждать конца операции — ровно то, от чего
 	# мы уходим. Поэтому ответ job_start глушим и запускаем задачу напрямую.
-	job_start "$name" "$@" >/dev/null 2>&1
+	job_start "$name" "$@" </dev/null >/dev/null 2>&1
 	printf '{"_zmjob":"%s","started":true,"already_running":%s}\n' "$name" "$ar"
 }
 
@@ -2602,27 +2602,38 @@ _zo_rkn_count() {
 # иначе под остановку попадали чужие процессы, у которых путь к /opt/zapret2
 # оказался в аргументах (curl -o /opt/zapret2/ipset/... при обновлении списков),
 # и панель считала Zapret2 работающим при скачивании.
+# PID живых демонов Zapret2 — только сам nfqws2 (и демоны из custom.d).
+# Раньше под шаблон попадали служебные вызовы init-скрипта
+# (/bin/sh /opt/zapret2/init.d/openwrt/zapret2 stop, uci2config, patch-apply)
+# и чужие процессы, у которых путь /opt/zapret2 оказался в аргументах. Из-за
+# этого панель считала Zapret2 работающим, когда демонов уже нет, а _z2_stop
+# добивал своим же kill тот запуск, который сам и инициировал: nfqws2 не
+# поднимался, _z2c_apply уходил в перезапуски по кругу — и панель висела.
 _z2_pids() {
-	local out
-	out="$(
-		{
-			pidof nfqws2 2>/dev/null | tr ' ' '\n'
-			pgrep -f '^/opt/zapret2/' 2>/dev/null
-			pgrep -f '^/[^ ]*/(sh|ash|bash|dash) /opt/zapret2/' 2>/dev/null
-			if ! command -v pgrep >/dev/null 2>&1; then
-				for _p in /proc/[0-9]*; do
-					_p="${_p#/proc/}"
-					case "$_p" in ''|*[!0-9]*) continue ;; esac
-					_c="$(tr '\0' ' ' 2>/dev/null < "/proc/$_p/cmdline")"
-					case "$_c" in
-						/opt/zapret2/*|*/nfqws2\ *|*/nfqws2) echo "$_p" ;;
-						*/sh\ /opt/zapret2/*) echo "$_p" ;;
-					esac
-				done
-			fi
-		} | awk 'NF && $1 ~ /^[0-9]+$/ && !seen[$1]++ { print $1 }'
-	)"
-	[ -n "$out" ] && printf '%s\n' "$out"
+	local p c st seen=" " res=""
+	for p in $(pidof nfqws2 2>/dev/null) $(pgrep -x nfqws2 2>/dev/null) \
+		$(pgrep -f '^/opt/zapret2/(nfq2/)?nfqws2( |$)' 2>/dev/null) \
+		$(pgrep -f '^/[^ ]*/(sh|ash|dash) /opt/zapret2/init.d/openwrt/custom.d/' 2>/dev/null); do
+		case "$p" in ''|*[!0-9]*) continue ;; esac
+		case "$seen" in *" $p "*) continue ;; esac
+		seen="$seen$p "
+		[ "$p" = "$$" ] && continue
+		[ "$p" = "$PPID" ] && continue
+		# зомби ядро ещё показывают в pidof, но это уже мёртвый процесс:
+		# ждать его бессмысленно, иначе остановка «не завершается» навсегда
+		st=""
+		[ -r "/proc/$p/stat" ] && st="$(awk '{ print $3 }' "/proc/$p/stat" 2>/dev/null)"
+		[ "$st" = Z ] && continue
+		c=""
+		[ -r "/proc/$p/cmdline" ] && c="$(tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline")"
+		# служебные команды init-скрипта демонами не являются — их убивать нельзя
+		case "$c" in
+			*" stop"*|*"stop_fw"*|*"stop_daemons"*|*" revert"*|*" patch-"*|*"/zapret2 status"*) continue ;;
+		esac
+		res="$res $p"
+	done
+	[ -n "${res# }" ] || return 0
+	printf '%s\n' "${res# }" | tr ' ' '\n'
 	return 0
 }
 
@@ -2633,6 +2644,9 @@ _z2_pids() {
 # оставалась на месте.
 _z2_run() {
 	[ -f /etc/init.d/zapret2 ] || return 1
+	# быстрый путь без лишних процессов: status дёргается на каждой загрузке
+	# панели и во всех опросах, а pidof отвечает сразу
+	pidof nfqws2 >/dev/null 2>&1 && return 0
 	[ -n "$(_z2_pids)" ]
 }
 
@@ -2642,30 +2656,52 @@ _z2_run() {
 # мимо init, перезапуск procd, потерянная запись), stop() выходит с кодом 0,
 # не тронув никого: nfqws2 продолжает работать и трафик остаётся обойдённым.
 # Поэтому после штатной остановки добиваем сами — как в do_remove_zapret2.
-_z2_stop() {
-	local i p
-	[ -x /etc/init.d/zapret2 ] || return 0
-	_zm_run 45 /etc/init.d/zapret2 stop >/dev/null 2>&1
-	i=0
-	while [ "$i" -lt 5 ]; do
-		[ -z "$(_z2_pids)" ] && return 0
-		sleep 1
-		i=$((i + 1))
+# Путь к настоящему init-скрипту zapret2. У пакета /etc/init.d/zapret2 — обёртка
+# rc.common, и команд stop_fw / stop_daemons у неё нет: именно они снимают
+# правила nftables. Из-за этого после остановки таблица zapret2 оставалась
+# висеть, следующий запуск не поднимался, а панель уходила в перезапуски.
+_z2_inner() {
+	local f
+	for f in /opt/zapret2/init.d/openwrt/zapret2 /etc/init.d/zapret2; do
+		[ -x "$f" ] && { printf '%s\n' "$f"; return 0; }
 	done
-	echo "   · служба не остановилась штатно — завершаем демоны сами" >&2
-	for p in $(_z2_pids); do kill -TERM "$p" 2>/dev/null; done
+	return 1
+}
+
+_z2_stop() {
+	local i p inner pids
+	[ -f /etc/init.d/zapret2 ] || return 0
+	inner="$(_z2_inner)"
+	# 1. штатная остановка: сама снимает демонов и правила, если procd помнит службу
+	_zm_run 30 /etc/init.d/zapret2 stop >/dev/null 2>&1
 	i=0
-	while [ "$i" -lt 3 ]; do
+	while [ "$i" -lt 6 ]; do
 		[ -z "$(_z2_pids)" ] && break
 		sleep 1
 		i=$((i + 1))
 	done
-	for p in $(_z2_pids); do kill -KILL "$p" 2>/dev/null; done
-	sleep 1
-	ubus call service delete '{"name":"zapret2"}' >/dev/null 2>&1
-	# правила остались от того же stop, который не выполнился
-	/etc/init.d/zapret2 stop_fw >/dev/null 2>&1
+	# 2. procd мог потерять службу — тогда штатный stop не делает ничего и демоны
+	#    остаются висеть. Добиваем только сами демоны (см. _z2_pids), не трогая
+	#    служебные вызовы. ubus call service delete здесь не нужен: он снимал
+	#    запись службы, и следующий start её уже не регистрировал.
+	pids="$(_z2_pids)"
+	if [ -n "$pids" ]; then
+		echo "   · служба не остановилась штатно — завершаем демоны сами" >&2
+		[ -n "$inner" ] && "$inner" stop_daemons >/dev/null 2>&1
+		for p in $pids; do kill -TERM "$p" 2>/dev/null; done
+		i=0
+		while [ "$i" -lt 4 ]; do
+			[ -z "$(_z2_pids)" ] && break
+			sleep 1
+			i=$((i + 1))
+		done
+		for p in $(_z2_pids); do kill -KILL "$p" 2>/dev/null; done
+		sleep 1
+	fi
+	# 3. правила снимаем у настоящего скрипта: у обёртки такой команды нет
+	[ -n "$inner" ] && "$inner" stop_fw >/dev/null 2>&1
 	nft delete table inet zapret2 >/dev/null 2>&1
+	nft delete table inet zapret >/dev/null 2>&1
 	p="$(_z2_pids)"
 	[ -z "$p" ] || { echo "!! nfqws2 не завершился (PID:$p)" >&2; return 1; }
 	echo "   ✓ nfqws2 остановлен, правила сняты" >&2
@@ -2795,6 +2831,11 @@ _z2_latest_cache() { [ -s "$ZM_STATE_DIR/z2.latest" ] && sed -n '1p' "$ZM_STATE_
 
 _z2_latest() {
 	local c="$ZM_STATE_DIR/z2.latest" v
+	# _z2_gh_tag и Z2_GH_* определены в модуле zapret, а не в бэкенде. Каждый вызов из
+	# панели идёт отдельным процессом, модуль там не загружен — вызов молча падал
+	# («_z2_gh_tag: not found»), кэш оставался пустым, и проверка обновлений Zapret2
+	# всегда отвечала «версия свежая». Грузим модуль перед обращением.
+	command -v _z2_gh_tag >/dev/null 2>&1 || _zmL zapret >/dev/null 2>&1
 	v="$(_z2_gh_tag 2>/dev/null)"
 	v="${v#v}"
 	if [ -n "$v" ]; then
@@ -21778,6 +21819,56 @@ Z2_STEP_LOG="${Z2_STEP_LOG:-/tmp/z2-step.log}"
 _z2_rel()    { awk -F\' '/DISTRIB_RELEASE/ {print $2}' /etc/openwrt_release 2>/dev/null; }
 _z2_branch() { _z2_rel | cut -d. -f1,2; }
 
+# В /etc/openwrt_release у SNAPSHOT вместо номера лежит слово SNAPSHOT
+# (иногда с префиксом, например 24.10-SNAPSHOT), а у самосборок — строка вида
+# r28000-xxxxx. Ни то, ни другое не разбирается как версия, и раньше это
+# намертво блокировало установку: подбор файла искал ветку «SNAPSHOT».
+_z2_snapshot() {
+	local r
+	r="$(_z2_rel)"
+	case "$r" in
+		'') return 0 ;;
+		*[Ss][Nn][Aa][Pp][Ss][Hh][Oo][Tt]*) return 0 ;;
+		[0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+# Крупная версия OpenWrt: 24, 25 и т.д. На SNAPSHOT номера в системе нет —
+# берём его из формата пакетов: apk появился в 25, ipk — это 24 и старше.
+_z2_major() {
+	local r
+	r="$(_z2_rel)"
+	case "$r" in
+		[0-9]*) printf '%s' "${r%%.*}"; return 0 ;;
+	esac
+	case "$PKG" in
+		apk) printf '25' ;;
+		*)   printf '24' ;;
+	esac
+	return 0
+}
+
+# Проверка версии ровно одна: 24 или 25. Всё остальное не проверяем — ни сборку,
+# ни ревизию, ни снапшот: на снапшоте номер всё равно неизвестен.
+_z2_ver_ok() {
+	case "$(_z2_major)" in 24|25) return 0 ;; esac
+	return 1
+}
+
+# Пояснение к ошибке установки на SNAPSHOT: снапшоты официально не поддержаны,
+# и это правдоподобная причина сбоя — говорим об этом прямо в выводе.
+_z2_snap_note() {
+	_z2_snapshot || return 0
+	echo
+	echo "   ! Система — OpenWrt SNAPSHOT ($(_z2_arch), пакеты $PKG). Сборок Zapret2 под"
+	echo "     снапшоты не выпускают, поэтому именно это могло быть причиной ошибки выше:"
+	echo "     набор пакетов и зависимости в снапшоте меняются каждый день."
+	echo "     Что помогает: поставить стабильный релиз (24.10 или 25.x) либо взять пакет"
+	echo "     под $(_z2_arch) из релиза $Z2_GH_REPO и установить вручную."
+	return 0
+}
+
 _z2_dur() {
 	local s="${1:-0}"
 	if [ "$s" -lt 60 ] 2>/dev/null; then printf '%s с' "$s"
@@ -21948,9 +22039,9 @@ _z2_gh_arch_cands() {
 }
 
 _z2_gh_pick() {
-	local tag="$1" want="$2" ver files a f suf pre lst lbl fmt rel best="" bsuf="" barch="" pri bpri=""
+	local tag="$1" want="$2" ver files a f suf bv pre lst lbl fmt rel br best="" bsuf="" barch="" pri bpri=""
 	ver="${tag#v}"
-	rel="$(_z2_rel)"
+	rel="$(_z2_rel)"; br="$(_z2_branch)"
 	files="$(_z2_gh_files "$tag")" || return 1
 	[ -n "$files" ] || return 1
 	case "$PKG" in apk) fmt=apk ;; *) fmt=ipk ;; esac
@@ -21972,8 +22063,21 @@ _z2_gh_pick() {
 				apk) case "$suf" in *-apk) ;; *) continue ;; esac ;;
 				*)   case "$suf" in *-apk) continue ;; esac ;;
 			esac
-			case "${suf%-apk}" in "$(_z2_branch)"|"$(_z2_branch)".*) ;; *) continue ;; esac
-			if [ -n "$rel" ] && _z2_newer "${suf%-apk}" "$rel"; then pri=0; else pri=1; fi
+			bv="${suf%-apk}"
+			if _z2_snapshot; then
+				# Ветку снапшот не называет, подгонять номер не к чему: берём сборку под
+				# ожидаемую версию (24 или 25 — видно по формату пакетов), а если такой
+				# нет, то любую подходящую. Установка не должна упираться в версию.
+				case "$bv" in [0-9]*) ;; *) continue ;; esac
+				case "$bv" in "$(_z2_major)".*) pri=0 ;; *) pri=1 ;; esac
+			else
+				case "$bv" in "$br"|"$br".*) ;; *) continue ;; esac
+				# Ветка уже совпала, поэтому все кандидаты равны по приоритету, а
+				# между собой их разбирает сравнение версий ниже. Раньше здесь
+				# ставился приоритет «сборка не новее системы», из-за чего на
+				# 24.10.5 выбиралась 24.10.4 — то есть откат на шаг назад.
+				pri=0
+			fi
 			if [ -z "$best" ]; then
 				best="$f"; bsuf="$suf"; barch="$lbl"; bpri="$pri"; continue
 			fi
@@ -22023,7 +22127,18 @@ _z2_install_pkg() {
 	return "$rc"
 }
 
+# Единая точка входа установки Zapret2. Если внутри что-то сорвалось, а система —
+# снапшот, добавляем к выводу пояснение: это частая и правдоподобная причина.
 _do_install_zapret2_core() {
+	local rc=0
+	# || rc=$? вместо голого вызова: под set -e упавшая установка иначе завершила
+	# бы весь скрипт раньше, чем мы успели бы дописать пояснение.
+	_z2_core_install || rc=$?
+	[ "$rc" = 0 ] || _z2_snap_note
+	return "$rc"
+}
+
+_z2_core_install() {
 	local arch boot=1 t0
 	t0="$(date +%s)"
 	[ -x /etc/init.d/zapret2 ] && ! _zm_boot zapret2 && boot=0
@@ -22040,9 +22155,19 @@ _do_install_zapret2_core() {
 
 	local rel br tag pick file pkarch url tmp zdir main_f luci_f ext run
 	rel="$(_z2_rel)"; br="$(_z2_branch)"
-	if [ -z "$rel" ] || [ -z "$br" ]; then
+	if [ -z "$rel" ]; then
 		echo "ОШИБКА: не удалось прочитать /etc/openwrt_release — версия OpenWrt неизвестна"
 		return 1
+	fi
+	# Проверяем только крупную версию — 24 или 25 — и ставим дальше, ничего больше
+	# не разглядывая. На SNAPSHOT номера в системе нет, и раньше установка падала
+	# уже на подборе файла; теперь снапшот идёт тем же путём, что и релиз.
+	if ! _z2_ver_ok; then
+		echo "ОШИБКА: Zapret2 собирается под OpenWrt 24 или 25, а здесь $rel"
+		return 1
+	fi
+	if _z2_snapshot; then
+		echo "    · система — OpenWrt SNAPSHOT: точного номера нет, берём сборку под $(_z2_major).x (пакеты $PKG)"
 	fi
 
 	echo "==> Установка Zapret2 из GitHub — $Z2_GH_REPO"
@@ -22059,7 +22184,11 @@ _do_install_zapret2_core() {
 
 	echo "==> Подбираем файл под этот роутер"
 	if ! pick="$(_z2_gh_pick "$tag" "$arch")"; then
-		echo "ОШИБКА: в релизе ${tag#v} нет сборки для $arch под OpenWrt $br"
+		if _z2_snapshot; then
+			echo "ОШИБКА: в релизе ${tag#v} нет сборки для $arch в формате $PKG"
+		else
+			echo "ОШИБКА: в релизе ${tag#v} нет сборки для $arch под OpenWrt $br"
+		fi
 		echo "        что есть в релизе: https://github.com/$Z2_GH_REPO/releases/tag/$tag"
 		return 1
 	fi
@@ -22271,7 +22400,11 @@ _z2c_up() { _z2_run; }
 
 _z2c_apply() {
 	local i=0 ok=0
-	/etc/init.d/zapret2 restart >/dev/null 2>&1
+	# stop + start, а не init restart: restart внутри делает stop; sleep 1; start,
+	# и на медленном роутере новый nfqws2 поднимался, когда старый ещё не снял
+	# правила — служба падала, панель уходила в повторные перезапуски и висела.
+	_z2_stop >/dev/null 2>&1
+	[ -x /etc/init.d/zapret2 ] && _zm_run 20 /etc/init.d/zapret2 start >/dev/null 2>&1
 	sleep 1
 	while [ "$i" -lt 9 ]; do
 		if _z2c_up; then
@@ -26721,7 +26854,7 @@ fs2_replace() {
 	_fs2_job_reset
 	tok="$(date +%s 2>/dev/null)-$$-${RANDOM:-0}"
 	printf '%s\n' "$tok" > "$FS2_DIR/job.token" 2>/dev/null
-	job_start fs2 do_fs2_replace "$@" >/dev/null
+	job_start fs2 do_fs2_replace "$@" </dev/null >/dev/null 2>&1
 	printf '{"started":true,"job":"fs2","already_running":false,"tok":"%s"}\n' "$tok"
 	return 0
 }
@@ -64981,9 +65114,15 @@ function z2StratCard(view) {
 			function startPoll() {
 				stopPoll();
 				settled = false;
+				// Один опрос за раз и реже: если роутер отвечает медленнее интервала,
+				// запросы наслаивались, забивали rpcd — и панель висла намертво.
+				var inflight = false;
 				poll = setInterval(function() {
-					zm.fs2Job().then(drawJob).catch(function() {});
-				}, 350);
+					if (inflight || settled) return;
+					inflight = true;
+					var rel = function() { inflight = false; };
+					zm.fs2Job().then(drawJob).then(rel, rel);
+				}, 700);
 			}
 
 			function stopPoll() { if (poll) { clearInterval(poll); poll = null; } }
@@ -65581,7 +65720,7 @@ function z2StratCard(view) {
 				}, 'Перезапустить'));
 				if (d.zapret2_upd) z2Actions.push(E('button', {
 					'class': 'cbi-button cbi-button-action',
-					'title': 'Скачать и поставить версию из репозитория Routerich',
+					'title': 'Скачать и поставить новую версию из репозитория alex0310/zapret2-openwrt',
 					'click': function() { view.doAction2('update'); }
 				}, 'Обновить'));
 			} else {
