@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.123
+# Version: 5.124
 ZM_VERSION_EOF
 set -e
 
@@ -79107,7 +79107,7 @@ function installCard(st, draw) {
 /* --------------------------------------------------------------- основное */
 function mainCard(st, draw) {
 	var TABS = [ { id: 'sub', label: 'Подписка' }, { id: 'srv', label: 'Сервера' }, { id: 'svc', label: 'Сервисы' }, { id: 'ctl', label: 'Управление' } ];
-	var S = { tab: 'sub', url: '', label: 'Main', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '' };
+	var S = { tab: 'sub', url: '', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '' };
 	var panes = {}, tabBar = E('div', { 'class': 'zm-actions' }), body = E('div', {});
 
 	// порядок серверов — как в подписке: от него зависит, какой сервер первый
@@ -79129,6 +79129,40 @@ function mainCard(st, draw) {
 		}, function() {});
 	}
 
+	// одно сохранение всей формы: его зовут кнопка «Применить» и переключатели сервисов
+	var saveBusy = false, saveAgain = false, saveBt = null;
+	function saveAll(okText, onDone) {
+		if (saveBusy) { saveAgain = true; return; }
+		if (!S.url) { zm.toast('Вставьте адрес подписки на вкладке «Подписка»', 'warn'); if (onDone) onDone(false); return; }
+		saveBusy = true;
+		saveBt = zm.busyToast('Применяем настройки', 'podkop перестраивает маршруты');
+		function fin(ok) {
+			var again = ok && saveAgain;
+			saveBusy = false; saveAgain = false;
+			if (saveBt) { saveBt.close(); saveBt = null; }
+			if (onDone) onDone(ok);
+			setTimeout(refreshGet, ok ? 3000 : 600);
+			if (again) saveAll(okText, onDone);
+		}
+		callSave(JSON.stringify({ url: S.url, label: 'Main', preset: S.preset, mode: S.mode,
+			enabled: S.enabled ? '1' : '0', svc: S.svcLoaded ? '1' : '0',
+			nodes: orderedSel().join('\n'), services: S.svc.join(' ') })).then(function(r) {
+			if (r.error) { zm.toast(r.error, 'error'); fin(false); return; }
+			if (r.reload && r.reload !== 'ok') zm.toast('podkop вернул ошибку: ' + (r.message || r.reload), 'warn', 8000);
+			else zm.toast(okText || ('Применено: ' + r.count + ' сервер(ов), режим ' + modeOf(S.mode).t.toLowerCase()), 'ok', 5000);
+			fin(true);
+		}, function() { zm.toast('Роутер не ответил', 'error'); fin(false); });
+	}
+	// вернуть сервисы как на роутере (после ошибки сохранения)
+	function syncSvc() {
+		return callGet().then(function(g) {
+			g = g || {};
+			if (g.error || !g.services) return;
+			S.svc = g.services.slice();
+			paintSvc();
+		}, function() {});
+	}
+
 	function paintTabs() {
 		tabBar.innerHTML = '';
 		TABS.forEach(function(t) {
@@ -79143,8 +79177,6 @@ function mainCard(st, draw) {
 	var subPane = E('div', {});
 	var urlIn = E('input', { 'class': 'cbi-input-text', 'style': 'width:100%;box-sizing:border-box', 'placeholder': 'https://sub.example.com/…', 'value': S.url,
 		'input': function(ev) { S.url = ev.target.value; } });
-	var labIn = E('input', { 'class': 'cbi-input-text', 'style': 'width:100%;box-sizing:border-box', 'value': S.label,
-		'input': function(ev) { S.label = ev.target.value; } });
 	var preSel = E('select', { 'class': 'cbi-input-select', 'change': function(ev) { S.preset = ev.target.value; } },
 		[ [ 'happ', 'Happ' ], [ 'incy', 'INCY' ], [ 'sing-box', 'sing-box' ], [ 'podkop', 'как у podkop' ] ].map(function(o) {
 			return E('option', { 'value': o[0], 'selected': o[0] === S.preset ? '' : null }, o[1]);
@@ -79153,7 +79185,7 @@ function mainCard(st, draw) {
 	function saveSub() {
 		if (!S.url) { zm.toast('Вставьте адрес подписки', 'warn'); return; }
 		var bt = zm.busyToast('Записываем подписку');
-		callSave(JSON.stringify({ url: S.url, label: S.label || 'Main', preset: S.preset, mode: S.mode, enabled: S.enabled ? '1' : '0',
+		callSave(JSON.stringify({ url: S.url, label: 'Main', preset: S.preset, mode: S.mode, enabled: S.enabled ? '1' : '0', load: '1',
 			svc: S.svcLoaded ? '1' : '0', nodes: orderedSel().join('\n'), services: S.svc.join(' ') })).then(function(r) {
 			bt.close();
 			if (r.error) { zm.toast(r.error, 'error'); return; }
@@ -79167,7 +79199,6 @@ function mainCard(st, draw) {
 
 	subPane.appendChild(card('Подписка', [
 		E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Адрес'), urlIn ]),
-		E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Название'), labIn ]),
 		E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'User-Agent'), preSel ]),
 		hint('Ссылка на подписку из панели провайдера. User-Agent выбирается под провайдера: Happ и INCY отдают полный список, «как у podkop» — настройку самого podkop.'),
 		E('div', { 'class': 'zm-actions' }, [ btn('Записать и загрузить список', 'cbi-button-positive', saveSub) ])
@@ -79269,6 +79300,7 @@ function mainCard(st, draw) {
 	var svcPane = E('div', {});
 	var svcBox = E('div', { 'class': 'zm-svc-grid' });
 	var svcAll = [];
+	var svcTimer = null;
 
 	function paintSvc() {
 		svcBox.innerHTML = '';
@@ -79283,9 +79315,15 @@ function mainCard(st, draw) {
 					var i = S.svc.indexOf(s.name);
 					if (i >= 0) S.svc.splice(i, 1); else S.svc.push(s.name);
 					paintSvc();
+					// применяем сразу; короткая задержка склеивает быстрые клики в одно сохранение
+					if (svcTimer) clearTimeout(svcTimer);
+					svcTimer = setTimeout(function() { svcTimer = null; svcApply(); }, 250);
 				}
 			}));
 		});
+	}
+	function svcApply() {
+		saveAll('Сервисы применены: ' + S.svc.length + ' из ' + svcAll.length, function(ok) { if (!ok) syncSvc(); });
 	}
 	function loadSvc() {
 		return callServices().then(function(r) {
@@ -79295,7 +79333,7 @@ function mainCard(st, draw) {
 	}
 
 	svcPane.appendChild(card('Сервисы', [
-		hint('Здесь только то, что понимает сам podkop-experimental (встроенные community-списки allow-domains). Отмеченное пойдёт через выбранные сервера, остальное — напрямую.'),
+		hint('Здесь только то, что понимает сам podkop-experimental (встроенные community-списки allow-domains). Отмеченное пойдёт через выбранные сервера, остальное — напрямую. Переключатель применяется сразу.'),
 		svcBox
 	]));
 
@@ -79354,17 +79392,7 @@ function mainCard(st, draw) {
 	body = E('div', {}, [ subPane, srvPane, svcPane, ctlPane ]);
 
 	var saveBar = E('div', { 'class': 'zm-actions' }, [
-		btn('Применить', 'cbi-button-positive', function() {
-			var bt = zm.busyToast('Применяем настройки', 'podkop перезапускает маршруты');
-			callSave(JSON.stringify({ url: S.url, label: S.label || 'Main', preset: S.preset, mode: S.mode,
-				enabled: S.enabled ? '1' : '0', svc: S.svcLoaded ? '1' : '0', nodes: orderedSel().join('\n'), services: S.svc.join(' ') })).then(function(r) {
-				bt.close();
-				if (r.error) { zm.toast(r.error, 'error'); return; }
-				if (r.reload && r.reload !== 'ok') zm.toast('Применено, но podkop вернул ошибку: ' + (r.message || r.reload), 'warn', 8000);
-				else zm.toast('Применено: ' + r.count + ' сервер(ов), режим ' + modeOf(S.mode).t.toLowerCase(), 'ok', 6000);
-				setTimeout(refreshGet, 3000);
-			}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
-		}),
+		btn('Применить', 'cbi-button-positive', function() { saveAll(); }),
 		btn('Перечитать из роутера', 'cbi-button', refresh)
 	]);
 
@@ -79380,7 +79408,6 @@ function mainCard(st, draw) {
 		g = g || {};
 		if (g.error) { zm.toast(g.error, 'error'); return; }
 		S.url = (g.sub && g.sub.url) || '';
-		S.label = (g.sub && g.sub.label) || 'Main';
 		S.preset = (g.sub && g.sub.preset) || 'happ';
 		S.mode = g.mode || 'fastest';
 		S.enabled = g.rule && g.rule.enabled ? 1 : 0;
@@ -79389,7 +79416,6 @@ function mainCard(st, draw) {
 		S.sel = (g.nodes || []).slice();
 		S.svc = (g.services || []).slice();
 		urlIn.value = S.url;
-		labIn.value = S.label;
 		for (var i = 0; i < preSel.options.length; i++) if (preSel.options[i].value === S.preset) preSel.selectedIndex = i;
 		paintNodes(); paintMode();
 		return loadSvc();
@@ -79813,7 +79839,7 @@ pl_get() {
 	local src sec url label preset mode en rl n svc fb=0 first=1 st run=0
 	src=$(_first source)
 	sec=$(_rule_for "$src"); [ -z "$sec" ] && sec=$(_first section)
-	url=$(_opt "$src" url); label=$(_opt "$src" label); preset=$(_opt "$src" user_agent_preset)
+	url=$(_opt "$src" url); label="Main"; preset=$(_opt "$src" user_agent_preset)
 	[ -z "$preset" ] && preset=podkop
 	rl=$(_opt "$sec" label); en=$(_opt "$sec" enabled)
 	[ -z "$en" ] && en=1
@@ -79926,16 +79952,18 @@ pl_nodes() {
 }
 
 pl_save() {
-	local data url label preset mode enabled nodes svcs src sec i j n found rl svcok msg out rc
+	local data url label preset mode enabled nodes svcs src sec i j n found rl svcok msg out rc want oldurl
 	data=$(_in)
 	url=$(_pget url "$data")
-	label=$(_pget label "$data")
+	# название подписки в PodkopLite всегда Main — поле со страницы убрано
+	label="Main"
 	preset=$(_pget preset "$data")
 	mode=$(_pget mode "$data")
 	enabled=$(_pget enabled "$data")
 	svcok=$(_pget svc "$data")
 	nodes=$(_pget nodes "$data")
 	svcs=$(_pget services "$data")
+	want=$(_pget load "$data")
 	[ -z "$mode" ] && mode=fastest
 	case "$mode" in fastest|failover|manual|balance) ;; *) mode=fastest ;; esac
 	[ -z "$label" ] && label="Main"
@@ -79950,6 +79978,7 @@ pl_save() {
 		@*) ;;
 		*) uci -q set "podkop.$src=source" ;;
 	esac
+	oldurl=$(_opt "$src" url)
 	uci -q set "podkop.$src.type=subscription"
 	uci -q set "podkop.$src.url=$url"
 	uci -q set "podkop.$src.label=$label"
@@ -80013,7 +80042,8 @@ pl_save() {
 	else
 		/etc/init.d/podkop reload >/dev/null 2>&1 || true
 	fi
-	[ "$rl" = "ok" ] && _sub_update_bg "$src"
+	# список скачиваем, только если попросили (load=1) или адрес подписки сменился
+	if [ "$rl" = "ok" ] && { [ "$want" = "1" ] || [ "$oldurl" != "$url" ]; }; then _sub_update_bg "$src"; fi
 
 	printf '{"ok":true,"reload":%s,"message":%s,"mode":%s,"count":%s}\n' \
 		"$(jstr "$rl")" "$(jstr "$msg")" "$(jstr "$mode")" "$(wc -l < "$STATE/sel.nodes" | tr -d ' ')"
