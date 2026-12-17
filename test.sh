@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.127
+# Version: 5.128
 ZM_VERSION_EOF
 set -e
 
@@ -49493,7 +49493,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"pl_metrics",
 					"pl_subinfo",
 					"pl_hidden",
-					"pl_probe_state",
+					"pl_latency",
 					"pl_job"
 				],
 				"system": [
@@ -49625,7 +49625,6 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"pl_save",
 					"pl_action",
 					"pl_hidden",
-					"pl_probe_start",
 					"pl_install",
 					"pl_remove"
 				]
@@ -78969,8 +78968,7 @@ var callNodes    = rpc.declare({ object: 'podkoplite', method: 'pl_nodes', param
 var callMetrics  = rpc.declare({ object: 'podkoplite', method: 'pl_metrics', expect: {} });
 var callSubinfo  = rpc.declare({ object: 'podkoplite', method: 'pl_subinfo', expect: {} });
 var callHidden   = rpc.declare({ object: 'podkoplite', method: 'pl_hidden', params: [ 'data' ], expect: {} });
-var callProbeStart = rpc.declare({ object: 'podkoplite', method: 'pl_probe_start', expect: {} });
-var callProbeState = rpc.declare({ object: 'podkoplite', method: 'pl_probe_state', params: [ 'data' ], expect: {} });
+var callLatency = rpc.declare({ object: 'podkoplite', method: 'pl_latency', params: [ 'data' ], expect: {} });
 var callSave     = rpc.declare({ object: 'podkoplite', method: 'pl_save', params: [ 'data' ], expect: {} });
 var callAction   = rpc.declare({ object: 'podkoplite', method: 'pl_action', params: [ 'data' ], expect: {} });
 var callInstall  = rpc.declare({ object: 'podkoplite', method: 'pl_install', expect: {} });
@@ -79140,7 +79138,7 @@ function installCard(st, draw) {
 /* --------------------------------------------------------------- основное */
 function mainCard(st, draw) {
 	var TABS = [ { id: 'sub', label: 'Подписка' }, { id: 'srv', label: 'Сервера' }, { id: 'svc', label: 'Сервисы' }, { id: 'ctl', label: 'Управление' } ];
-	var S = { tab: 'sub', url: '', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], hidden: [], metrics: {}, probes: {}, probeText: '', probeInfo: '', hideMode: false, sortPing: false, svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '' };
+	var S = { tab: 'sub', url: '', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], hidden: [], metrics: {}, probes: {}, probeText: '', probeInfo: '', probeRunning: false, hideMode: false, sortPing: false, svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '' };
 	var panes = {}, tabBar = E('div', { 'class': 'zm-actions' }), body = E('div', {});
 
 	// порядок серверов — как в подписке: от него зависит, какой сервер первый
@@ -79309,29 +79307,35 @@ function mainCard(st, draw) {
 		return { delay: d, alive: alive, text: t };
 	}
 
+	function applyHidden(names, resetAll) {
+		var oldHidden = S.hidden.slice(), oldSel = S.sel.slice(), nextHidden = (names || []).slice();
+		return callHidden(JSON.stringify({ action: 'set', names: nextHidden.join('\n') })).then(function(r) {
+			if (r && r.error) { zm.toast(r.error, 'error'); return false; }
+			S.hidden = nextHidden;
+			S.sel = resetAll ? S.all.map(function(n) { return n.name; }) : S.sel.filter(function(n) { return S.hidden.indexOf(n) < 0; });
+			if (!S.sel.length) S.sel = S.all.filter(function(n) { return S.hidden.indexOf(n.name) < 0; }).map(function(n) { return n.name; });
+			paintNodes(); paintMode();
+			return new Promise(function(resolve) {
+				saveAll('Список скрытых серверов применён', function(ok) {
+					if (ok) { resolve(true); return; }
+					callHidden(JSON.stringify({ action: 'set', names: oldHidden.join('\n') })).then(function(rr) {
+						S.hidden = oldHidden; S.sel = oldSel; paintNodes(); paintMode();
+						if (rr && rr.error) zm.toast('Не удалось откатить список скрытых серверов: ' + rr.error, 'error');
+						resolve(false);
+					}, function() {
+						S.hidden = oldHidden; S.sel = oldSel; paintNodes(); paintMode();
+						zm.toast('Не удалось откатить список скрытых серверов — проверьте настройки Podkop', 'error'); resolve(false);
+					});
+				});
+			});
+		}, function() { zm.toast('Не удалось сохранить скрытые серверы', 'error'); return false; });
+	}
 	var hidePick = zm.hidePicker({ noun: 'серверы', exact: true,
 		words: { hide: 'Скрыть лишние', hidden: 'Скрыто', desc: 'Эти серверы не показываются и не участвуют в выборе PodkopLite.', hint: 'Отметьте серверы, которые нужно исключить из списка и выбора, затем нажмите «Сохранить».' },
 		busy: function() { return saveBusy || S.probeRunning; },
 		onMode: function(on) { S.hideMode = on; },
-		onSave: function(names) {
-			return callHidden(JSON.stringify({ action: 'set', names: (names || []).join('\n') })).then(function(r) {
-				if (r && r.error) { zm.toast(r.error, 'error'); return false; }
-				S.hidden = (names || []).slice();
-				S.sel = S.sel.filter(function(n) { return S.hidden.indexOf(n) < 0; });
-				if (!S.sel.length) S.sel = S.all.filter(function(n) { return S.hidden.indexOf(n.name) < 0; }).map(function(n) { return n.name; });
-				paintNodes(); paintMode();
-				return true;
-			}, function() { zm.toast('Не удалось сохранить скрытые серверы', 'error'); return false; });
-		},
-		onReset: function() {
-			return callHidden(JSON.stringify({ action: 'set', names: '' })).then(function(r) {
-				if (r && r.error) { zm.toast(r.error, 'error'); return false; }
-				S.hidden = [];
-				S.sel = S.all.map(function(n) { return n.name; });
-				paintNodes(); paintMode();
-				return true;
-			}, function() { zm.toast('Не удалось вернуть серверы', 'error'); return false; });
-		}
+		onSave: function(names) { return applyHidden(names); },
+		onReset: function() { return applyHidden([], true); }
 	});
 
 	function isHidden(n) { return S.hidden.indexOf(typeof n === 'string' ? n : n.name) >= 0; }
@@ -79347,8 +79351,11 @@ function mainCard(st, draw) {
 		try { obj = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { obj = null; }
 		if (!obj && r && r.proxies) obj = r;
 		list = obj && obj.proxies;
-		if (Array.isArray(list)) list.forEach(function(p) { if (p && p.name) map[p.name] = p; });
-		else if (list && typeof list === 'object') Object.keys(list).forEach(function(k) { var p = list[k]; if (p && typeof p === 'object') { p.name = p.name || k; map[p.name] = p; } });
+		if (Array.isArray(list)) list.forEach(function(p) { if (p && p.name) { p._zmTag = p.name; map[p.name] = p; } });
+		else if (list && typeof list === 'object') Object.keys(list).forEach(function(k) {
+			var p = list[k];
+			if (p && typeof p === 'object') { p._zmTag = k; p.name = p.name || k; map[k] = p; map[p.name] = p; }
+		});
 		S.metrics = map; paintNodes();
 	}
 	function refreshMetrics(silent) {
@@ -79357,47 +79364,52 @@ function mainCard(st, draw) {
 			else if (!silent && r && r.error) zm.toast(r.error, 'warn');
 		}, function() { if (!silent) zm.toast('Не удалось получить состояние серверов из Podkop', 'warn'); });
 	}
-	function parseProbe(raw) {
-		var obj = null, lines = [], byName = {};
-		try { obj = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { obj = null; }
-		if (!obj) return;
-		if (Array.isArray(obj.items)) obj.items.forEach(function(x) { if (x && x.line) lines.push(String(x.line)); });
-		if (typeof obj.lines === 'string' && obj.lines) lines = lines.concat(obj.lines.split(/\r?\n/));
-		S.probeText = lines.filter(Boolean).join('\n');
-		S.probeInfo = 'Проверено: ' + Number(obj.done || 0) + ' из ' + Number(obj.planned || 0) + (obj.pending ? ' · выполняется' : ' · завершено');
-		S.all.forEach(function(n) {
-			var line = '', name = String(n.name || ''), re, m;
-			for (var i = 0; i < lines.length; i++) if (name && lines[i].indexOf(name) >= 0) { line = lines[i]; break; }
-			if (!line) return;
-			re = /([0-9]+(?:[.,][0-9]+)?)\s*ms\b/i; m = line.match(re);
-			if (m && Number(m[1].replace(',', '.')) > 0) byName[name] = { delay: Number(m[1].replace(',', '.')), alive: true, text: Number(m[1].replace(',', '.')) + ' ms' };
-			else if (/timeout|timed out|failed|error|unavailable|no response|нет ответа|ошибка|недоступ/i.test(line)) byName[name] = { delay: 0, alive: false, text: 'нет ответа' };
-		});
-		Object.keys(byName).forEach(function(k) { S.probes[k] = byName[k]; });
-		paintNodes();
+	function proxyTagFor(n) {
+		var p = S.metrics[n.name] || (n.tag ? S.metrics[n.tag] : null), keys;
+		if (p && Array.isArray(p.all)) return '';
+		if (p && (p._zmTag || p.name)) return p._zmTag || p.name;
+		keys = Object.keys(S.metrics);
+		for (var i = 0; i < keys.length; i++) {
+			p = S.metrics[keys[i]];
+			if (p && !Array.isArray(p.all) && (keys[i] === n.name || p.name === n.name)) return keys[i];
+		}
+		return n.tag || n.name || '';
 	}
-	function startProbe() {
+	function startPing() {
 		if (S.probeRunning) return;
-		S.probeRunning = true; S.probeInfo = 'Запускаем штатную проверку Podkop…'; paintNodes();
-		callProbeStart().then(function(r) {
-			if (!r || r.error) { S.probeRunning = false; S.probeInfo = (r && r.error) || 'Podkop не запустил проверку'; paintNodes(); zm.toast(S.probeInfo, 'error'); return; }
-			var raw = r.raw, obj = null;
-			try { obj = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { obj = null; }
-			if (!obj || !obj.id) { S.probeRunning = false; S.probeInfo = 'Podkop не вернул идентификатор проверки'; paintNodes(); return; }
-			S.probeId = obj.id; S.probes = {}; parseProbe(obj); pollProbe(0);
-		}, function() { S.probeRunning = false; S.probeInfo = 'Роутер не ответил на запуск проверки'; paintNodes(); });
-	}
-	function pollProbe(tries) {
-		if (!S.probeId || tries > 90) { S.probeRunning = false; S.probeInfo = 'Ожидание результата завершено по тайм-ауту'; paintNodes(); return; }
-		callProbeState(JSON.stringify({ id: S.probeId })).then(function(r) {
-			var obj = null;
-			try { obj = r && r.raw ? JSON.parse(r.raw) : null; } catch (e) { obj = null; }
-			if (r && r.error) { S.probeRunning = false; S.probeInfo = r.error; paintNodes(); return; }
-			if (obj) parseProbe(obj);
-			if (obj && Number(obj.pending || 0) <= 0 && Number(obj.done || 0) >= Number(obj.planned || 0)) {
-				S.probeRunning = false; S.probeInfo = 'Проверка завершена: ' + Number(obj.done || 0) + ' серверов'; paintNodes();
-			} else setTimeout(function() { pollProbe(tries + 1); }, 1500);
-		}, function() { setTimeout(function() { pollProbe(tries + 1); }, 2000); });
+		var targets = visibleNodes().filter(function(n) { return !n.reason; }), queue = [], done = 0, total = targets.length;
+		if (!total) { zm.toast('Нет поддерживаемых видимых серверов для проверки', 'warning'); return; }
+		S.probeRunning = true; S.probes = {}; S.probeText = ''; S.probeInfo = 'Проверка задержки: 0 из ' + total; paintNodes();
+		function finish() {
+			S.probeRunning = false;
+			var good = 0, bad = 0, unknown = 0;
+			targets.forEach(function(n) { var m = S.probes[n.name]; if (!m || m.alive == null) unknown++; else if (m.alive) good++; else bad++; });
+			S.probeInfo = 'Проверка завершена: ' + good + ' отвечают, ' + bad + ' без ответа' + (unknown ? ', ' + unknown + ' не удалось проверить' : '');
+			S.probeText = targets.map(function(n) { var m = S.probes[n.name]; return n.name + ' — ' + (m ? (m.delay > 0 ? Math.round(m.delay) + ' мс' : m.text || 'нет ответа') : 'нет результата'); }).join('\n');
+			paintNodes();
+			if (bad || unknown) zm.toast(S.probeInfo, 'warning', 7000); else zm.toast(S.probeInfo, 'ok', 5000);
+		}
+		function next() {
+			var part = queue.splice(0, 4);
+			if (!part.length) { finish(); return; }
+			Promise.all(part.map(function(n) {
+				var tag = proxyTagFor(n);
+				if (!tag) return Promise.resolve({ name: n.name, metric: { delay: 0, alive: null, text: 'сервер не найден в Clash API' } });
+				return callLatency(JSON.stringify({ tag: tag })).then(function(r) {
+					var obj = null, raw = r && r.raw, delay = 0, msg = '';
+					try { obj = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { obj = null; }
+					delay = Number(obj && obj.delay || 0);
+					msg = String(obj && (obj.message || obj.error) || r && r.error || '');
+					return { name: n.name, metric: delay > 0 ? { delay: delay, alive: true, text: delay + ' ms' } : { delay: 0, alive: false, text: msg || 'нет ответа' } };
+				}, function() { return { name: n.name, metric: { delay: 0, alive: false, text: 'ошибка запроса к Clash API' } }; });
+			})).then(function(results) {
+				results.forEach(function(x) { S.probes[x.name] = x.metric; });
+				done += part.length; S.probeInfo = 'Проверка задержки: ' + done + ' из ' + total; paintNodes();
+				setTimeout(next, 80);
+			});
+		}
+		targets.forEach(function(n) { queue.push(n); });
+		refreshMetrics(true).then(next, next);
 	}
 
 	function paintNodes() {
@@ -79415,9 +79427,9 @@ function mainCard(st, draw) {
 		if (!visible.length) nodeBox.appendChild(E('div', { 'class': 'zm-hint' }, 'Все серверы скрыты. Верните хотя бы один сервер в списке.'));
 		visible.forEach(function(n) {
 			var on = isSelected(n), m = metricFor(n), delay = Number(m.delay || 0), right;
-			if (m.alive === true) right = E('span', { 'class': 'zm-lat ' + (delay > 0 && delay < 300 ? 'zm-lat-good' : delay > 0 && delay < 800 ? 'zm-lat-mid' : delay > 0 ? 'zm-lat-bad' : 'zm-lat-none'), 'title': 'Данные штатного мониторинга Podkop' }, delay > 0 ? Math.round(delay) + ' мс' : 'доступен');
+			if (m.alive === true) right = E('span', { 'class': 'zm-lat ' + (delay > 0 && delay < 300 ? 'zm-lat-good' : delay > 0 && delay < 800 ? 'zm-lat-mid' : delay > 0 ? 'zm-lat-bad' : 'zm-lat-none'), 'title': 'Задержка последней проверки Clash API Podkop' }, delay > 0 ? Math.round(delay) + ' мс' : 'доступен');
 			else if (m.alive === false) right = E('span', { 'class': 'zm-lat zm-lat-bad', 'title': m.text || 'Проверка Podkop не прошла' }, 'нет ответа');
-			else right = E('span', { 'class': 'zm-lat zm-lat-none', 'title': 'Podkop ещё не передал результат проверки' }, '—');
+			else right = E('span', { 'class': 'zm-lat zm-lat-none', 'title': 'Нажмите «Проверить пинг», чтобы измерить задержку сервера' }, '—');
 			var foot = String(n.scheme || 'link').toLowerCase();
 			if (n.reason) foot += ' · не поддерживается';
 			var tile = E('div', { 'class': 'zm-node' + (on ? ' zm-active' : '') + (m.alive === false ? ' zm-node-dead' : ''), 'title': [n.address || '', n.reason || ''].filter(Boolean).join('\n'), 'role': 'button', 'tabindex': '0', 'aria-pressed': on ? 'true' : 'false',
@@ -79442,16 +79454,18 @@ function mainCard(st, draw) {
 		nodeTools.appendChild(btn('Только поддерживаемые', 'cbi-button', selBest));
 		nodeTools.appendChild(btn(S.sortPing ? 'Порядок подписки' : 'Сортировать по задержке', 'cbi-button', function() { S.sortPing = !S.sortPing; paintNodes(); }));
 		nodeTools.appendChild(btn('Группа AUTO', 'cbi-button-positive', function() {
-			var usable = visibleNodes().filter(function(n) { return !n.reason; });
+			var usable = visibleNodes().filter(function(n) { return !n.reason; }), oldMode = S.mode, oldSel = S.sel.slice();
 			if (!usable.length) { zm.toast('Нет поддерживаемых серверов для автоматической группы', 'warning'); return; }
 			S.mode = 'fastest'; S.sel = usable.map(function(n) { return n.name; });
 			paintNodes(); paintMode();
-			zm.toast('Группа AUTO подготовлена. Нажмите «Применить».', 'ok');
+			saveAll('Группа AUTO включена: Podkop выбирает самый быстрый сервер', function(ok) {
+				if (!ok) { S.mode = oldMode; S.sel = oldSel; paintNodes(); paintMode(); }
+			});
 		}));
 		var hideBtn = hidePick.startButton();
 		if (hideBtn) nodeTools.appendChild(hideBtn);
 		nodeTools.appendChild(btn('Обновить показатели', 'cbi-button', function() { refreshMetrics(false); }));
-		nodeTools.appendChild(btn(S.probeRunning ? 'Проверка выполняется…' : 'Проверить серверы', 'cbi-button-action', startProbe, !!S.probeRunning));
+		nodeTools.appendChild(btn(S.probeRunning ? 'Проверка выполняется…' : 'Проверить пинг', 'cbi-button-action', startPing, !!S.probeRunning));
 		if (S.probeInfo) nodeTools.appendChild(E('span', { 'class': 'zm-hint' }, S.probeInfo));
 		saveHiddenPicker();
 	}
@@ -79474,7 +79488,7 @@ function mainCard(st, draw) {
 		callNodes(JSON.stringify({ url: S.url, preset: S.preset, job: jobId || '' })).then(function(r) {
 			r = r || {};
 			if (r.pending) { if (tries < 90) { setTimeout(function() { loadNodes(fresh, r.job, bt, tries + 1); }, 1200); return; } bt.close(); S.err = 'подписка слишком долго скачивается'; zm.toast(S.err, 'error'); paintNodes(); return; }
-			bt.close(); S.loaded = true;
+			bt.close(); S.loaded = true; S.probes = {}; S.probeText = ''; S.probeInfo = '';
 			if (r.error) { S.err = r.error; zm.toast(r.error, 'error'); paintNodes(); return; }
 			S.err = r.warning || ''; S.all = r.servers || [];
 			var keep = S.sel.filter(function(n) { return S.all.some(function(x) { return x.name === n; }) && S.hidden.indexOf(n) < 0; });
@@ -80263,20 +80277,14 @@ pl_hidden() {
 	printf ']}\n'
 }
 
-# Штатная проверка исходящих подключений самим движком Podkop.
-pl_probe_start() {
-	local out
+# Проверка задержки конкретного сервера через штатный Clash API Podkop.
+pl_latency() {
+	local data tag out
+	data=$(_in); tag=$(_pget tag "$data")
 	[ -x /usr/bin/podkop ] || { err "PodkopLite не установлен"; return; }
-	out=$(/usr/bin/podkop outbound_check_start 2>/dev/null)
-	case "$out" in '{'*) printf '{"raw":%s}\n' "$out" ;; *) err "Podkop не смог запустить проверку исходящих подключений" ;; esac
-}
-
-pl_probe_state() {
-	local data id out
-	data=$(_in); id=$(_pget id "$data")
-	case "$id" in ''|*[!A-Za-z0-9_-]*) err "некорректный идентификатор проверки"; return ;; esac
-	out=$(/usr/bin/podkop outbound_check_state "$id" 2>/dev/null)
-	case "$out" in '{'*) printf '{"raw":%s}\n' "$out" ;; *) err "Podkop не вернул состояние проверки" ;; esac
+	[ -n "$tag" ] || { err "не передан тег сервера"; return; }
+	out=$(/usr/bin/podkop clash_api get_proxy_latency "$tag" 10000 2>/dev/null)
+	case "$out" in '{'*) printf '{"raw":%s}\n' "$out" ;; *) err "Clash API не вернул задержку для сервера: $tag" ;; esac
 }
 
 pl_save() {
@@ -80346,7 +80354,29 @@ pl_save() {
 	done
 	uci -q delete podkop.p_srv; uci -q delete podkop.p_fb
 
-	printf '%s\n' "$nodes" | sed 's/\r$//' | grep -v '^[[:space:]]*$' > "$STATE/sel.nodes"
+	printf '%s\n' "$nodes" | sed 's/\r$//' | grep -v '^[[:space:]]*$' > "$STATE/sel.nodes.raw"
+	if [ -s "$HIDDEN" ]; then
+		: > "$STATE/sel.nodes"
+		if [ -s "$STATE/sel.nodes.raw" ]; then
+			while IFS= read -r n; do
+				[ -z "$n" ] && continue
+				grep -Fqx -e "$n" "$HIDDEN" 2>/dev/null && continue
+				printf '%s\n' "$n" >> "$STATE/sel.nodes"
+			done < "$STATE/sel.nodes.raw"
+		elif [ -s "$STATE/srv.jsonl" ]; then
+			while IFS= read -r rl; do
+				n=$(_js_get name "$rl")
+				[ -z "$n" ] && continue
+				grep -Fqx -e "$n" "$HIDDEN" 2>/dev/null && continue
+				printf '%s\n' "$n" >> "$STATE/sel.nodes"
+			done < "$STATE/srv.jsonl"
+		else
+			err "список серверов ещё не загружен — обновите его перед применением скрытых серверов"; return
+		fi
+		[ -s "$STATE/sel.nodes" ] || { err "все серверы исключены — верните хотя бы один"; return; }
+	else
+		cp "$STATE/sel.nodes.raw" "$STATE/sel.nodes"
+	fi
 	_apply_members "$sec" "$src" "$mode"
 
 	if [ "$mode" = balance ]; then uci -q set "podkop.$sec.server_choice=balance"
@@ -80571,7 +80601,7 @@ do_install() {
 case "$1" in
 	list)
 		cat <<'PL_METHODS'
-{"pl_status":{},"pl_get":{},"pl_services":{},"pl_nodes":{"data":"string"},"pl_metrics":{},"pl_subinfo":{},"pl_hidden":{"data":"string"},"pl_probe_start":{},"pl_probe_state":{"data":"string"},"pl_save":{"data":"string"},"pl_action":{"data":"string"},"pl_install":{},"pl_remove":{},"pl_job":{}}
+{"pl_status":{},"pl_get":{},"pl_services":{},"pl_nodes":{"data":"string"},"pl_metrics":{},"pl_subinfo":{},"pl_hidden":{"data":"string"},"pl_latency":{"data":"string"},"pl_save":{"data":"string"},"pl_action":{"data":"string"},"pl_install":{},"pl_remove":{},"pl_job":{}}
 PL_METHODS
 		;;
 	pl_status)   pl_status ;;
@@ -80581,8 +80611,7 @@ PL_METHODS
 	pl_metrics)  pl_metrics ;;
 	pl_subinfo)  pl_subinfo ;;
 	pl_hidden)   pl_hidden ;;
-	pl_probe_start) pl_probe_start ;;
-	pl_probe_state) pl_probe_state ;;
+	pl_latency)  pl_latency ;;
 	pl_save)     pl_save ;;
 	pl_action)   pl_action ;;
 	pl_install)  pl_install ;;
