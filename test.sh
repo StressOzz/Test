@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.122
+# Version: 5.123
 ZM_VERSION_EOF
 set -e
 
@@ -79107,7 +79107,7 @@ function installCard(st, draw) {
 /* --------------------------------------------------------------- основное */
 function mainCard(st, draw) {
 	var TABS = [ { id: 'sub', label: 'Подписка' }, { id: 'srv', label: 'Сервера' }, { id: 'svc', label: 'Сервисы' }, { id: 'ctl', label: 'Управление' } ];
-	var S = { tab: 'sub', url: '', label: 'Main', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], svc: [], saved: false, loaded: false };
+	var S = { tab: 'sub', url: '', label: 'Main', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '' };
 	var panes = {}, tabBar = E('div', { 'class': 'zm-actions' }), body = E('div', {});
 
 	// порядок серверов — как в подписке: от него зависит, какой сервер первый
@@ -79117,6 +79117,17 @@ function mainCard(st, draw) {
 	}
 
 	function refresh() { return callStatus().then(function(s) { draw(s || {}); }); }
+	// перечитать только состояние подписки и правила (без полной перерисовки страницы)
+	function refreshGet() {
+		return callGet().then(function(g) {
+			g = g || {};
+			if (g.error) return;
+			S.state = g.state || null;
+			S.svcLoaded = true;
+			if (g.rule) S.enabled = g.rule.enabled ? 1 : 0;
+			paintState();
+		}, function() {});
+	}
 
 	function paintTabs() {
 		tabBar.innerHTML = '';
@@ -79142,12 +79153,14 @@ function mainCard(st, draw) {
 	function saveSub() {
 		if (!S.url) { zm.toast('Вставьте адрес подписки', 'warn'); return; }
 		var bt = zm.busyToast('Записываем подписку');
-		callSave({ data: JSON.stringify({ url: S.url, label: S.label || 'Main', preset: S.preset, mode: S.mode, enabled: S.enabled ? '1' : '0',
-			nodes: orderedSel().join('\n'), services: S.svc.join(' ') }) }).then(function(r) {
+		callSave(JSON.stringify({ url: S.url, label: S.label || 'Main', preset: S.preset, mode: S.mode, enabled: S.enabled ? '1' : '0',
+			svc: S.svcLoaded ? '1' : '0', nodes: orderedSel().join('\n'), services: S.svc.join(' ') })).then(function(r) {
 			bt.close();
 			if (r.error) { zm.toast(r.error, 'error'); return; }
 			S.saved = true;
 			zm.toast('Подписка записана', 'ok');
+			if (r.reload && r.reload !== 'ok') zm.toast('podkop не применил настройки: ' + (r.message || r.reload), 'warn', 8000);
+			setTimeout(refreshGet, 2500);
 			loadNodes(true);
 		}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
 	}
@@ -79165,11 +79178,23 @@ function mainCard(st, draw) {
 	var nodeBox = E('div', { 'class': 'zm-svc-grid' });
 	var modeBox = E('div', { 'class': 'zm-grid' });
 	var srvInfo = E('div', { 'class': 'zm-hint' });
+	var subState = E('div', { 'class': 'zm-hint' });
 
+	function paintState() {
+		subState.innerHTML = '';
+		var st = S.state, txt;
+		if (!st) txt = 'podkop ещё не сообщает о подписке — проверьте, что сервис podkop запущен.';
+		else if (st.error && !st.servers) txt = 'podkop не смог скачать список подписки: ' + st.error;
+		else if (!st.servers) txt = 'podkop ещё не скачал список подписки' + (st.busy ? ' — качает сейчас…' : '') + '. После «Применить» он скачает его сам, в течение ~15 секунд.';
+		else txt = 'podkop скачал список подписки: серверов ' + st.servers + ', рабочих ' + st.usable + (st.error ? ' · последняя попытка: ' + st.error : '') + '.';
+		subState.appendChild(E('span', {}, txt));
+	}
 	function paintNodes() {
+		paintState();
 		nodeBox.innerHTML = '';
 		if (!S.all.length) {
-			nodeBox.appendChild(E('div', { 'class': 'zm-hint' }, S.loaded ? 'В подписке нет серверов' : 'Список ещё не загружен — нажмите «Загрузить список».'));
+			var t0 = S.loaded ? (S.err ? 'Список не получен: ' + S.err : 'В подписке нет серверов') : 'Список ещё не загружен — нажмите «Загрузить список».';
+			nodeBox.appendChild(E('div', { 'class': 'zm-hint' }, t0));
 			return;
 		}
 		S.all.forEach(function(n) {
@@ -79201,19 +79226,27 @@ function mainCard(st, draw) {
 		else srvInfo.appendChild(E('span', {}, ' Сервера не отмечены — берутся все из подписки.'));
 	}
 
-	function loadNodes(fresh) {
-		var bt = zm.busyToast(fresh ? 'Скачиваем подписку' : 'Читаем список серверов', 'podkop разбирает ссылки и форматы');
-		callNodes({ data: JSON.stringify({ url: S.url, preset: S.preset }) }).then(function(r) {
+	function loadNodes(fresh, jobId, bt, tries) {
+		if (!bt) bt = zm.busyToast(fresh ? 'Скачиваем подписку' : 'Читаем список серверов', 'podkop разбирает ссылки и форматы');
+		tries = tries || 0;
+		callNodes(JSON.stringify({ url: S.url, preset: S.preset, job: jobId || '' })).then(function(r) {
+			r = r || {};
+			if (r.pending) {
+				if (tries < 90) { setTimeout(function() { loadNodes(fresh, r.job, bt, tries + 1); }, 1200); return; }
+				bt.close(); S.err = 'подписка слишком долго скачивается'; zm.toast(S.err, 'error'); paintNodes(); return;
+			}
 			bt.close();
 			S.loaded = true;
-			if (r.error) { zm.toast(r.error, 'error'); paintNodes(); return; }
+			if (r.error) { S.err = r.error; zm.toast(r.error, 'error'); paintNodes(); return; }
+			S.err = r.warning || '';
 			S.all = r.servers || [];
 			var keep = S.sel.filter(function(n) { return S.all.some(function(x) { return x.name === n; }); });
 			if (keep.length) S.sel = keep;
 			else if (!S.sel.length && S.all.length && !fresh) S.sel = [];
 			paintNodes(); paintMode();
 			zm.toast('Серверов в подписке: ' + S.all.length, 'ok');
-		}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
+			if (fresh) setTimeout(refreshGet, 1500);
+		}, function() { bt.close(); S.err = 'роутер не ответил'; zm.toast('Роутер не ответил', 'error'); paintNodes(); });
 	}
 
 	function selAll() { S.sel = S.all.map(function(n) { return n.name; }); paintNodes(); paintMode(); }
@@ -79227,6 +79260,7 @@ function mainCard(st, draw) {
 			btn('Только рабочие', 'cbi-button', selBest),
 			btn('Ничего', 'cbi-button', selNone)
 		]),
+		subState,
 		nodeBox
 	]));
 	srvPane.appendChild(card('Как управлять серверами', [ modeBox, srvInfo ]));
@@ -79270,7 +79304,7 @@ function mainCard(st, draw) {
 
 	function act(a) {
 		var bt = zm.busyToast('Отправляем команду', a);
-		callAction({ data: JSON.stringify({ action: a }) }).then(function(r) {
+		callAction(JSON.stringify({ action: a })).then(function(r) {
 			bt.close();
 			if (r.error) { zm.toast(r.error, 'error'); return; }
 			zm.toast('Готово: ' + a, 'ok');
@@ -79305,7 +79339,8 @@ function mainCard(st, draw) {
 			btn(st.running ? 'Перезапустить' : 'Запустить', 'cbi-button-positive', function() { act(st.running ? 'restart' : 'start'); }),
 			btn('Остановить', 'cbi-button', function() { act('stop'); }, !st.running),
 			btn(st.enabled ? 'Убрать из автозапуска' : 'В автозапуск', 'cbi-button', function() { act(st.enabled ? 'disable' : 'enable'); }),
-			btn('Обновить списки', 'cbi-button', function() { act('update_lists'); })
+			btn('Обновить списки', 'cbi-button', function() { act('update_lists'); }),
+			btn('Скачать подписку заново', 'cbi-button', function() { act('sub_update'); })
 		]),
 		hint('Кнопки работают с init-скриптом podkop. Если меняли настройки в самой панели podkop, здесь достаточно «Перезапустить».')
 	]));
@@ -79321,12 +79356,13 @@ function mainCard(st, draw) {
 	var saveBar = E('div', { 'class': 'zm-actions' }, [
 		btn('Применить', 'cbi-button-positive', function() {
 			var bt = zm.busyToast('Применяем настройки', 'podkop перезапускает маршруты');
-			callSave({ data: JSON.stringify({ url: S.url, label: S.label || 'Main', preset: S.preset, mode: S.mode,
-				enabled: S.enabled ? '1' : '0', nodes: orderedSel().join('\n'), services: S.svc.join(' ') }) }).then(function(r) {
+			callSave(JSON.stringify({ url: S.url, label: S.label || 'Main', preset: S.preset, mode: S.mode,
+				enabled: S.enabled ? '1' : '0', svc: S.svcLoaded ? '1' : '0', nodes: orderedSel().join('\n'), services: S.svc.join(' ') })).then(function(r) {
 				bt.close();
 				if (r.error) { zm.toast(r.error, 'error'); return; }
-				zm.toast('Применено: ' + r.count + ' сервер(ов), режим ' + modeOf(S.mode).t.toLowerCase(), 'ok', 6000);
-				setTimeout(refresh, 1200);
+				if (r.reload && r.reload !== 'ok') zm.toast('Применено, но podkop вернул ошибку: ' + (r.message || r.reload), 'warn', 8000);
+				else zm.toast('Применено: ' + r.count + ' сервер(ов), режим ' + modeOf(S.mode).t.toLowerCase(), 'ok', 6000);
+				setTimeout(refreshGet, 3000);
 			}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
 		}),
 		btn('Перечитать из роутера', 'cbi-button', refresh)
@@ -79348,6 +79384,8 @@ function mainCard(st, draw) {
 		S.preset = (g.sub && g.sub.preset) || 'happ';
 		S.mode = g.mode || 'fastest';
 		S.enabled = g.rule && g.rule.enabled ? 1 : 0;
+		S.svcLoaded = true;
+		S.state = g.state || null;
 		S.sel = (g.nodes || []).slice();
 		S.svc = (g.services || []).slice();
 		urlIn.value = S.url;
@@ -79444,22 +79482,287 @@ _opt()  { [ -n "$1" ] && uci -q get "podkop.$1.$2" 2>/dev/null; }
 uci_list() { uci -q show "$1" 2>/dev/null | awk -F"'" '{for(i=2;i<=NF;i+=2) if($i!="") print $i}'; }
 is_service() { case " $BUILTIN " in *" $1 "*) return 0 ;; esac; return 1; }
 
-_in() { # параметры rpcd: {"data":"<json>"} — достаём внутренний json
-	local raw inner
-	raw=$(cat 2>/dev/null)
-	command -v jsonfilter >/dev/null 2>&1 || { printf '%s' "$raw"; return; }
-	printf '%s' "$raw" > "$STATE/in.json"
-	inner=$(jsonfilter -i "$STATE/in.json" -e '@.data' 2>/dev/null)
-	if [ -n "$inner" ]; then printf '%s' "$inner"; else printf '%s' "$raw"; fi
+# --- разбор JSON без jsonfilter (busybox awk) -------------------------------------
+_awklib() {
+	[ -s "$STATE/pl.awk" ] && return 0
+	cat > "$STATE/pl.awk" <<'PL_AWK_EOF'
+# podkoplite: маленький JSON-разборщик для busybox awk.
+# op=getstr key=путь  — значение как текст (строки раскодируются)
+# op=getraw key=путь  — значение как есть (сырой JSON)
+# op=arr    key=путь  — элементы массива, по одному в строке
+# op=srvlist key=путь — серверы массива: имя<31>схема<31>адрес<31>причина
+function skipws(s, i,    n, c) {
+	n = length(s)
+	while (i <= n) {
+		c = substr(s, i, 1)
+		if (c == " " || c == "\t" || c == "\n" || c == "\r") i++
+		else break
+	}
+	return i
+}
+function skipstr(s, i,    n, c) {
+	n = length(s)
+	i++
+	while (i <= n) {
+		c = substr(s, i, 1)
+		if (c == "\\") { i += 2; continue }
+		if (c == "\"") return i + 1
+		i++
+	}
+	return i
+}
+function skipval(s, i,    n, c, d) {
+	n = length(s)
+	c = substr(s, i, 1)
+	if (c == "\"") return skipstr(s, i)
+	if (c == "{" || c == "[") {
+		d = 0
+		while (i <= n) {
+			c = substr(s, i, 1)
+			if (c == "\"") { i = skipstr(s, i); continue }
+			if (c == "{" || c == "[") d++
+			else if (c == "}" || c == "]") { d--; if (d == 0) return i + 1 }
+			i++
+		}
+		return i
+	}
+	while (i <= n) {
+		c = substr(s, i, 1)
+		if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\n" || c == "\r") break
+		i++
+	}
+	return i
+}
+function hex4(s, i,    j, h, v, c) {
+	h = "0123456789abcdef"
+	v = 0
+	for (j = 0; j < 4; j++) {
+		c = tolower(substr(s, i + j, 1))
+		v = v * 16 + (index(h, c) - 1)
+	}
+	return v
+}
+function utf8(cp) {
+	if (cp < 128) return sprintf("%c", cp)
+	if (cp < 2048) return sprintf("%c%c", 192 + int(cp / 64), 128 + cp % 64)
+	if (cp < 65536) return sprintf("%c%c%c", 224 + int(cp / 4096), 128 + int(cp / 64) % 64, 128 + cp % 64)
+	return sprintf("%c%c%c%c", 240 + int(cp / 262144), 128 + int(cp / 4096) % 64, 128 + int(cp / 64) % 64, 128 + cp % 64)
+}
+function decstr(s, i,    n, c, e, out, cp, cp2) {
+	n = length(s)
+	i++
+	out = ""
+	while (i <= n) {
+		c = substr(s, i, 1)
+		if (c == "\"") { i++; break }
+		if (c != "\\") { out = out c; i++; continue }
+		e = substr(s, i + 1, 1)
+		if (e == "n") out = out "\n"
+		else if (e == "t") out = out " "
+		else if (e == "r") out = out " "
+		else if (e == "b" || e == "f" || e == "/") out = out ""
+		else if (e == "u") {
+			cp = hex4(s, i + 2)
+			if (cp >= 55296 && cp <= 56319 && substr(s, i + 6, 2) == "\\u") {
+				cp2 = hex4(s, i + 8)
+				if (cp2 >= 56320 && cp2 <= 57343) {
+					cp = 65536 + (cp - 55296) * 1024 + (cp2 - 56320)
+					out = out utf8(cp)
+					i += 12
+					continue
+				}
+			}
+			out = out utf8(cp)
+			i += 6
+			continue
+		}
+		else out = out e
+		i += 2
+	}
+	DEC = out
+	DECEND = i
+	return out
+}
+function objget(s, key,    i, n, c, k, vs, ve) {
+	n = length(s)
+	i = skipws(s, 1)
+	if (substr(s, i, 1) != "{") return ""
+	i++
+	while (i <= n) {
+		i = skipws(s, i)
+		c = substr(s, i, 1)
+		if (c == "}") return ""
+		if (c == ",") { i++; continue }
+		if (c != "\"") return ""
+		decstr(s, i); i = DECEND
+		k = DEC
+		i = skipws(s, i)
+		if (substr(s, i, 1) != ":") return ""
+		i++
+		i = skipws(s, i)
+		vs = i
+		ve = skipval(s, i)
+		if (k == key) return substr(s, vs, ve - vs)
+		i = skipws(s, ve)
+		if (substr(s, i, 1) == ",") { i++; continue }
+		if (substr(s, i, 1) == "}") return ""
+	}
+	return ""
+}
+function getpath(s, path,    n, parts, i, v) {
+	if (path == "") return s
+	n = split(path, parts, ".")
+	v = s
+	for (i = 1; i <= n; i++) {
+		v = objget(v, parts[i])
+		if (v == "") return ""
+	}
+	return v
+}
+function textval(v,    c) {
+	c = substr(v, 1, 1)
+	if (c == "\"") { decstr(v, 1); return DEC }
+	return v
+}
+function flat(v) {
+	gsub(/[\n\r\t]/, " ", v)
+	return v
+}
+function srvline(el,    nm, sc, ad, rs) {
+	nm = flat(textval(objget(el, "name")))
+	sc = flat(textval(objget(el, "scheme")))
+	ad = flat(textval(objget(el, "address")))
+	rs = flat(textval(objget(el, "reason")))
+	printf "%s\037%s\037%s\037%s\n", nm, sc, ad, rs
+}
+function emitarr(a,    i, n, c, ve) {
+	n = length(a)
+	i = skipws(a, 1)
+	if (substr(a, i, 1) != "[") return
+	i++
+	while (i <= n) {
+		i = skipws(a, i)
+		c = substr(a, i, 1)
+		if (c == "]") break
+		if (c == ",") { i++; continue }
+		ve = skipval(a, i)
+		print substr(a, i, ve - i)
+		i = skipws(a, ve)
+		if (substr(a, i, 1) == ",") i++
+	}
+}
+function emitlines(a,    i, n, c, ve) {
+	n = length(a)
+	i = skipws(a, 1)
+	if (substr(a, i, 1) != "[") return
+	i++
+	while (i <= n) {
+		i = skipws(a, i)
+		c = substr(a, i, 1)
+		if (c == "]") break
+		if (c == ",") { i++; continue }
+		ve = skipval(a, i)
+		print textval(substr(a, i, ve - i))
+		i = skipws(a, ve)
+		if (substr(a, i, 1) == ",") i++
+	}
+}
+function emitservers(a,    i, n, c, ve) {
+	n = length(a)
+	i = skipws(a, 1)
+	if (substr(a, i, 1) != "[") return
+	i++
+	while (i <= n) {
+		i = skipws(a, i)
+		c = substr(a, i, 1)
+		if (c == "]") break
+		if (c == ",") { i++; continue }
+		ve = skipval(a, i)
+		srvline(substr(a, i, ve - i))
+		i = skipws(a, ve)
+		if (substr(a, i, 1) == ",") i++
+	}
+}
+{ doc = doc "\n" $0 }
+END {
+	if (op == "getstr") { print textval(getpath(doc, key)); exit }
+	if (op == "getraw") { print getpath(doc, key); exit }
+	if (op == "arr") { emitarr(getpath(doc, key)); exit }
+	if (op == "srvlist") { emitservers(getpath(doc, key)); exit }
+	if (op == "lines") { emitlines(getpath(doc, key)); exit }
+}
+PL_AWK_EOF
+}
+_jop() { # op key [json] — без третьего аргумента читает stdin
+	_awklib
+	if [ -n "$3" ]; then printf '%s' "$3" | awk -v op="$1" -v key="$2" -f "$STATE/pl.awk"
+	else awk -v op="$1" -v key="$2" -f "$STATE/pl.awk"; fi
+}
+_js_get()  { _jop getstr  "$1" "$2"; }
+_js_raw()  { _jop getraw  "$1" "$2"; }
+_js_arr()  { _jop arr     "$1" "$2"; }
+_js_lines(){ _jop lines   "$1" "$2"; }
+_js_srv()  { _jop srvlist "$1" "$2"; }
+
+# правило (section), которое берёт сервера из источника $1; пусто — такого нет
+_rule_for() {
+	local m s
+	[ -f "$CONF" ] || return 0
+	for m in $(uci -q show podkop 2>/dev/null | sed -n 's/^podkop\.\([^.]*\)= *member\s*$/\1/p'); do
+		[ "$(uci -q get "podkop.$m.source" 2>/dev/null)" = "$1" ] || continue
+		s=$(uci -q get "podkop.$m.section" 2>/dev/null)
+		[ -n "$s" ] && { printf '%s' "$s"; return 0; }
+	done
+	return 0
 }
 
-_pget() { # $1 поле, $2 json
-	if command -v jsonfilter >/dev/null 2>&1; then
-		printf '%s' "$2" > "$STATE/q.json"
-		jsonfilter -i "$STATE/q.json" -e "@.$1" 2>/dev/null
+# состояние подписки в podkop: {"servers":N,"usable":M,"busy":0/1,"error":"..."} или пусто
+_sub_state() {
+	local out el nm sv us bs er
+	[ -x /usr/bin/podkop ] || return 0
+	out=$(/usr/bin/podkop subscription_status 2>/dev/null)
+	case "$out" in '['*) ;; *) return 0 ;; esac
+	_js_arr "" "$out" | while IFS= read -r el; do
+		[ -z "$el" ] && continue
+		nm=$(_js_get name "$el")
+		[ "$nm" = "$1" ] || continue
+		sv=$(_js_get servers "$el"); us=$(_js_get usable "$el"); bs=$(_js_get busy "$el"); er=$(_js_get error "$el")
+		case "$sv" in ''|*[!0-9]*) sv=0 ;; esac
+		case "$us" in ''|*[!0-9]*) us=0 ;; esac
+		printf '{"servers":%s,"usable":%s,"busy":%s,"error":%s}\n' "$sv" "$us" "$([ "$bs" = "true" ] && echo 1 || echo 0)" "$(jstr "$er")"
+		break
+	done
+}
+
+# просим podkop скачать список подписки в фоне (не ждём)
+_sub_update_bg() {
+	[ -x /usr/bin/podkop ] || return 0
+	if command -v setsid >/dev/null 2>&1; then
+		setsid /usr/bin/podkop subscription_update_start "$1" >/dev/null 2>&1 < /dev/null &
 	else
-		printf '%s' "$2" | sed -n 's/.*"'"$1"'":"\([^"]*\)".*/\1/p'
+		nohup /usr/bin/podkop subscription_update_start "$1" >/dev/null 2>&1 < /dev/null &
 	fi
+}
+
+_in() {
+	local raw inner i=0
+	raw=$(cat 2>/dev/null)
+	[ -n "$raw" ] || return 0
+	# rpcd передаёт {"data":"<json>"}; страница могла прислать {"data":{"data":"<json>"}} —
+	# снимаем обёртки, пока наверху есть data
+	while [ "$i" -lt 3 ]; do
+		case "$raw" in *'"data"'*) ;; *) break ;; esac
+		inner=$(_js_get data "$raw")
+		[ -n "$inner" ] || break
+		raw=$inner
+		i=$((i + 1))
+	done
+	printf '%s' "$raw"
+}
+
+_pget() { # $1 поле, $2 json (строка)
+	[ -n "$2" ] || return 0
+	_js_get "$1" "$2"
 }
 
 pl_status() {
@@ -79469,7 +79772,7 @@ pl_status() {
 	pkg_inst luci-app-podkop-exp && luci=1
 	pkg_inst podkop && classic=1
 	[ "$inst" = 1 ] && ver=$(inst_ver)
-	pgrep -f '/usr/bin/podkop' >/dev/null 2>&1 && run=1
+	pgrep -f '/usr/bin/podkop daemon' >/dev/null 2>&1 && run=1
 	ls /etc/rc.d/S*podkop >/dev/null 2>&1 && en=1
 	[ -n "$(_first source)" ] && sub=1
 	job=$(cat "$JOB" 2>/dev/null)
@@ -79480,49 +79783,53 @@ pl_status() {
 }
 
 pl_services() {
-	local raw l n=0
+	local raw l n=0 out
 	raw=""
 	if command -v ubus >/dev/null 2>&1; then
 		ubus -t 15 call podkop run '{"command":"community_lists","params":[]}' 2>/dev/null > "$STATE/cl.json"
-		if [ -s "$STATE/cl.json" ] && command -v jsonfilter >/dev/null 2>&1; then
-			jsonfilter -i "$STATE/cl.json" -e '@.stdout' > "$STATE/cl2.json" 2>/dev/null
-			raw=$(tr -d ' \n' < "$STATE/cl2.json" 2>/dev/null | sed -n 's/.*"lists":\[\([^]]*\)\].*/\1/p')
-		fi
-		if [ -z "$raw" ] && [ -x /usr/bin/podkop ]; then
-			raw=$(/usr/bin/podkop community_lists 2>/dev/null | tr -d ' \n' | sed -n 's/.*"lists":\[\([^]]*\)\].*/\1/p')
-		fi
+		[ -s "$STATE/cl.json" ] && raw=$(_jop getstr stdout "$(cat "$STATE/cl.json")")
 	fi
+	if [ -z "$raw" ] && [ -x /usr/bin/podkop ]; then
+		raw=$(/usr/bin/podkop community_lists 2>/dev/null)
+	fi
+	: > "$STATE/svc.list"
 	if [ -n "$raw" ]; then
-		printf '%s' "$raw" | tr ',' '\n' | tr -d '"' > "$STATE/svc.list"
-	else
+		_js_lines lists "$raw" > "$STATE/svc.list"
+	fi
+	if [ ! -s "$STATE/svc.list" ]; then
 		printf '%s\n' $BUILTIN > "$STATE/svc.list"
 	fi
 	printf '{"lists":['
 	while IFS= read -r l; do
 		[ -z "$l" ] && continue
 		[ $n -gt 0 ] && printf ','
-		if is_service "$l"; then b=1; else b=0; fi
-		printf '{"name":%s,"builtin":%s}' "$(jstr "$l")" "$(jb $b)"
-		n=$((n+1))
+		printf '{"name":%s,"builtin":%s}' "$(jstr "$l")" "$(jb 1)"
+		n=$((n + 1))
 	done < "$STATE/svc.list"
 	printf ']}\n'
 }
 
 pl_get() {
-	local src sec url label preset mode en rl n svc fb=0 first=1
-	src=$(_first source); sec=$(_first section)
+	local src sec url label preset mode en rl n svc fb=0 first=1 st run=0
+	src=$(_first source)
+	sec=$(_rule_for "$src"); [ -z "$sec" ] && sec=$(_first section)
 	url=$(_opt "$src" url); label=$(_opt "$src" label); preset=$(_opt "$src" user_agent_preset)
+	[ -z "$preset" ] && preset=podkop
 	rl=$(_opt "$sec" label); en=$(_opt "$sec" enabled)
+	[ -z "$en" ] && en=1
 	mode=$(_opt "$sec" server_choice); [ -z "$mode" ] && mode=fastest
-	[ -z "$en" ] && en=0
 	uci -q get podkop.p_fb.role >/dev/null 2>&1 && fb=1
 	[ "$fb" = 1 ] && mode=failover
 	[ "$(_opt "$sec" pl_manual)" = "1" ] && mode=manual
+	pgrep -f '/usr/bin/podkop daemon' >/dev/null 2>&1 && run=1
 
-	printf '{"sub":{"name":%s,"url":%s,"label":%s,"preset":%s},"rule":{"name":%s,"label":%s,"enabled":%s},"mode":%s,"nodes":[' \
+	st=$(_sub_state "$src"); [ -z "$st" ] && st='null'
+
+	printf '{"sub":{"name":%s,"url":%s,"label":%s,"preset":%s},"rule":{"name":%s,"label":%s,"enabled":%s},"mode":%s,"state":%s,"nodes":[' \
 		"$(jstr "$src")" "$(jstr "$url")" "$(jstr "$label")" "$(jstr "$preset")" \
-		"$(jstr "$sec")" "$(jstr "$rl")" "$(jb $([ "$en" = 1 ] && echo 1 || echo 0))" "$(jstr "$mode")"
+		"$(jstr "$sec")" "$(jstr "$rl")" "$(jb $([ "$en" = 1 ] && echo 1 || echo 0))" "$(jstr "$mode")" "$st"
 	uci_list podkop.p_srv.include > "$STATE/n.list"
+	uci_list podkop.p_fb.include >> "$STATE/n.list"
 	if [ ! -s "$STATE/n.list" ]; then
 		local any
 		any=$(uci -q show podkop 2>/dev/null | sed -n 's/^podkop\.\([^.]*\)\.include=.*/\1/p' | head -n1)
@@ -79541,7 +79848,7 @@ pl_get() {
 		[ $first = 0 ] && printf ','
 		printf '%s' "$(jstr "$svc")"; first=0
 	done < "$STATE/s.list"
-	printf '],"running":%s}\n' "$(jb $([ -n "$(pgrep -f '/usr/bin/podkop' 2>/dev/null)" ] && echo 1 || echo 0))"
+	printf '],"running":%s}\n' "$(jb $run)"
 }
 
 _jget() {
@@ -79553,66 +79860,81 @@ _jget() {
 }
 
 pl_nodes() {
-	local data url preset tmp=$STATE/nodes.txt ln nm ad sc rs n=0 ua extra
+	local data url preset job out state i errmsg rows nm sc ad rs US u req
 	data=$(_in)
 	url=$(_pget url "$data")
 	preset=$(_pget preset "$data")
+	job=$(_pget job "$data")
 	[ -x /usr/bin/podkop ] || { err "PodkopLite не установлен"; return; }
-	if [ -z "$url" ]; then u=$(_first source); url=$(_opt "$u" url); fi
+	if [ -z "$url" ]; then
+		u=$(_first source); url=$(_opt "$u" url)
+		[ -z "$preset" ] && preset=$(_opt "$u" user_agent_preset)
+	fi
 	[ -z "$url" ] && { err "нет адреса подписки"; return; }
+	case "$preset" in happ|incy|sing-box|podkop|custom) ;; *) preset="" ;; esac
 
-	: > "$tmp"
-	extra=""
-	[ -n "$preset" ] && extra=",{\"user_agent_preset\":\"$preset\"}"
-	payload=$(printf '{"command":"subscription_load","params":["%s"%s]}' "$(printf '%s' "$url" | sed 's/\\/\\\\/g; s/"/\\"/g')" "$extra")
-	if command -v ubus >/dev/null 2>&1 && ubus -t 90 call podkop run "$payload" > "$STATE/res.json" 2>/dev/null && command -v jsonfilter >/dev/null 2>&1; then
-		jsonfilter -i "$STATE/res.json" -e '@.stdout' > "$STATE/inner.json" 2>/dev/null
-		jsonfilter -i "$STATE/inner.json" -e '@.servers[*]' > "$tmp" 2>/dev/null
+	if [ -z "$job" ]; then
+		req=""
+		case "$preset" in happ|incy|sing-box) req="{\"user_agent_preset\":\"$preset\"}" ;; esac
+		out=$(/usr/bin/podkop subscription_load_start "$url" "$req" 2>/dev/null)
+		case "$out" in '{'*|'['*) ;; *) err "podkop не ответил — проверьте, что сервис запущен"; return ;; esac
+		job=$(_js_get id "$out")
+		state=$(_js_get state "$out")
+		if [ -z "$job" ] || [ "$state" = "failed" ] || [ "$state" = "canceled" ]; then
+			errmsg=$(_js_get preview.error "$out")
+			[ -z "$errmsg" ] && errmsg="podkop не смог начать загрузку списка"
+			err "$errmsg"; return
+		fi
 	fi
 
-	if [ ! -s "$tmp" ]; then
-		ua="Happ/4.8.3/Linux"
-		[ "$preset" = incy ] && ua="INCY/1.0"
-		[ "$preset" = sing-box ] && ua="SFA/1.10.0"
-		if command -v curl >/dev/null 2>&1; then
-			curl -fsSL --max-time 25 -A "$ua" -o "$STATE/sub.raw" "$url" 2>/dev/null
-		else
-			wget -q --header="User-Agent: $ua" -O "$STATE/sub.raw" "$url" 2>/dev/null
-		fi
-		if [ -s "$STATE/sub.raw" ] && ! grep -q '://' "$STATE/sub.raw"; then
-			base64 -d "$STATE/sub.raw" > "$STATE/sub.dec" 2>/dev/null && mv "$STATE/sub.dec" "$STATE/sub.raw"
-		fi
-		[ -s "$STATE/sub.raw" ] || { err "подписка не скачалась — проверьте адрес"; return; }
-		sed -n 's/^[a-zA-Z0-9]*:\/\/[^#]*#\(.*\)$/\1/p' "$STATE/sub.raw" | sed 's/%20/ /g' > "$STATE/names.txt"
-		while IFS= read -r nm; do
-			[ -z "$nm" ] && continue
-			printf '{"name":"%s"}\n' "$nm" >> "$tmp"
-		done < "$STATE/names.txt"
+	# ждём конец загрузки, но не дольше ~18 с за вызов: дольше — вернём pending, страница спросит ещё раз
+	i=0
+	while :; do
+		state=$(_js_get state "$out")
+		[ -n "$state" ] && [ "$state" != "running" ] && break
+		[ "$i" -ge 18 ] && break
+		sleep 1; i=$((i + 1))
+		out=$(/usr/bin/podkop subscription_load_state "$job" 2>/dev/null)
+		case "$out" in '{'*|'['*) ;; *) out=""; break ;; esac
+	done
+	state=$(_js_get state "$out")
+	if [ "$state" = "running" ] || [ -z "$state" ]; then
+		printf '{"pending":true,"job":%s}\n' "$(jstr "$job")"; return
+	fi
+	if [ "$state" = "failed" ] || [ "$state" = "canceled" ]; then
+		errmsg=$(_js_get preview.error "$out")
+		[ -z "$errmsg" ] && errmsg="загрузка списка не удалась"
+		err "$errmsg"; return
 	fi
 
-	[ -s "$tmp" ] || { err "в подписке не нашлось серверов"; return; }
+	errmsg=$(_js_get preview.error "$out")
+	rows=$(_js_srv preview.servers "$out")
+	if [ -z "$rows" ]; then
+		if [ -n "$errmsg" ]; then err "$errmsg"; else err "в подписке не нашлось серверов"; fi
+		return
+	fi
+
+	: > "$STATE/srv.jsonl"
+	US=$(printf '\037')
+	printf '%s\n' "$rows" | while IFS="$US" read -r nm sc ad rs; do
+		[ -z "$nm" ] && continue
+		printf '{"name":%s,"scheme":%s,"address":%s,"reason":%s}\n' "$(jstr "$nm")" "$(jstr "$sc")" "$(jstr "$ad")" "$(jstr "$rs")" >> "$STATE/srv.jsonl"
+	done
 	printf '{"servers":['
-	while IFS= read -r ln; do
-		[ -z "$ln" ] && continue
-		nm=$(_jget name "$ln"); [ -z "$nm" ] && continue
-		ad=$(_jget address "$ln"); sc=$(_jget scheme "$ln"); rs=$(_jget reason "$ln")
-		[ $n -gt 0 ] && printf ','
-		printf '{"name":%s,"address":%s,"scheme":%s,"reason":%s}' "$(jstr "$nm")" "$(jstr "$ad")" "$(jstr "$sc")" "$(jstr "$rs")"
-		n=$((n+1))
-		[ $n -ge 400 ] && break
-	done < "$tmp"
-	printf ']}\n'
+	awk 'NR > 1 { printf "," } { printf "%s", $0 }' "$STATE/srv.jsonl"
+	printf '],"warning":%s}\n' "$(jstr "$errmsg")"
 }
 
 pl_save() {
-	local data url label preset mode enabled nodes svcs src sec i j n found rl
+	local data url label preset mode enabled nodes svcs src sec i j n found rl svcok msg out rc
 	data=$(_in)
 	url=$(_pget url "$data")
 	label=$(_pget label "$data")
 	preset=$(_pget preset "$data")
 	mode=$(_pget mode "$data")
 	enabled=$(_pget enabled "$data")
-	nodes=$(_pget nodes "$data" | awk '{gsub(/\\n/,"\n"); print}')
+	svcok=$(_pget svc "$data")
+	nodes=$(_pget nodes "$data")
 	svcs=$(_pget services "$data")
 	[ -z "$mode" ] && mode=fastest
 	case "$mode" in fastest|failover|manual|balance) ;; *) mode=fastest ;; esac
@@ -79620,29 +79942,37 @@ pl_save() {
 	[ -z "$enabled" ] && enabled=1
 	[ -f "$CONF" ] || { err "нет $CONF — PodkopLite не установлен"; return; }
 	case "$url" in ''|http*|https*) ;; *) err "адрес подписки должен начинаться с http"; return ;; esac
+	[ -n "$url" ] || { err "нет адреса подписки"; return; }
 
-	src=$(_first source); [ -z "$src" ] && src=src1
-	if [ -n "$url" ]; then
-		uci -q set "podkop.$src=source"
-		uci -q set "podkop.$src.type=subscription"
-		uci -q set "podkop.$src.url=$url"
-		uci -q set "podkop.$src.label=$label"
-		uci -q set "podkop.$src.update_interval=auto"
-		case "$preset" in
-			happ|incy|sing-box|podkop|custom) uci -q set "podkop.$src.user_agent_preset=$preset" ;;
-			*) uci -q delete "podkop.$src.user_agent_preset" ;;
-		esac
-	fi
+	src=$(_first source)
+	case "$src" in
+		'') src=src1; uci -q set "podkop.$src=source" ;;
+		@*) ;;
+		*) uci -q set "podkop.$src=source" ;;
+	esac
+	uci -q set "podkop.$src.type=subscription"
+	uci -q set "podkop.$src.url=$url"
+	uci -q set "podkop.$src.label=$label"
+	[ -z "$(_opt "$src" update_interval)" ] && uci -q set "podkop.$src.update_interval=auto"
+	case "$preset" in
+		happ|incy|sing-box|custom) uci -q set "podkop.$src.user_agent_preset=$preset" ;;
+		*) uci -q delete "podkop.$src.user_agent_preset" ;;
+	esac
+	[ "$preset" = "custom" ] || uci -q delete "podkop.$src.user_agent" 
 
-	sec=$(_first section); [ -z "$sec" ] && { sec=main; uci -q set "podkop.$sec=section"; }
+	sec=$(_rule_for "$src"); [ -z "$sec" ] && sec=$(_first section)
+	[ -z "$sec" ] && { sec=main; uci -q set "podkop.$sec=section"; }
 	rl=$(_opt "$sec" label); [ -z "$rl" ] && rl="PodkopLite"
 	uci -q set "podkop.$sec.label=$rl"
 	uci -q set "podkop.$sec.enabled=$enabled"
 
-	uci -q delete "podkop.$sec.community_lists"
-	for i in $svcs; do
-		is_service "$i" && uci -q add_list "podkop.$sec.community_lists=$i"
-	done
+	if [ "$svcok" = "1" ]; then
+		uci -q delete "podkop.$sec.community_lists"
+		for i in $svcs; do
+			case "$i" in ''|*[!a-zA-Z0-9_-]*) continue ;; esac
+			uci -q add_list "podkop.$sec.community_lists=$i"
+		done
+	fi
 
 	j=0
 	while [ $j -lt 40 ]; do
@@ -79652,47 +79982,57 @@ pl_save() {
 			if [ "$(uci -q get "podkop.@member[$i].section" 2>/dev/null)" = "$sec" ]; then
 				uci -q delete "podkop.@member[$i]"; found=1; break
 			fi
-			i=$((i+1))
+			i=$((i + 1))
 		done
 		[ -z "$found" ] && break
-		j=$((j+1))
+		j=$((j + 1))
 	done
 	uci -q delete podkop.p_srv; uci -q delete podkop.p_fb
 
-	printf '%s\n' "$nodes" | grep -v '^$' > "$STATE/sel.nodes"
+	printf '%s\n' "$nodes" | sed 's/\r$//' | grep -v '^[[:space:]]*$' > "$STATE/sel.nodes"
 	_apply_members "$sec" "$src" "$mode"
 
 	if [ "$mode" = balance ]; then uci -q set "podkop.$sec.server_choice=balance"
 	else uci -q set "podkop.$sec.server_choice=fastest"; fi
-	[ "$mode" = failover ] || uci -q delete "podkop.$sec.fallback_choice"
+	if [ "$mode" = failover ]; then uci -q set "podkop.$sec.fallback_choice=order"
+	else uci -q delete "podkop.$sec.fallback_choice"; fi
 	if [ "$mode" = manual ]; then uci -q set "podkop.$sec.pl_manual=1"
 	else uci -q delete "podkop.$sec.pl_manual"; fi
 
 	uci -q commit podkop || { err "uci не смог сохранить $CONF"; return; }
 
-	rl="ok"
-	if [ -x /etc/init.d/podkop ]; then
-		/etc/init.d/podkop enable >/dev/null 2>&1
-		podkop reload >/dev/null 2>&1 || /etc/init.d/podkop restart >/dev/null 2>&1 || rl="failed"
+	rl="ok"; msg=""
+	[ -x /etc/init.d/podkop ] && /etc/init.d/podkop enable >/dev/null 2>&1
+	if [ -x /usr/bin/podkop ]; then
+		msg=$(/usr/bin/podkop reload 2>&1); rc=$?
+		if [ "$rc" -ne 0 ]; then
+			rl="failed"
+			[ -z "$msg" ] && msg="podkop reload не выполнился"
+			/etc/init.d/podkop reload >/dev/null 2>&1 || true
+		fi
+	else
+		/etc/init.d/podkop reload >/dev/null 2>&1 || true
 	fi
-	printf '{"ok":true,"reload":%s,"mode":%s,"count":%s}\n' "$(jstr "$rl")" "$(jstr "$mode")" "$(wc -l < "$STATE/sel.nodes" | tr -d ' ')"
+	[ "$rl" = "ok" ] && _sub_update_bg "$src"
+
+	printf '{"ok":true,"reload":%s,"message":%s,"mode":%s,"count":%s}\n' \
+		"$(jstr "$rl")" "$(jstr "$msg")" "$(jstr "$mode")" "$(wc -l < "$STATE/sel.nodes" | tr -d ' ')"
 }
 
 _apply_members() {
-	local sec=$1 src=$2 mode=$3 n first="" cnt fb=0
-	cnt=$(grep -c . "$STATE/sel.nodes" 2>/dev/null)
-	[ -z "$cnt" ] && cnt=0
-	[ "$cnt" -gt 0 ] || return 0
+	local sec=$1 src=$2 mode=$3 n cnt first="" fb=0
+	# строка серверов есть всегда: без include она берёт все сервера источника
 	uci -q set podkop.p_srv=member
 	uci -q set "podkop.p_srv.section=$sec"
 	uci -q set podkop.p_srv.role=server
 	uci -q set "podkop.p_srv.source=$src"
+	cnt=$(grep -c . "$STATE/sel.nodes" 2>/dev/null); [ -n "$cnt" ] || cnt=0
+	[ "$cnt" -gt 0 ] || return 0
 	if [ "$mode" = failover ] && [ "$cnt" -gt 1 ]; then
 		uci -q set podkop.p_fb=member
 		uci -q set "podkop.p_fb.section=$sec"
 		uci -q set podkop.p_fb.role=fallback
 		uci -q set "podkop.p_fb.source=$src"
-		uci -q set "podkop.$sec.fallback_choice=order"
 		fb=1
 	fi
 	while IFS= read -r n; do
@@ -79708,7 +80048,7 @@ _apply_members() {
 }
 
 pl_action() {
-	local data act
+	local data act msg
 	data=$(_in)
 	act=$(_pget action "$data")
 	case "$act" in
@@ -79720,11 +80060,17 @@ pl_action() {
 				err "сервис не ответил на $act"
 			fi ;;
 		reload)
-			podkop reload >/dev/null 2>&1 || /etc/init.d/podkop restart >/dev/null 2>&1
+			[ -x /usr/bin/podkop ] || { err "PodkopLite не установлен"; return; }
+			msg=$(/usr/bin/podkop reload 2>&1) || { err "${msg:-reload не выполнился}"; return; }
 			printf '{"ok":true,"action":"reload"}\n' ;;
 		update_lists)
-			podkop list_update >/dev/null 2>&1
+			[ -x /usr/bin/podkop ] || { err "PodkopLite не установлен"; return; }
+			/usr/bin/podkop list_update >/dev/null 2>&1
 			printf '{"ok":true,"action":"update_lists"}\n' ;;
+		sub_update)
+			[ -x /usr/bin/podkop ] || { err "PodkopLite не установлен"; return; }
+			_sub_update_bg ""
+			printf '{"ok":true,"action":"sub_update"}\n' ;;
 		*) err "неизвестное действие" ;;
 	esac
 }
