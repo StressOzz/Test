@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.124
+# Version: 5.125
 ZM_VERSION_EOF
 set -e
 
@@ -78962,32 +78962,49 @@ var callRemove   = rpc.declare({ object: 'podkoplite', method: 'pl_remove', expe
 var callJob      = rpc.declare({ object: 'podkoplite', method: 'pl_job', expect: {} });
 
 var SVC = {
-	russia_inside: 'Россия (внутри)',
-	russia_outside: 'Россия (снаружи)',
-	ukraine_inside: 'Украина (внутри)',
-	geoblock: 'Геоблок',
-	block: 'Блок-листы',
-	porn: '18+',
-	news: 'Новости',
-	anime: 'Аниме',
 	youtube: 'YouTube',
-	hdrezka: 'HDrezka',
+	discord: 'Discord',
+	meta: 'Meta (Threads, Quest, AI)',
+	instagram: 'Instagram',
+	facebook: 'Facebook',
+	whatsapp: 'WhatsApp',
+	twitter: 'X (Twitter)',
+	x: 'X (Twitter)',
+	github: 'GitHub',
+	telegram: 'Telegram',
 	tiktok: 'TikTok',
+	hdrezka: 'HDRezka',
+	google_meet: 'Google Meet',
 	google_ai: 'Google AI (Gemini)',
 	google_play: 'Google Play',
-	google_meet: 'Google Meet',
-	hodca: 'HODCA',
-	discord: 'Discord',
-	meta: 'Meta (FB, Instagram)',
-	twitter: 'X (Twitter)',
+	roblox: 'Roblox',
 	cloudflare: 'Cloudflare',
-	cloudfront: 'CloudFront',
+	cloudfront: 'Amazon CloudFront',
 	digitalocean: 'DigitalOcean',
 	hetzner: 'Hetzner',
 	ovh: 'OVH',
-	telegram: 'Telegram',
-	roblox: 'Roblox'
+	geoblock: 'Геоблок',
+	block: 'Заблокированные сайты',
+	news: 'Новости',
+	anime: 'Аниме',
+	porn: 'Сайты 18+',
+	hodca: 'H.O.D.C.A.',
+	russia_inside: 'Всё сразу (Russia inside)',
+	russia_outside: 'Сайты РФ из-за рубежа',
+	ukraine_inside: 'Блокировки Украины'
 };
+
+// порядок как в Steer: сервисы, затем «Категории», затем дополнительные списки
+var SVC_ORDER = [ 'youtube', 'discord', 'meta', 'instagram', 'facebook', 'whatsapp', 'twitter', 'x', 'github',
+	'telegram', 'tiktok', 'hdrezka', 'google_meet', 'google_ai', 'google_play', 'roblox', 'cloudflare',
+	'cloudfront', 'digitalocean', 'hetzner', 'ovh' ];
+var SVC_CATS = [ 'geoblock', 'block', 'news', 'anime', 'porn', 'hodca', 'russia_inside', 'russia_outside', 'ukraine_inside' ];
+// что входит в «Всё сразу» (Russia inside) — тот же набор, что в Steer
+var RI_COVER = { geoblock: 1, block: 1, news: 1, anime: 1, porn: 1, youtube: 1, discord: 1, meta: 1,
+	instagram: 1, facebook: 1, whatsapp: 1, twitter: 1, x: 1, tiktok: 1, hdrezka: 1 };
+// порядок перечисления в примечании
+var RI_LIST = [ 'youtube', 'discord', 'meta', 'instagram', 'facebook', 'whatsapp', 'twitter', 'x', 'tiktok', 'hdrezka',
+	'geoblock', 'block', 'news', 'anime', 'porn' ];
 
 var MODES = [
 	{ id: 'fastest',  t: 'По пингу',      h: 'podkop сам меряет задержку и держит самый быстрый сервер из выбранных (sing-box urltest).' },
@@ -79296,34 +79313,92 @@ function mainCard(st, draw) {
 	]));
 	srvPane.appendChild(card('Как управлять серверами', [ modeBox, srvInfo ]));
 
-	/* --- сервисы -------------------------------------------------------- */
+	/* --- сервисы (как в Steer) ----------------------------------------------- */
 	var svcPane = E('div', {});
 	var svcBox = E('div', { 'class': 'zm-svc-grid' });
+	var catBox = E('div', { 'class': 'zm-svc-grid' });
+	var catHead = E('h4', { 'style': 'margin:18px 0 0' }, 'Категории');
+	var riBox = E('div', {});
+	var extraBox = E('div', { 'class': 'zm-svc-grid' });
+	var extraHead = E('h4', { 'style': 'margin:18px 0 0' }, 'Дополнительные списки');
 	var svcAll = [];
 	var svcTimer = null;
 
-	function paintSvc() {
-		svcBox.innerHTML = '';
-		if (!svcAll.length) { svcBox.appendChild(E('div', { 'class': 'zm-hint' }, 'Список сервисов не получен')); return; }
-		svcAll.forEach(function(s) {
-			var on = S.svc.indexOf(s.name) >= 0;
-			svcBox.appendChild(zm.svcCard({
-				name: svcLabel(s.name),
-				on: on,
-				sub: s.builtin ? '' : 'из релиза allow-domains',
-				click: function() {
-					var i = S.svc.indexOf(s.name);
-					if (i >= 0) S.svc.splice(i, 1); else S.svc.push(s.name);
-					paintSvc();
-					// применяем сразу; короткая задержка склеивает быстрые клики в одно сохранение
-					if (svcTimer) clearTimeout(svcTimer);
-					svcTimer = setTimeout(function() { svcTimer = null; svcApply(); }, 250);
+	function svcHave() { var h = {}; svcAll.forEach(function(s) { h[s.name] = true; }); return h; }
+	function riOn() { return S.svc.indexOf('russia_inside') >= 0; }
+	// сколько списков реально включено: «Всё сразу» считает и всё, что в него входит
+	function svcCount() {
+		var ri = riOn(), n = 0;
+		svcAll.forEach(function(s) { if (S.svc.indexOf(s.name) >= 0 || (ri && s.name !== 'russia_inside' && RI_COVER[s.name])) n++; });
+		return n;
+	}
+	function svcTile(id) {
+		var on = S.svc.indexOf(id) >= 0;
+		var inc = riOn() && id !== 'russia_inside' && !!RI_COVER[id];
+		return zm.svcCard({
+			name: svcLabel(id),
+			key: id,
+			// входящий в «Всё сразу» показываем как включённый и с подписью, как в Steer
+			on: on && !inc,
+			inc: inc,
+			click: function() {
+				if (inc) {
+					zm.toast('«' + svcLabel(id) + '» входит в «Всё сразу» (Russia inside) — отдельно включать не нужно. Чтобы выбрать его отдельно, выключите «Всё сразу».', 'warning', 8000);
+					return;
 				}
-			}));
+				var i = S.svc.indexOf(id);
+				if (i >= 0) S.svc.splice(i, 1); else S.svc.push(id);
+				paintSvc();
+				// применяем сразу; короткая задержка склеивает быстрые клики в одно сохранение
+				if (svcTimer) clearTimeout(svcTimer);
+				svcTimer = setTimeout(function() { svcTimer = null; svcApply(); }, 250);
+			}
 		});
 	}
+	function riNote() {
+		var have = svcHave(), used = {}, inc = [], out = [];
+		RI_LIST.forEach(function(id) {
+			if (!have[id] || used[svcLabel(id)]) return;
+			used[svcLabel(id)] = 1; inc.push(svcLabel(id));
+		});
+		SVC_ORDER.concat(SVC_CATS).forEach(function(id) {
+			if (!have[id] || id === 'russia_inside' || RI_COVER[id] || used[svcLabel(id)]) return;
+			used[svcLabel(id)] = 1; out.push(svcLabel(id));
+		});
+		return E('div', { 'class': 'zm-ri-note' }, [
+			E('b', {}, 'Включено «Всё сразу» (Russia inside). '),
+			inc.length ? 'Уже входят: ' + inc.join(', ') + '. ' : '',
+			'Их отдельно включать не нужно. ',
+			out.length ? out.join(', ') + ' в него не входят — включайте отдельно.' : ''
+		]);
+	}
+	function paintSvc() {
+		svcBox.innerHTML = ''; catBox.innerHTML = ''; extraBox.innerHTML = ''; riBox.innerHTML = '';
+		if (!svcAll.length) {
+			catHead.style.display = 'none'; extraHead.style.display = 'none';
+			svcBox.appendChild(E('div', { 'class': 'zm-hint' }, 'Список сервисов не получен'));
+			return;
+		}
+		var have = svcHave(), used = {}, svcs = [], cats = [], extra = [];
+		SVC_ORDER.forEach(function(id) {
+			if (!have[id] || used[id]) return;
+			if (id === 'x' && have.twitter) return; // twitter — имя podkop для X (Twitter)
+			used[id] = 1; svcs.push(id);
+		});
+		SVC_CATS.forEach(function(id) { if (have[id] && !used[id]) { used[id] = 1; cats.push(id); } });
+		svcAll.forEach(function(s) { if (!used[s.name]) { used[s.name] = 1; extra.push(s.name); } });
+		svcs.forEach(function(id) { svcBox.appendChild(svcTile(id)); });
+		catHead.style.display = cats.length ? '' : 'none';
+		cats.forEach(function(id) { catBox.appendChild(svcTile(id)); });
+		extraHead.style.display = extra.length ? '' : 'none';
+		extra.forEach(function(id) { extraBox.appendChild(svcTile(id)); });
+		if (have.russia_inside) {
+			if (riOn()) riBox.appendChild(riNote());
+			else riBox.appendChild(E('p', { 'class': 'zm-hint' }, '«Всё сразу» — полный список Russia inside: все категории и сервисы одним набором. Он большой, на слабых роутерах лучше включать отдельные пункты.'));
+		}
+	}
 	function svcApply() {
-		saveAll('Сервисы применены: ' + S.svc.length + ' из ' + svcAll.length, function(ok) { if (!ok) syncSvc(); });
+		saveAll('Сервисы применены: ' + svcCount() + ' из ' + svcAll.length, function(ok) { if (!ok) syncSvc(); });
 	}
 	function loadSvc() {
 		return callServices().then(function(r) {
@@ -79333,8 +79408,13 @@ function mainCard(st, draw) {
 	}
 
 	svcPane.appendChild(card('Сервисы', [
-		hint('Здесь только то, что понимает сам podkop-experimental (встроенные community-списки allow-domains). Отмеченное пойдёт через выбранные сервера, остальное — напрямую. Переключатель применяется сразу.'),
-		svcBox
+		hint('Отмеченное идёт через выбранные сервера, остальное — напрямую. Переключатель применяется сразу.'),
+		svcBox,
+		catHead,
+		catBox,
+		riBox,
+		extraHead,
+		extraBox
 	]));
 
 	/* --- управление ----------------------------------------------------- */
