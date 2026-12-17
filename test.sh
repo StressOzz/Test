@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.126
+# Version: 5.127
 ZM_VERSION_EOF
 set -e
 
@@ -67664,27 +67664,9 @@ html.zm-theme-dark .zm-st-stat { background: #22272e; border-color: rgba(255,255
 .zm-st-stat-label { font-size: 11.5px; opacity: .65; text-transform: uppercase; letter-spacing: .04em; }
 .zm-st-stat-value { font-size: 14px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* PodkopLite: серверные карточки */
+/* PodkopLite использует общие .zm-nodes/.zm-node/.zm-lat — те же карточки, что Steer и Forkozz. */
 .pl-submeta > div + div { margin-top:4px; }
-.pl-node-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(290px,100%),1fr)); gap:10px; margin-top:12px; }
-.pl-node-card { min-width:0; padding:12px 13px; border:1px solid rgba(127,127,127,.24); border-radius:12px; background:var(--background-color-low,#fafafa); cursor:pointer; transition:border-color .15s,background .15s,transform .12s; }
-html.zm-theme-dark .pl-node-card { background:#22272e; border-color:rgba(255,255,255,.12); }
-.pl-node-card:hover { border-color:#1a9bdf; transform:translateY(-1px); }
-.pl-node-card.pl-node-selected { border-color:rgba(26,163,255,.75); background:rgba(26,163,255,.08); }
-.pl-node-top { display:flex; align-items:center; gap:9px; min-width:0; }
-.pl-node-proto { flex:0 0 auto; min-width:43px; padding:5px 6px; border-radius:7px; background:rgba(130,80,223,.15); color:#8b5cf6; font-size:10px; font-weight:800; text-align:center; }
-.pl-node-title { flex:1 1 auto; min-width:0; font-size:13px; font-weight:700; overflow-wrap:anywhere; }
-.pl-node-hide { flex:0 0 auto; padding:3px 7px; border:0; border-radius:6px; background:rgba(127,127,127,.12); color:inherit; font-size:10px; cursor:pointer; }
-.pl-node-address { margin:9px 0 10px; color:var(--secondary-text-color,#777); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.pl-node-bottom { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:11px; }
-.pl-node-health { display:inline-flex; align-items:center; gap:6px; font-weight:600; }
-.pl-node-health i { width:7px; height:7px; border-radius:50%; background:#8b949e; }
-.pl-node-health.pl-online i { background:#2da44e; }
-.pl-node-health.pl-offline i { background:#cf222e; }
-.pl-node-state { opacity:.62; }
-.pl-node-hidden { opacity:.72; border-style:dashed; }
 .pl-probe-output { display:none; max-height:220px; overflow:auto; margin:10px 0 0; padding:10px; border-radius:9px; background:rgba(127,127,127,.09); font-size:11px; line-height:1.45; white-space:pre-wrap; overflow-wrap:anywhere; }
-@media(max-width:600px) { .pl-node-grid { grid-template-columns:1fr; gap:8px; } .pl-node-card { padding:10px; } }
 
 .zm-svc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; margin-top: 12px; }
 .zm-svc { display: flex; align-items: center; gap: 11px; min-width: 0; padding: 10px 12px; border-radius: 12px; cursor: pointer; user-select: none;
@@ -79158,7 +79140,7 @@ function installCard(st, draw) {
 /* --------------------------------------------------------------- основное */
 function mainCard(st, draw) {
 	var TABS = [ { id: 'sub', label: 'Подписка' }, { id: 'srv', label: 'Сервера' }, { id: 'svc', label: 'Сервисы' }, { id: 'ctl', label: 'Управление' } ];
-	var S = { tab: 'sub', url: '', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], hidden: [], metrics: {}, probes: {}, probeText: '', probeInfo: '', showHidden: false, svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '' };
+	var S = { tab: 'sub', url: '', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], hidden: [], metrics: {}, probes: {}, probeText: '', probeInfo: '', hideMode: false, sortPing: false, svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '' };
 	var panes = {}, tabBar = E('div', { 'class': 'zm-actions' }), body = E('div', {});
 
 	// порядок серверов — как в подписке: от него зависит, какой сервер первый
@@ -79292,7 +79274,7 @@ function mainCard(st, draw) {
 
 	/* --- сервера -------------------------------------------------------- */
 	var srvPane = E('div', {});
-	var nodeBox = E('div', { 'class': 'pl-node-grid' });
+	var nodeBox = E('div', { 'class': 'zm-nodes' });
 	var modeBox = E('div', { 'class': 'zm-grid' });
 	var srvInfo = E('div', { 'class': 'zm-hint' });
 	var subState = E('div', { 'class': 'zm-hint' });
@@ -79327,16 +79309,39 @@ function mainCard(st, draw) {
 		return { delay: d, alive: alive, text: t };
 	}
 
-	function hiddenSave() {
-		return callHidden(JSON.stringify({ action: 'set', names: S.hidden.join('\n') })).then(function(r) {
-			if (r && r.error) zm.toast(r.error, 'error');
-		}, function() { zm.toast('Не удалось сохранить скрытые серверы', 'error'); });
+	var hidePick = zm.hidePicker({ noun: 'серверы', exact: true,
+		words: { hide: 'Скрыть лишние', hidden: 'Скрыто', desc: 'Эти серверы не показываются и не участвуют в выборе PodkopLite.', hint: 'Отметьте серверы, которые нужно исключить из списка и выбора, затем нажмите «Сохранить».' },
+		busy: function() { return saveBusy || S.probeRunning; },
+		onMode: function(on) { S.hideMode = on; },
+		onSave: function(names) {
+			return callHidden(JSON.stringify({ action: 'set', names: (names || []).join('\n') })).then(function(r) {
+				if (r && r.error) { zm.toast(r.error, 'error'); return false; }
+				S.hidden = (names || []).slice();
+				S.sel = S.sel.filter(function(n) { return S.hidden.indexOf(n) < 0; });
+				if (!S.sel.length) S.sel = S.all.filter(function(n) { return S.hidden.indexOf(n.name) < 0; }).map(function(n) { return n.name; });
+				paintNodes(); paintMode();
+				return true;
+			}, function() { zm.toast('Не удалось сохранить скрытые серверы', 'error'); return false; });
+		},
+		onReset: function() {
+			return callHidden(JSON.stringify({ action: 'set', names: '' })).then(function(r) {
+				if (r && r.error) { zm.toast(r.error, 'error'); return false; }
+				S.hidden = [];
+				S.sel = S.all.map(function(n) { return n.name; });
+				paintNodes(); paintMode();
+				return true;
+			}, function() { zm.toast('Не удалось вернуть серверы', 'error'); return false; });
+		}
+	});
+
+	function isHidden(n) { return S.hidden.indexOf(typeof n === 'string' ? n : n.name) >= 0; }
+	function isSelected(n) { return S.sel.indexOf(n.name) >= 0; }
+	function visibleNodes() { return S.all.filter(function(n) { return !isHidden(n); }); }
+	function saveHiddenPicker() {
+		var items = S.all.map(function(n) { return { name: n.name, foot: String(n.scheme || 'link').toLowerCase(), hidden: isHidden(n) }; });
+		hidePick.update(items, { hideNames: S.hidden });
 	}
-	function toggleHidden(name) {
-		var i = S.hidden.indexOf(name);
-		if (i >= 0) S.hidden.splice(i, 1); else S.hidden.push(name);
-		hiddenSave().then(paintNodes);
-	}
+
 	function parseMetrics(r) {
 		var raw = r && r.raw, obj = null, list, map = {};
 		try { obj = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { obj = null; }
@@ -79399,47 +79404,58 @@ function mainCard(st, draw) {
 		paintState(); nodeBox.innerHTML = ''; nodeTools.innerHTML = '';
 		probeBox.textContent = S.probeText || ''; probeBox.style.display = S.probeText ? '' : 'none';
 		if (!S.all.length) {
-			var t0 = S.loaded ? (S.err ? 'Список не получен: ' + S.err : 'В подписке нет серверов') : 'Список ещё не загружен — нажмите «Загрузить список».';
-			nodeBox.appendChild(E('div', { 'class': 'zm-hint' }, t0)); return;
+			var t0 = S.loaded ? (S.err ? 'Список не получен: ' + S.err : 'В подписке нет серверов') : 'Список ещё не загружен — нажмите «Загрузить список». ';
+			nodeBox.appendChild(E('div', { 'class': 'zm-hint' }, t0));
+			nodeTools.appendChild(btn('Загрузить список', 'cbi-button-action', function() { loadNodes(true); }));
+			saveHiddenPicker();
+			return;
 		}
-		var visible = S.all.filter(function(n) { return S.showHidden || S.hidden.indexOf(n.name) < 0; });
-		if (!visible.length) nodeBox.appendChild(E('div', { 'class': 'zm-hint' }, 'Все серверы скрыты. Нажмите «Показать скрытые», чтобы вернуть их в список.'));
+		var visible = visibleNodes();
+		if (S.sortPing) visible = visible.slice().sort(function(a, b) { var x = metricFor(a), y = metricFor(b), ax = x.alive === true && Number(x.delay) > 0 ? Number(x.delay) : 1e9, by = y.alive === true && Number(y.delay) > 0 ? Number(y.delay) : 1e9; return ax - by; });
+		if (!visible.length) nodeBox.appendChild(E('div', { 'class': 'zm-hint' }, 'Все серверы скрыты. Верните хотя бы один сервер в списке.'));
 		visible.forEach(function(n) {
-			var on = S.sel.indexOf(n.name) >= 0, m = metricFor(n), hidden = S.hidden.indexOf(n.name) >= 0;
-			var status = m.alive === true ? 'pl-online' : (m.alive === false ? 'pl-offline' : 'pl-unknown');
-			var tile = E('div', { 'class': 'pl-node-card' + (on ? ' pl-node-selected' : '') + (hidden ? ' pl-node-hidden' : ''), 'title': n.reason || n.address || n.name,
+			var on = isSelected(n), m = metricFor(n), delay = Number(m.delay || 0), right;
+			if (m.alive === true) right = E('span', { 'class': 'zm-lat ' + (delay > 0 && delay < 300 ? 'zm-lat-good' : delay > 0 && delay < 800 ? 'zm-lat-mid' : delay > 0 ? 'zm-lat-bad' : 'zm-lat-none'), 'title': 'Данные штатного мониторинга Podkop' }, delay > 0 ? Math.round(delay) + ' мс' : 'доступен');
+			else if (m.alive === false) right = E('span', { 'class': 'zm-lat zm-lat-bad', 'title': m.text || 'Проверка Podkop не прошла' }, 'нет ответа');
+			else right = E('span', { 'class': 'zm-lat zm-lat-none', 'title': 'Podkop ещё не передал результат проверки' }, '—');
+			var foot = String(n.scheme || 'link').toLowerCase();
+			if (n.reason) foot += ' · не поддерживается';
+			var tile = E('div', { 'class': 'zm-node' + (on ? ' zm-active' : '') + (m.alive === false ? ' zm-node-dead' : ''), 'title': [n.address || '', n.reason || ''].filter(Boolean).join('\n'), 'role': 'button', 'tabindex': '0', 'aria-pressed': on ? 'true' : 'false',
 				'click': function() {
+					if (S.hideMode) return;
 					var i = S.sel.indexOf(n.name);
-					if (i >= 0) S.sel.splice(i, 1); else S.sel.push(n.name);
+					if (i >= 0) {
+						if (S.sel.length <= 1) { zm.toast('Нельзя снять выбор с последнего сервера', 'warning'); return; }
+						S.sel.splice(i, 1);
+					} else S.sel.push(n.name);
 					paintNodes(); paintMode();
-				} }, [
-				E('div', { 'class': 'pl-node-top' }, [
-					E('div', { 'class': 'pl-node-proto' }, (n.scheme || 'link').toUpperCase().slice(0, 5)),
-					E('div', { 'class': 'pl-node-title' }, n.name),
-					E('button', { 'class': 'pl-node-hide', 'title': hidden ? 'Показать сервер' : 'Скрыть сервер', 'click': function(ev) { if (ev) ev.stopPropagation(); toggleHidden(n.name); } }, hidden ? 'Показать' : 'Скрыть')
-				]),
-				E('div', { 'class': 'pl-node-address' }, n.address || (n.reason ? 'Не поддерживается: ' + n.reason : 'Адрес не указан')),
-				E('div', { 'class': 'pl-node-bottom' }, [
-					E('span', { 'class': 'pl-node-health ' + status }, [ E('i'), m.text ]),
-					E('span', { 'class': 'pl-node-state' }, on ? 'В группе' : 'Не выбран')
-				])
+				},
+				'keydown': function(ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); tile.click(); } }
+			}, [
+				E('div', { 'class': 'zm-node-name' }, [ String(n.name || '(без названия)') ]),
+				E('div', { 'class': 'zm-node-foot' }, [ E('span', {}, [ foot ]), right ])
 			]);
 			nodeBox.appendChild(tile);
 		});
-		nodeTools.appendChild(btn('Загрузить список', 'cbi-button-action', function() { loadNodes(true); }));
+		nodeTools.appendChild(btn('Загрузить список', 'cbi-button', function() { loadNodes(true); }));
 		nodeTools.appendChild(btn('Все серверы', 'cbi-button', selAll));
 		nodeTools.appendChild(btn('Только поддерживаемые', 'cbi-button', selBest));
+		nodeTools.appendChild(btn(S.sortPing ? 'Порядок подписки' : 'Сортировать по задержке', 'cbi-button', function() { S.sortPing = !S.sortPing; paintNodes(); }));
 		nodeTools.appendChild(btn('Группа AUTO', 'cbi-button-positive', function() {
-			S.mode = 'fastest'; S.sel = S.all.filter(function(n) { return !n.reason; }).map(function(n) { return n.name; });
-			if (!S.sel.length) S.sel = S.all.map(function(n) { return n.name; });
+			var usable = visibleNodes().filter(function(n) { return !n.reason; });
+			if (!usable.length) { zm.toast('Нет поддерживаемых серверов для автоматической группы', 'warning'); return; }
+			S.mode = 'fastest'; S.sel = usable.map(function(n) { return n.name; });
 			paintNodes(); paintMode();
-			zm.toast('Группа AUTO подготовлена. Нажмите «Применить» для сохранения.', 'ok');
+			zm.toast('Группа AUTO подготовлена. Нажмите «Применить».', 'ok');
 		}));
-		nodeTools.appendChild(btn(S.showHidden ? 'Скрыть скрытые' : 'Показать скрытые (' + S.hidden.length + ')', 'cbi-button', function() { S.showHidden = !S.showHidden; paintNodes(); }));
+		var hideBtn = hidePick.startButton();
+		if (hideBtn) nodeTools.appendChild(hideBtn);
 		nodeTools.appendChild(btn('Обновить показатели', 'cbi-button', function() { refreshMetrics(false); }));
-		nodeTools.appendChild(btn(S.probeRunning ? 'Проверка выполняется…' : 'Проверить серверы группы', 'cbi-button-action', startProbe, !!S.probeRunning));
+		nodeTools.appendChild(btn(S.probeRunning ? 'Проверка выполняется…' : 'Проверить серверы', 'cbi-button-action', startProbe, !!S.probeRunning));
 		if (S.probeInfo) nodeTools.appendChild(E('span', { 'class': 'zm-hint' }, S.probeInfo));
+		saveHiddenPicker();
 	}
+
 	function paintMode() {
 		modeBox.innerHTML = '';
 		MODES.forEach(function(m) {
@@ -79448,9 +79464,8 @@ function mainCard(st, draw) {
 		});
 		srvInfo.innerHTML = '';
 		srvInfo.appendChild(E('span', {}, modeOf(S.mode).h));
-		if (S.sel.length) srvInfo.appendChild(E('span', {}, ' Выбрано: ' + S.sel.length + ' из ' + S.all.length + '.'));
-		else srvInfo.appendChild(E('span', {}, ' Сервера не отмечены — используются все серверы источника.'));
-		if (S.hidden.length) srvInfo.appendChild(E('span', {}, ' Скрыто в интерфейсе: ' + S.hidden.length + '. Скрытие не меняет состав группы.'));
+		srvInfo.appendChild(E('span', {}, ' Выбрано: ' + S.sel.length + ' из ' + visibleNodes().length + '.'));
+		if (S.hidden.length) srvInfo.appendChild(E('span', {}, ' Исключено из списка и выбора: ' + S.hidden.length + '.'));
 	}
 
 	function loadNodes(fresh, jobId, bt, tries) {
@@ -79462,24 +79477,24 @@ function mainCard(st, draw) {
 			bt.close(); S.loaded = true;
 			if (r.error) { S.err = r.error; zm.toast(r.error, 'error'); paintNodes(); return; }
 			S.err = r.warning || ''; S.all = r.servers || [];
-			var keep = S.sel.filter(function(n) { return S.all.some(function(x) { return x.name === n; }); });
-			if (keep.length) S.sel = keep;
+			var keep = S.sel.filter(function(n) { return S.all.some(function(x) { return x.name === n; }) && S.hidden.indexOf(n) < 0; });
+			S.sel = keep.length ? keep : visibleNodes().map(function(n) { return n.name; });
 			paintNodes(); paintMode(); refreshMetrics(true);
 			zm.toast('Серверов в подписке: ' + S.all.length, 'ok');
 			if (fresh) setTimeout(refreshGet, 1500);
 		}, function() { bt.close(); S.err = 'роутер не ответил'; zm.toast('Роутер не ответил', 'error'); paintNodes(); });
 	}
 
-	function selAll() { S.sel = S.all.map(function(n) { return n.name; }); paintNodes(); paintMode(); }
-	function selNone() { S.sel = []; paintNodes(); paintMode(); }
-	function selBest() { S.sel = S.all.filter(function(n) { return !n.reason; }).map(function(n) { return n.name; }); paintNodes(); paintMode(); }
+	function selAll() { S.sel = visibleNodes().map(function(n) { return n.name; }); paintNodes(); paintMode(); }
+	function selBest() { S.sel = visibleNodes().filter(function(n) { return !n.reason; }).map(function(n) { return n.name; }); if (!S.sel.length) { zm.toast('Нет поддерживаемых серверов', 'warning'); return; } paintNodes(); paintMode(); }
 
 	srvPane.appendChild(card('Серверы подписки', [
 		nodeTools,
 		subState,
 		nodeBox,
+		hidePick,
 		probeBox,
-		hint('Задержка и доступность берутся из штатного Clash API и проверок Podkop. Кнопка проверки тестирует серверы, которые сейчас включены в конфигурацию. Чтобы проверить всю подписку, выберите «Группа AUTO», нажмите «Применить» и затем запустите проверку. Если сервер ещё не проверялся, отображается «ожидает проверки» — это не означает, что он не работает. Скрытие влияет только на отображение карточки.')
+		hint('Список оформлен теми же карточками, что и Steer/Forkozz. Зелёная карточка — сервер включён в группу. Задержка и доступность показываются только при наличии фактических данных Podkop; знак «—» означает, что сервер ещё не проверялся.')
 	]));
 	srvPane.appendChild(card('Режим выбора', [ modeBox, srvInfo ]));
 
