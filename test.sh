@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.138
+# Version: 5.139
 ZM_VERSION_EOF
 set -e
 
@@ -71041,6 +71041,8 @@ var CREDITS = [
 	{ g: 'vpn', product: 'NetShift / Forkozz', author: 'yandexru45', url: 'https://github.com/yandexru45/netshift' },
 	{ g: 'vpn', product: 'sing-box', author: 'SagerNet', url: 'https://github.com/SagerNet/sing-box' },
 	{ g: 'vpn', product: 'sing-box-extended-lite', author: 'yandexru45', url: 'https://github.com/yandexru45/sing-box-extended-lite' },
+	{ g: 'vpn', product: 'podkop-experimental (GPL-2.0)', author: 'podkop-net', url: 'https://github.com/podkop-net/podkop-experimental' },
+	{ g: 'vpn', product: 'podkop-engine (GPL-3.0)', author: 'podkop-net', url: 'https://github.com/podkop-net/podkop-engine' },
 	{ g: 'vpn', product: 'Mixomo, GeoHideDNS', author: 'Internet-Helper', url: 'https://github.com/Internet-Helper' },
 	{ g: 'vpn', product: 'mihomo, metacubexd, meta-rules-dat', author: 'MetaCubeX', url: 'https://github.com/MetaCubeX' },
 	{ g: 'vpn', product: 'zashboard', author: 'Zephyruso', url: 'https://github.com/Zephyruso/zashboard' },
@@ -79070,6 +79072,28 @@ function modeOf(id) { for (var i = 0; i < MODES.length; i++) if (MODES[i].id ===
 function normMode(id) { return (id && modeOf(id).id === id) ? id : MODES[0].id; }
 function shortVer(v) { return String(v || '').replace(/^v/, ''); }
 
+// склонение числительных: plural(2, 'сервер', 'сервера', 'серверов') → 'сервера'
+function plural(n, one, few, many) {
+	n = Math.abs(Number(n) || 0) % 100;
+	var d = n % 10;
+	if (n > 10 && n < 20) return many;
+	if (d > 1 && d < 5) return few;
+	if (d === 1) return one;
+	return many;
+}
+
+// текст тоста после действия: техническое имя действия наружу не показываем
+var ACT_DONE = {
+	start: 'Запущено',
+	stop: 'Остановлено',
+	restart: 'Перезапущено',
+	enable: 'Автозапуск включён',
+	disable: 'Автозапуск выключен',
+	update_lists: 'Списки обновлены',
+	sub_update: 'Подписка обновляется'
+};
+function actDone(a) { return ACT_DONE[a] || 'Готово'; }
+
 function linkParts(link) {
 	var m = /^([a-z0-9+.-]+):\/\/([^#]*)/i.exec(String(link || ''));
 	if (!m) return {};
@@ -79134,6 +79158,10 @@ var BLOCKERS = {
 	forkozz: 'Стоит Forkozz — он сам направляет сервисы в туннель. Чтобы поставить PodkopLite, удалите Forkozz на вкладке Forkozz.',
 	doh: 'Стоит DNS over HTTPS — он тоже перехватывает DNS. Чтобы поставить PodkopLite, удалите DoH на вкладке DNS over HTTPS.'
 };
+// как снять обычный podkop в этой системе: apk на 25+, opkg на 24 и старше
+function classicRemoveCmd(st) {
+	return (st && (st.fmt === 'apk' || st.pm === 'apk')) ? 'apk del podkop luci-app-podkop' : 'opkg remove podkop luci-app-podkop';
+}
 function blockerText(st) {
 	if (!st || !st.blocker) return '';
 	return st.blocker_text || BLOCKERS[st.blocker] || String(st.blocker);
@@ -79170,7 +79198,7 @@ function headAct(a, draw) {
 	callAction(JSON.stringify({ action: a })).then(function(r) {
 		bt.close();
 		if (r.error) { zm.toast(r.error, 'error'); return; }
-		zm.toast('Готово: ' + a, 'ok');
+		zm.toast(actDone(a), 'ok');
 		setTimeout(function() { callStatus().then(function(s) { draw(s || {}); }); }, 900);
 	}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
 }
@@ -79187,7 +79215,7 @@ function headCard(st, draw) {
 		row('Архитектура', String(st.arch || '—'))
 	];
 	if (st.installed && st.latest && shortVer(st.latest) !== shortVer(st.version))
-		rows.push(row('Обновление', E('span', { 'class': 'zm-badge zm-warn' }, [ E('span', { 'class': 'zm-dot' }), 'есть ' + shortVer(st.latest) ])));
+		rows.push(row('Обновление', E('span', { 'class': 'zm-badge zm-warn' }, [ E('span', { 'class': 'zm-dot' }), 'доступна ' + shortVer(st.latest) ])));
 	if (st.classic) rows.push(conflictBanner('Стоит обычный podkop (itdoginfo) — он конфликтует с podkop-experimental. Снимите его.'));
 	var bt = blockerText(st);
 	if (bt) rows.push(conflictBanner(bt));
@@ -79248,7 +79276,7 @@ function installCard(st, draw) {
 	var bt = blockerText(st);
 	if (bt) {
 		var blk = [ hint('Управление podkop-experimental (podkop-exp) прямо с панели: установка с GitHub под вашу архитектуру, подписка, выбор серверов и сервисов.') ];
-		if (st.classic) blk.push(conflictBanner('Сначала снимите обычный podkop: opkg remove podkop luci-app-podkop'));
+		if (st.classic) blk.push(conflictBanner('Сначала снимите обычный podkop: ' + classicRemoveCmd(st)));
 		blk.push(conflictBanner(bt));
 		return card('PodkopLite', blk);
 	}
@@ -79264,13 +79292,13 @@ function installCard(st, draw) {
 		acts,
 		log
 	];
-	if (st.classic) kids.unshift(conflictBanner('Сначала снимите обычный podkop: opkg remove podkop luci-app-podkop'));
+	if (st.classic) kids.unshift(conflictBanner('Сначала снимите обычный podkop: ' + classicRemoveCmd(st)));
 	return card('PodkopLite', kids);
 }
 
 /* --------------------------------------------------------------- основное */
 function mainCard(st, draw) {
-	var TABS = [ { id: 'sub', label: 'Подписка' }, { id: 'srv', label: 'Сервера' }, { id: 'svc', label: 'Сервисы' }, { id: 'ctl', label: 'Настройки' } ];
+	var TABS = [ { id: 'sub', label: 'Подписка' }, { id: 'srv', label: 'Серверы' }, { id: 'svc', label: 'Сервисы' }, { id: 'ctl', label: 'Настройки' } ];
 	var S = { tab: 'sub', url: '', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '', bt: 'off', v6: 'bypass', quic: 0, setLoaded: false };
 	var panes = {}, tabBar = E('div', { 'class': 'zm-actions' }), body = E('div', {});
 
@@ -79338,7 +79366,7 @@ function mainCard(st, draw) {
 			st: S.setLoaded ? '1' : '0', bt: S.bt, v6: S.v6, quic: S.quic ? '1' : '0' })).then(function(r) {
 			if (r.error) { zm.toast(r.error, 'error'); fin(false); return; }
 			if (r.reload && r.reload !== 'ok') zm.toast('podkop вернул ошибку: ' + (r.message || r.reload), 'warn', 8000);
-			else zm.toast(okText || ('Применено: ' + r.count + ' сервер(ов), режим ' + modeOf(S.mode).t.toLowerCase()), 'ok', 5000);
+			else zm.toast(okText || ('Применено: ' + r.count + ' ' + plural(r.count, 'сервер', 'сервера', 'серверов') + ', режим ' + modeOf(S.mode).t.toLowerCase()), 'ok', 5000);
 			pingS.res = {}; pingS.tcp = {}; pingS.why = {}; pingS.skip = 0; pingS.viaOf = {};
 			paintGrid(); paintState();
 			fin(true);
