@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.135
+# Version: 5.138
 ZM_VERSION_EOF
 set -e
 
@@ -6213,13 +6213,14 @@ doh_status() {
 	/etc/init.d/https-dns-proxy running >/dev/null 2>&1 && running=true
 	[ -f "$DOH_STOP" ] && ! _doh_pkg && rm -f "$DOH_STOP"
 	_dn_canary_fix
-	printf '{"name":"%s","installed":%s,"stopped":%s,"current":"%s","running":%s,"force_dns":%s,"force_mode":"%s","resolvers":[%s],"steer_active":%s,"steer_installed":%s,"forkozz":%s,"fk_name":"%s","bootstrap_custom":"%s","luci_boots":[%s],"hosts_extra":%s,"failover":%s,"dnsm":%s,"net":%s,"own":[%s],"zapret_doh":"%s"}\n' \
+	printf '{"name":"%s","installed":%s,"stopped":%s,"current":"%s","running":%s,"force_dns":%s,"force_mode":"%s","resolvers":[%s],"steer_active":%s,"steer_installed":%s,"forkozz":%s,"fk_name":"%s","bootstrap_custom":"%s","luci_boots":[%s],"hosts_extra":%s,"failover":%s,"dnsm":%s,"net":%s,"own":[%s],"zapret_doh":"%s","podkoplite":%s}\n' \
 		"$(c="$(_doh_cur_id)"; [ -n "$c" ] && esc "$(_doh_name "$c")")" "$installed" "$([ -f "$DOH_STOP" ] && echo true || echo false)" "$(esc "$current")" "$running" "$force" "$(_doh_force_mode)" "$list" \
 		"$(_doh_steer_active && echo true || echo false)" \
 		"$(grep -qx 'engine' /etc/zm-steer/owned 2>/dev/null && stl_present && echo true || echo false)" \
 		"$(_fk_installed && echo true || echo false)" "$(_fk_name)" "$(esc "$(cat "$DOH_BOOT_FILE" 2>/dev/null)")" "$(_doh_luci_list | awk -F'\t' '{ printf "%s{\"t\":\"%s\",\"b\":\"%s\"}", (NR > 1 ? "," : ""), $1, $2 }')" "$(_hosts_extra)" "$(_doh_fo_json)" \
 		"$(_dnsm_present && echo true || echo false)" "$(_dn_json)" "$(_doh_own_json)" \
-		"$(if [ ! -x /etc/init.d/zapret ] || [ ! -f "$CONF" ]; then echo none; elif [ -f "$ZO_DOH_FLAG" ]; then echo on; else echo off; fi)"
+		"$(if [ ! -x /etc/init.d/zapret ] || [ ! -f "$CONF" ]; then echo none; elif [ -f "$ZO_DOH_FLAG" ]; then echo on; else echo off; fi)" \
+		"$(_pkg_is_installed podkop-exp && echo true || echo false)"
 }
 
 DOH_BOOT_FILE="/opt/zapret-manager-luci/doh_bootstrap"
@@ -7136,6 +7137,7 @@ do_steer_devs() {
 
 _st_blocker() {
 	local b
+	if _pkg_is_installed podkop-exp; then echo podkoplite; return; fi
 	if _st_splify2 && [ "$(stl_spec_whose)" != zm ]; then echo splify2; return; fi
 	if b="$(stl_busy_by)"; then echo "Ядро steer ведёт $b — Zapret Manager его не трогает."; return; fi
 	if _st_spec_foreign; then echo steer; return; fi
@@ -9436,8 +9438,9 @@ _fk_latest() { _zm_cached netshift _fk_latest_fetch; }
 
 _fk_blocker() {
 	local have
-	have=" $( _pkgs_installed https-dns-proxy podkop podkop-plus luci-app-passwall luci-app-passwall2 nextdns 2>/dev/null | tr '\n' ' ') "
+	have=" $( _pkgs_installed https-dns-proxy podkop podkop-exp podkop-plus luci-app-passwall luci-app-passwall2 nextdns 2>/dev/null | tr '\n' ' ') "
 	_pkg_have "$have" https-dns-proxy && { echo doh; return; }
+	_pkg_have "$have" podkop-exp && { echo podkoplite; return; }
 	{ _pkg_have "$have" podkop || _pkg_have "$have" podkop-plus || [ -x /etc/init.d/podkop ] || [ -x /etc/init.d/podkop-plus ]; } && { echo podkop; return; }
 	[ -n "$(_zm_px_foreign)" ] && { echo foreign; return; }
 	{ _pkg_have "$have" luci-app-passwall || _pkg_have "$have" luci-app-passwall2 || [ -x /etc/init.d/passwall ] || [ -x /etc/init.d/passwall2 ]; } && { echo passwall; return; }
@@ -9450,6 +9453,7 @@ _fk_blocker() {
 _fk_blocker_text() {
 	case "$1" in
 		doh) echo "Стоит DNS over HTTPS — Forkozz шифрует DNS сам. Удалите DoH на его вкладке." ;;
+		podkoplite) echo "Стоит PodkopLite — он тоже перехватывает трафик. Удалите его на вкладке PodkopLite." ;;
 		podkop) echo "Стоит Podkop — он тоже перехватывает трафик. Удалите его." ;;
 		foreign) echo "Стоит $(_zm_px_foreign) — он работает на том же sing-box и тоже перехватывает трафик и DNS. Вместе с Forkozz они сломают друг друга: удалите $(_zm_px_foreign) или не ставьте Forkozz." ;;
 		passwall) echo "Стоит PassWall — он тоже перехватывает трафик. Удалите его." ;;
@@ -54098,6 +54102,15 @@ return view.extend({
 				bar.set(false, false);
 				return;
 			}
+			if (!data.installed && data.podkoplite && !busy) {
+				zm.blockCard(card, 'DNS over HTTPS', INTRO, 'Стоит PodkopLite — он тоже перехватывает DNS. Чтобы поставить DoH, удалите PodkopLite на вкладке PodkopLite.');
+				if (logEl.classList.contains('zm-show')) card.appendChild(logEl);
+				renderForce();
+				renderNet();
+				var nf = pending();
+				bar.set(nf > 0 || busy, busy, nf ? 'Есть несохранённые изменения' : '');
+				return;
+			}
 			if (!data.installed && data.forkozz && !busy) {
 				zm.blockCard(card, 'DNS over HTTPS', INTRO, 'Стоит ' + (data.fk_name || 'Forkozz') + ' — он сам шифрует DNS. Чтобы поставить DoH, удалите ' + (data.fk_name || 'Forkozz') + '.');
 				if (logEl.classList.contains('zm-show')) card.appendChild(logEl);
@@ -56016,7 +56029,8 @@ var BLOCKERS = {
 	splify2: 'Установлен splify2 — туннели и списки настраиваются в нём.',
 	steer: 'Движок Steer уже настроен вручную — Zapret Manager его не перезаписывает.',
 	forkozz: 'Стоит Forkozz — он сам направляет сервисы в туннель. Чтобы поставить Steer, удалите Forkozz.',
-	netshift: 'Стоит NetShift — он сам направляет сервисы в туннель. Чтобы поставить Steer, удалите NetShift.'
+	netshift: 'Стоит NetShift — он сам направляет сервисы в туннель. Чтобы поставить Steer, удалите NetShift.',
+	podkoplite: 'Стоит PodkopLite — он тоже направляет трафик через туннель. Чтобы поставить Steer, удалите PodkopLite на вкладке PodkopLite.'
 };
 
 function badge(cls, text) {
@@ -67701,6 +67715,19 @@ html.zm-theme-dark .zm-mode-row > b { color: rgba(255,255,255,.85); }
 html.zm-theme-dark .zm-mode-row.zm-mode-row-on { color: rgba(255,255,255,.9); background: rgba(63,185,80,.12); border-left-color: #3fb950; }
 html.zm-theme-dark .zm-mode-row.zm-mode-row-on > b { color: #3fb950; }
 .zm-mode-info { font-size: 12px; opacity: .65; margin-top: 8px; line-height: 1.5; }
+/* PodkopLite: закреплённый сервер — крупно и цветом, чтобы сразу было видно, какой сервер сейчас работает */
+.zm-pin-now {
+	display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
+	margin: 0 0 10px; padding: 10px 16px;
+	border-radius: 10px; border: 1px solid rgba(26,127,55,.35); border-left: 5px solid #1a7f37;
+	background: rgba(26,127,55,.10);
+}
+.zm-pin-now-l { font-size: 12.5px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: #1a7f37; white-space: nowrap; }
+.zm-pin-now-v { font-size: 20px; font-weight: 700; line-height: 1.25; color: #0b3d2e; overflow-wrap: anywhere; }
+html.zm-theme-dark .zm-pin-now { border-color: rgba(63,185,80,.45); border-left-color: #3fb950; background: rgba(63,185,80,.12); }
+html.zm-theme-dark .zm-pin-now-l { color: #3fb950; }
+html.zm-theme-dark .zm-pin-now-v { color: #7ee787; }
+@media (max-width: 480px) { .zm-pin-now-v { font-size: 17px; } }
 .zm-node {
 	position: relative; display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
 	min-height: 64px; padding: 10px 12px; border-radius: 10px; cursor: pointer; box-sizing: border-box;
@@ -79101,6 +79128,20 @@ function btn(text, cls, fn, off) {
 }
 function hint(t) { return E('div', { 'class': 'zm-hint' }, t); }
 
+// конфликты с соседними разделами: та же плашка, что и в остальном Zapret Manager
+var BLOCKERS = {
+	steer: 'Стоит Steer — он тоже направляет трафик через туннель. Чтобы поставить PodkopLite, удалите Steer на вкладке Steer.',
+	forkozz: 'Стоит Forkozz — он сам направляет сервисы в туннель. Чтобы поставить PodkopLite, удалите Forkozz на вкладке Forkozz.',
+	doh: 'Стоит DNS over HTTPS — он тоже перехватывает DNS. Чтобы поставить PodkopLite, удалите DoH на вкладке DNS over HTTPS.'
+};
+function blockerText(st) {
+	if (!st || !st.blocker) return '';
+	return st.blocker_text || BLOCKERS[st.blocker] || String(st.blocker);
+}
+function conflictBanner(t) {
+	return E('div', { 'class': 'zm-refresh-banner zm-show zm-block-banner' }, [ E('span', {}, t) ]);
+}
+
 return view.extend({
 	load: function() {
 		zm.injectCss();
@@ -79114,9 +79155,9 @@ return view.extend({
 
 		function draw(s) {
 			wrap.innerHTML = '';
+			if (!s.installed) { wrap.appendChild(installCard(s, draw)); return; }
 			wrap.appendChild(headCard(s, draw));
-			if (!s.installed) wrap.appendChild(installCard(s, draw));
-			else wrap.appendChild(mainCard(s, draw));
+			wrap.appendChild(mainCard(s, draw));
 		}
 		draw(st);
 		return wrap;
@@ -79147,7 +79188,9 @@ function headCard(st, draw) {
 	];
 	if (st.installed && st.latest && shortVer(st.latest) !== shortVer(st.version))
 		rows.push(row('Обновление', E('span', { 'class': 'zm-badge zm-warn' }, [ E('span', { 'class': 'zm-dot' }), 'есть ' + shortVer(st.latest) ])));
-	if (st.classic) rows.push(E('div', { 'class': 'zm-block-banner' }, 'Стоит обычный podkop (itdoginfo) — он конфликтует с podkop-experimental. Снимите его.'));
+	if (st.classic) rows.push(conflictBanner('Стоит обычный podkop (itdoginfo) — он конфликтует с podkop-experimental. Снимите его.'));
+	var bt = blockerText(st);
+	if (bt) rows.push(conflictBanner(bt));
 	if (st.installed) rows.push(E('div', { 'class': 'zm-actions' }, [
 		btn(st.running ? 'Перезапустить' : 'Запустить', 'cbi-button-positive', function() { headAct(st.running ? 'restart' : 'start', draw); }),
 		btn('Остановить', 'cbi-button', function() { headAct('stop', draw); }, !st.running),
@@ -79202,22 +79245,33 @@ function installCard(st, draw) {
 	}
 
 	acts.appendChild(btn('Установить PodkopLite', 'cbi-button-positive', run));
+	var bt = blockerText(st);
+	if (bt) {
+		var blk = [ hint('Управление podkop-experimental (podkop-exp) прямо с панели: установка с GitHub под вашу архитектуру, подписка, выбор серверов и сервисов.') ];
+		if (st.classic) blk.push(conflictBanner('Сначала снимите обычный podkop: opkg remove podkop luci-app-podkop'));
+		blk.push(conflictBanner(bt));
+		return card('PodkopLite', blk);
+	}
 	var kids = [
-		row('OpenWrt', String(st.os || '—')),
+		row('Состояние', zm.badge(false, '', 'не установлен')),
+		row('Автозапуск', '—'),
+		row('Podkop', 'не установлен'),
+		row('Пакеты', st.fmt === 'apk' ? 'apk — OpenWrt 25 и новее' : 'opkg — OpenWrt 24 и старше'),
 		row('Архитектура', String(st.arch || '—')),
-		row('Пакеты', st.fmt === 'apk' ? 'apk' : 'opkg'),
+		row('OpenWrt', String(st.os || '—')),
+		hint('Управление podkop-experimental (podkop-exp) прямо с панели: установка с GitHub под вашу архитектуру, подписка, выбор серверов и сервисов.'),
 		hint('Пакет берётся из релизов podkop-net/podkop-experimental: для apk — podkop-exp-<версия>-r1-<архитектура>.apk, для opkg — .ipk. Вместе с ним ставятся luci-app-podkop-exp и русский перевод.'),
 		acts,
 		log
 	];
-	if (st.classic) kids.unshift(E('div', { 'class': 'zm-block-banner' }, 'Сначала снимите обычный podkop: opkg remove podkop luci-app-podkop'));
-	return card('Установка', kids);
+	if (st.classic) kids.unshift(conflictBanner('Сначала снимите обычный podkop: opkg remove podkop luci-app-podkop'));
+	return card('PodkopLite', kids);
 }
 
 /* --------------------------------------------------------------- основное */
 function mainCard(st, draw) {
 	var TABS = [ { id: 'sub', label: 'Подписка' }, { id: 'srv', label: 'Сервера' }, { id: 'svc', label: 'Сервисы' }, { id: 'ctl', label: 'Настройки' } ];
-	var S = { tab: 'sub', url: '', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '', bt: 'off', v6: 'bypass', quic: 0, setLoaded: false, awg: '', awgIfs: [], awgLoaded: false };
+	var S = { tab: 'sub', url: '', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '', bt: 'off', v6: 'bypass', quic: 0, setLoaded: false };
 	var panes = {}, tabBar = E('div', { 'class': 'zm-actions' }), body = E('div', {});
 
 	// порядок серверов — как в подписке: от него зависит, какой сервер первый
@@ -79258,10 +79312,6 @@ function mainCard(st, draw) {
 				S.quic = g.settings.quic ? 1 : 0; S.setLoaded = true;
 				paintSet();
 			}
-			if (g.awg) {
-				S.awg = g.awg.on || ''; S.awgIfs = g.awg.ifs || []; S.awgLoaded = true;
-				paintAwg();
-			}
 			paintState();
 		}, function() {});
 	}
@@ -79285,8 +79335,7 @@ function mainCard(st, draw) {
 		callSave(JSON.stringify({ url: S.url, label: 'Main', preset: S.preset, mode: S.mode, interval: srvData.interval,
 			enabled: S.enabled ? '1' : '0', svc: S.svcLoaded ? '1' : '0',
 			nodes: nodesForSave(), pin: S.mode === 'manual' ? (S.sel[0] || '') : '', services: S.svc.join(' '),
-			st: S.setLoaded ? '1' : '0', bt: S.bt, v6: S.v6, quic: S.quic ? '1' : '0',
-			awgok: S.awgLoaded ? '1' : '0', awg: S.awg })).then(function(r) {
+			st: S.setLoaded ? '1' : '0', bt: S.bt, v6: S.v6, quic: S.quic ? '1' : '0' })).then(function(r) {
 			if (r.error) { zm.toast(r.error, 'error'); fin(false); return; }
 			if (r.reload && r.reload !== 'ok') zm.toast('podkop вернул ошибку: ' + (r.message || r.reload), 'warn', 8000);
 			else zm.toast(okText || ('Применено: ' + r.count + ' сервер(ов), режим ' + modeOf(S.mode).t.toLowerCase()), 'ok', 5000);
@@ -79330,8 +79379,7 @@ function mainCard(st, draw) {
 		var bt = zm.busyToast('Записываем подписку');
 		callSave(JSON.stringify({ url: S.url, label: 'Main', preset: S.preset, mode: S.mode, enabled: S.enabled ? '1' : '0', load: '1',
 			svc: S.svcLoaded ? '1' : '0', interval: srvData.interval, nodes: nodesForSave(), services: S.svc.join(' '),
-			st: S.setLoaded ? '1' : '0', bt: S.bt, v6: S.v6, quic: S.quic ? '1' : '0',
-			awgok: S.awgLoaded ? '1' : '0', awg: S.awg })).then(function(r) {
+			st: S.setLoaded ? '1' : '0', bt: S.bt, v6: S.v6, quic: S.quic ? '1' : '0' })).then(function(r) {
 			bt.close();
 			if (r.error) { zm.toast(r.error, 'error'); return; }
 			S.saved = true;
@@ -79481,8 +79529,17 @@ function mainCard(st, draw) {
 			cells.map(function(c) {
 				return E('div', {}, [ E('div', { 'class': 'zm-hint', 'style': 'margin:0' }, c[0]), E('div', { 'style': 'font-weight:600' }, c[1]) ]);
 			})));
-		var sum = modeSummary();
-		if (sum) subCard.appendChild(E('div', { 'class': 'zm-mode-info', 'style': 'margin:0 0 8px' }, sum));
+		// активный сервер — крупной строкой: сразу видно, какой сервер сейчас работает.
+		// «Вручную» — закреплённый, в остальных режимах — тот, что выбрал селектор правила (sing-box: proxies[selector].now)
+		var pin = (S.mode === 'manual' && S.sel.length) ? String(S.sel[0]) : pinnedSel();
+		if (pin) subCard.appendChild(E('div', { 'class': 'zm-pin-now' }, [
+			E('span', { 'class': 'zm-pin-now-l' }, 'Сейчас работает'),
+			E('span', { 'class': 'zm-pin-now-v' }, pin)
+		]));
+		else {
+			var sum = modeSummary();
+			if (sum) subCard.appendChild(E('div', { 'class': 'zm-mode-info', 'style': 'margin:0 0 8px' }, sum));
+		}
 		if (s.error) subCard.appendChild(hint('Последняя попытка: ' + s.error));
 		if (s.busy) subCard.appendChild(hint('Список скачивается…'));
 		subCard.appendChild(E('div', { 'class': 'zm-actions' }, [
@@ -79762,34 +79819,6 @@ function mainCard(st, draw) {
 	srvPane.appendChild(card('Режим', [ modeBox, modeInfo ]));
 	srvPane.appendChild(card('Серверы', [ gridHead, gridBox ]));
 
-	// AWG-интерфейс роутера — ещё один сервер правила (источник типа interface в podkop)
-	var awgBox = E('div', { 'class': 'zm-grid' });
-	var awgNote = E('div', { 'class': 'zm-hint', 'style': 'margin:0' });
-	function paintAwg() {
-		awgBox.innerHTML = ''; awgNote.textContent = '';
-		if (!S.awgLoaded) return;
-		if (!S.awgIfs.length) {
-			awgNote.textContent = 'На роутере нет интерфейсов AmneziaWG. Создайте туннель в разделе «Сеть → Интерфейсы» (протокол AmneziaWG) — он появится здесь.';
-			return;
-		}
-		var items = [ [ '', 'Не использовать' ] ];
-		S.awgIfs.forEach(function(f) { items.push([ f.name, f.name + (f.up ? '' : ' — выключен') ]); });
-		items.forEach(function(it) {
-			var on = it[0] === S.awg;
-			awgBox.appendChild(E('div', { 'class': 'zm-tile' + (on ? ' zm-active' : ''), 'style': 'flex:1 1 120px', 'click': function() {
-				if (on) return;
-				S.awg = it[0];
-				paintAwg();
-				saveAll(S.awg ? ('Сервер AWG: ' + S.awg) : 'Сервер AWG выключен');
-			} }, it[1]));
-		});
-	}
-	srvPane.appendChild(card('AWG-туннель', [
-		hint('Туннель AmneziaWG с роутера работает как ещё один сервер правила: через него идут те же сайты и сервисы. Пока выбран — он в выборе сервера наравне с серверами подписки.'),
-		awgNote, awgBox
-	]));
-
-
 	/* --- сервисы (как в Steer) ----------------------------------------------- */
 	var svcPane = E('div', {});
 	var svcBox = E('div', { 'class': 'zm-svc-grid' });
@@ -79912,9 +79941,9 @@ function mainCard(st, draw) {
 		zm.dialog({
 			title: 'Удалить PodkopLite?',
 			danger: true,
-			okText: 'Удалить пакеты',
+			okText: 'Удалить всё',
 			blocks: [
-				{ type: 'note', kind: 'warn', text: 'Снимутся podkop-exp, luci-app-podkop-exp и русский перевод. Настройки в /etc/config/podkop останутся — их можно вернуть обратно.' }
+				{ type: 'note', kind: 'warn', text: 'Снимутся podkop-exp, luci-app-podkop-exp и русский перевод. Вместе с ними удалятся подписка и настройки в /etc/config/podkop, списки серверов и кэш — после установки подписку нужно будет добавить заново.' }
 			]
 		}).then(function(v) {
 			if (!v) return;
@@ -79944,7 +79973,7 @@ function mainCard(st, draw) {
 		quicBox
 	]));
 	ctlPane.appendChild(card('Удаление', [
-		hint('Убирает пакеты podkop-exp с роутера. Сама страница PodkopLite останется — убрать её можно в «Система → Компоненты панели».'),
+		hint('Убирает podkop-exp с роутера вместе с подпиской и настройками: подписка, выбранные серверы и службы, списки и кэш. Сама страница PodkopLite останется — убрать её можно в «Система → Компоненты панели».'),
 		E('div', { 'class': 'zm-actions' }, [ btn('Удалить PodkopLite', 'cbi-button-negative', removeAll) ])
 	]));
 
@@ -79975,12 +80004,9 @@ function mainCard(st, draw) {
 			S.bt = g.settings.bt || 'off'; S.v6 = g.settings.v6 || 'bypass';
 			S.quic = g.settings.quic ? 1 : 0; S.setLoaded = true;
 		}
-		if (g.awg) {
-			S.awg = g.awg.on || ''; S.awgIfs = g.awg.ifs || []; S.awgLoaded = true;
-		}
 		urlIn.value = S.url;
 		for (var i = 0; i < preSel.options.length; i++) if (preSel.options[i].value === S.preset) preSel.selectedIndex = i;
-		paintMode(); paintState(); paintGrid(); paintInt(); paintSet(); paintAwg();
+		paintMode(); paintState(); paintGrid(); paintInt(); paintSet();
 		return loadSvc();
 	}).then(function() {
 		if (S.url) loadSrv();
@@ -80066,36 +80092,6 @@ inst_ver() {
 	printf '%s' "$v"
 }
 
-# AmneziaWG-интерфейсы роутера: "<имя>\t<поднят 1/0>" — имена netifd, как их берёт source.interface
-_awg_list() {
-	local dump el pr nm up
-	dump=$(ubus -t 5 call network.interface dump 2>/dev/null)
-	case "$dump" in '{'*) ;; *) dump="" ;; esac
-	if [ -n "$dump" ]; then
-		_awg_ubus "$dump"
-		return 0
-	fi
-	uci -q show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.proto='amneziawg'\$/\1/p" | while IFS= read -r nm; do
-		[ -n "$nm" ] && printf '%s\t0\n' "$nm"
-	done
-}
-_awg_ubus() {
-	local el pr nm up
-	_js_arr interface "$1" | while IFS= read -r el; do
-		[ -z "$el" ] && continue
-		pr=$(_js_get proto "$el")
-		[ "$pr" = amneziawg ] || continue
-		nm=$(_js_get interface "$el")
-		[ -n "$nm" ] || continue
-		up=$(_js_get up "$el")
-		[ "$up" = true ] && up=1 || up=0
-		printf '%s\t%s\n' "$nm" "$up"
-	done
-}
-# имя, если такой AmneziaWG-интерфейс есть на роутере
-_awg_has() {
-	_awg_list | awk -F'\t' -v n="$1" '$1 == n { print $1; exit }'
-}
 _first() {
 	[ -f "$CONF" ] || return 0
 	uci -q show podkop 2>/dev/null | sed -n "s/^podkop\.\([^.=]*\)= *$1\$/\1/p" | head -n1
@@ -80103,10 +80099,26 @@ _first() {
 _opt()  { [ -n "$1" ] && uci -q get "podkop.$1.$2" 2>/dev/null; }
 uci_list() { uci -q show "$1" 2>/dev/null | awk -F"'" '{for(i=2;i<=NF;i+=2) if($i!="") print $i}'; }
 is_service() { case " $BUILTIN " in *" $1 "*) return 0 ;; esac; return 1; }
-# первый источник-подписка (не «первый source вообще»: им может стать AWG-интерфейс)
+# первый источник-подписка (не «первый source вообще»)
 _sub_src() {
 	[ -f "$CONF" ] || return 0
 	uci -q show podkop 2>/dev/null | sed -n "s/^podkop\.\([^.]*\)\.type='subscription'\$/\1/p" | head -n1
+}
+
+# конфликтующие компоненты панели: Steer, Forkozz (NetShift), DNS over HTTPS.
+# С ними PodkopLite не уживается: они тоже перехватывают трафик или DNS.
+_pl_conflict() {
+	if command -v steer >/dev/null 2>&1 || [ -s /etc/zm-steer/owned ]; then echo steer; return 0; fi
+	if [ -x /usr/bin/netshift ] && [ -f /usr/lib/netshift/constants.sh ]; then echo forkozz; return 0; fi
+	if pkg_inst https-dns-proxy || [ -x /etc/init.d/https-dns-proxy ]; then echo doh; return 0; fi
+	echo ""
+}
+_pl_conflict_text() {
+	case "$1" in
+		steer)   echo "Стоит Steer — он тоже направляет трафик через туннель. Чтобы поставить PodkopLite, удалите Steer на вкладке Steer." ;;
+		forkozz) echo "Стоит Forkozz — он сам направляет сервисы в туннель. Чтобы поставить PodkopLite, удалите Forkozz на вкладке Forkozz." ;;
+		doh)     echo "Стоит DNS over HTTPS — он тоже перехватывает DNS. Чтобы поставить PodkopLite, удалите DoH на вкладке DNS over HTTPS." ;;
+	esac
 }
 
 # --- разбор JSON без jsonfilter (busybox awk) -------------------------------------
@@ -80596,7 +80608,7 @@ pl_hide() {
 
 pl_status() {
 	_env
-	local inst=0 run=0 en=0 luci=0 classic=0 sub=0 ver="" job="" latest=""
+	local inst=0 run=0 en=0 luci=0 classic=0 sub=0 ver="" job="" latest="" blk="" btxt=""
 	pkg_inst podkop-exp && inst=1
 	pkg_inst luci-app-podkop-exp && luci=1
 	pkg_inst podkop && classic=1
@@ -80606,9 +80618,12 @@ pl_status() {
 	[ -n "$(_sub_src)" ] && sub=1
 	job=$(cat "$JOB" 2>/dev/null)
 	latest=$(latest_ver)
-	printf '{"installed":%s,"version":%s,"latest":%s,"running":%s,"enabled":%s,"luci":%s,"classic":%s,"sub":%s,"job":"%s","fmt":"%s","arch":%s,"os":%s,"pm":"%s"}\n' \
+	blk=$(_pl_conflict)
+	[ -n "$blk" ] && btxt=$(_pl_conflict_text "$blk")
+	printf '{"installed":%s,"version":%s,"latest":%s,"running":%s,"enabled":%s,"luci":%s,"classic":%s,"sub":%s,"job":"%s","fmt":"%s","arch":%s,"os":%s,"pm":"%s","blocker":%s,"blocker_text":%s}\n' \
 		"$(jb $inst)" "$(jstr "${ver#v}")" "$(jstr "${latest#v}")" "$(jb $run)" "$(jb $en)" \
-		"$(jb $luci)" "$(jb $classic)" "$(jb $sub)" "$job" "$FMT" "$(jstr "$ARCH")" "$(jstr "$OSREL")" "$PM"
+		"$(jb $luci)" "$(jb $classic)" "$(jb $sub)" "$job" "$FMT" "$(jstr "$ARCH")" "$(jstr "$OSREL")" "$PM" \
+		"$(jstr "$blk")" "$(jstr "$btxt")"
 }
 
 pl_services() {
@@ -80639,7 +80654,7 @@ pl_services() {
 }
 
 pl_get() {
-	local src sec url label preset mode en rl n svc fb=0 first=1 st run=0 interval bt v6 quic awg_on awg_ifs nm up firstif=1
+	local src sec url label preset mode en rl n svc fb=0 first=1 st run=0 interval bt v6 quic
 	src=$(_sub_src)
 	sec=$(_rule_for "$src"); [ -z "$sec" ] && sec=$(_first section)
 	url=$(_opt "$src" url); label="Main"; preset=$(_opt "$src" user_agent_preset)
@@ -80658,9 +80673,6 @@ pl_get() {
 	bt=$(_opt settings bittorrent); [ -z "$bt" ] && bt=off
 	v6=$(_opt settings ipv6_routing); [ -z "$v6" ] && v6=bypass
 	quic=$(_opt settings disable_quic); [ "$quic" = 1 ] || quic=0
-	awg_on=""
-	[ -n "$(_opt p_awg section)" ] && awg_on=$(_opt pl_awg interface)
-	_awg_list > "$STATE/awg.list" 2>/dev/null
 
 	printf '{"sub":{"name":%s,"url":%s,"label":%s,"preset":%s},"rule":{"name":%s,"label":%s,"enabled":%s},"mode":%s,"state":%s,"nodes":[' \
 		"$(jstr "$src")" "$(jstr "$url")" "$(jstr "$label")" "$(jstr "$preset")" \
@@ -80685,15 +80697,8 @@ pl_get() {
 		[ $first = 0 ] && printf ','
 		printf '%s' "$(jstr "$svc")"; first=0
 	done < "$STATE/s.list"
-	printf '],"running":%s,"interval":%s,"settings":{"bt":%s,"v6":%s,"quic":%s},"awg":{"on":%s,"ifs":[' \
-		"$(jb $run)" "$(jstr "$interval")" "$(jstr "$bt")" "$(jstr "$v6")" "$(jb $quic)" "$(jstr "$awg_on")"
-	while IFS="$(printf '\t')" read -r nm up; do
-		[ -z "$nm" ] && continue
-		[ $firstif = 0 ] && printf ','
-		printf '{"name":%s,"up":%s}' "$(jstr "$nm")" "$(jb "$up")"
-		firstif=0
-	done < "$STATE/awg.list"
-	printf ']}}\n'
+	printf '],"running":%s,"interval":%s,"settings":{"bt":%s,"v6":%s,"quic":%s}}\n' \
+		"$(jb $run)" "$(jstr "$interval")" "$(jstr "$bt")" "$(jstr "$v6")" "$(jb $quic)"
 }
 
 _jget() {
@@ -80786,7 +80791,6 @@ _px_select() { # sec src mode pin
 				if [ "$mode" = manual ]; then
 					[ -n "$pin" ] || return 0
 					tag=$(_js_tagof "$px" "$src" "$pin")
-					[ -z "$tag" ] && tag=$(_js_tagof "$px" "pl_awg" "$pin")
 					[ -n "$tag" ] && { /usr/bin/podkop clash_api set_group_proxy "$sel" "$tag" >/dev/null 2>&1; return 0; }
 				else
 					test=$(_js_get "podkop_tags.rules.$sec.test" "$px")
@@ -80802,7 +80806,7 @@ _px_select() { # sec src mode pin
 
 pl_save() {
 	local data url label preset mode enabled nodes svcs src sec i j n found rl svcok msg out rc want oldurl interval pin
-	local setok bt v6 quic awgok awg awg_on
+	local setok bt v6 quic
 	data=$(_in)
 	url=$(_pget url "$data")
 	# название подписки в PodkopLite всегда Main — поле со страницы убрано
@@ -80819,8 +80823,6 @@ pl_save() {
 	bt=$(_pget bt "$data")
 	v6=$(_pget v6 "$data")
 	quic=$(_pget quic "$data")
-	awgok=$(_pget awgok "$data")
-	awg=$(_pget awg "$data")
 	[ -z "$mode" ] && mode=fastest
 	case "$mode" in fastest|failover|manual|balance) ;; *) mode=fastest ;; esac
 	interval=$(_pget interval "$data")
@@ -80905,24 +80907,9 @@ pl_save() {
 		case "$quic" in 0|1) uci -q set "podkop.settings.disable_quic=$quic" ;; esac
 	fi
 
-	# AmneziaWG-интерфейс как сервер правила: источник типа interface и строка правила
-	if [ "$awgok" = "1" ]; then
-		awg_on=""
-		[ -n "$awg" ] && awg_on=$(_awg_has "$awg")
-		uci -q delete podkop.p_awg
-		if [ -n "$awg_on" ]; then
-			uci -q set podkop.pl_awg=source
-			uci -q set podkop.pl_awg.type=interface
-			uci -q set podkop.pl_awg.interface=$awg_on
-			uci -q delete podkop.pl_awg.label
-			uci -q set podkop.p_awg=member
-			uci -q set "podkop.p_awg.section=$sec"
-			uci -q set podkop.p_awg.role=server
-			uci -q set podkop.p_awg.source=pl_awg
-		else
-			uci -q delete podkop.pl_awg
-		fi
-	fi
+	# AmneziaWG-интерфейс как сервер правила больше не используется: подчищаем то, что могла оставить прежняя версия страницы
+	uci -q delete podkop.p_awg
+	uci -q delete podkop.pl_awg
 
 	uci -q commit podkop || { err "uci не смог сохранить $CONF"; return; }
 
@@ -81004,6 +80991,9 @@ pl_action() {
 pl_install() {
 	_env
 	pkg_inst podkop-exp && { err "PodkopLite уже установлен"; return; }
+	local blk
+	blk=$(_pl_conflict)
+	[ -n "$blk" ] && { err "$(_pl_conflict_text "$blk")"; return; }
 	[ "$(cat "$JOB" 2>/dev/null)" = "running" ] && { err "установка уже идёт"; return; }
 	: > "$LOG"; printf 'running' > "$JOB"
 	if command -v setsid >/dev/null 2>&1; then
@@ -81027,9 +81017,25 @@ pl_remove() {
 			opkg remove --force-depends "$p" >/dev/null 2>&1
 		fi
 	done
+	# подписка и правила podkop — в /etc/config/podkop: это conffile пакета, при снятии он остаётся
+	rm -f "$CONF" "$CONF-opkg" "$CONF.apk-new" "$CONF".pre-* 2>/dev/null
+	# что podkop-exp оставляет в /usr/share/podkop: списки подписок, кэш sing-box, список сообществ, ui
+	rm -rf /usr/share/podkop/subscriptions /usr/share/podkop/ui /usr/share/podkop/ui.new /usr/share/podkop/ui.old /usr/share/podkop/ui.builtin \
+		/usr/share/podkop/community_lists.json /usr/share/podkop/cache.db /usr/share/podkop/guard.last 2>/dev/null
+	rmdir /usr/share/podkop 2>/dev/null
+	# опознаватель роутера (x-hwid подписок), отметки времени, /var и /run
+	rm -f /etc/podkop/hwid 2>/dev/null; rmdir /etc/podkop 2>/dev/null
+	rm -f /etc/podkop-time /var/state/podkop-ntp /var/state/podkop-ntp-synced /var/run/podkop-bittorrent-sets.json /var/run/podkop.lock 2>/dev/null
+	rm -rf /var/run/podkop 2>/dev/null
+	# наше: скрытые серверы (/etc/podkoplite) и состояние страницы (/tmp/podkoplite); кэш номера версии не трогаем
+	rm -rf "$SYS" 2>/dev/null
+	for f in "$STATE"/*; do
+		[ -e "$f" ] || continue
+		case "${f##*/}" in latest|latest.at) ;; *) rm -rf "$f" 2>/dev/null ;; esac
+	done
 	rm -f /tmp/luci-indexcache* 2>/dev/null
 	/etc/init.d/rpcd reload >/dev/null 2>&1
-	printf '{"ok":true,"note":%s}\n' "$(jstr "настройки $CONF оставлены")"
+	printf '{"ok":true,"note":%s}\n' "$(jstr "удалены пакеты, подписка и настройки PodkopLite")"
 }
 
 pl_job() {
@@ -81063,6 +81069,11 @@ do_install() {
 	command -v curl >/dev/null 2>&1 || echo "! curl нет, качаем через wget"
 	if pkg_inst podkop; then
 		echo "✗ Уже стоит обычный podkop (itdoginfo), он конфликтует с podkop-exp"
+		echo "⇒ Снимите его и запустите установку снова"
+		printf 'fail' > "$JOB"; exit 1
+	fi
+	if [ -n "$(_pl_conflict)" ]; then
+		echo "✗ $(_pl_conflict_text "$(_pl_conflict)")"
 		echo "⇒ Снимите его и запустите установку снова"
 		printf 'fail' > "$JOB"; exit 1
 	fi
