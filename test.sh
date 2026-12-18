@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.134
+# Version: 5.135
 ZM_VERSION_EOF
 set -e
 
@@ -67691,14 +67691,14 @@ html.zm-theme-dark .zm-svc { background: #22272e; border-color: rgba(255,255,255
 .zm-nodes.zm-srv-nodes > .zm-node:not(.zm-active) { border-color: rgba(0,0,0,.14); box-shadow: 0 1px 2px rgba(0,0,0,.05); }
 html.zm-theme-dark .zm-nodes.zm-srv-nodes > .zm-node:not(.zm-active) { border-color: rgba(255,255,255,.16); box-shadow: none; }
 /* PodkopLite: под плитками режима — простыми словами, что делает каждый режим; выбранный подсвечен */
-.zm-mode-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr)); gap: 5px 22px; margin-top: 10px; }
-.zm-mode-row { font-size: 12.5px; line-height: 1.45; color: rgba(0,0,0,.66); }
+.zm-mode-legend { display: grid; grid-template-columns: 1fr; gap: 6px; margin-top: 12px; }
+.zm-mode-row { font-size: 12.5px; line-height: 1.45; color: rgba(0,0,0,.66); padding: 6px 10px; border-radius: 8px; border-left: 3px solid transparent; background: rgba(0,0,0,.025); }
 .zm-mode-row > b { font-weight: 700; color: rgba(0,0,0,.82); }
-.zm-mode-row.zm-mode-row-on { color: rgba(0,0,0,.86); }
+.zm-mode-row.zm-mode-row-on { color: rgba(0,0,0,.88); background: rgba(26,127,55,.08); border-left-color: #1a7f37; }
 .zm-mode-row.zm-mode-row-on > b { color: #1a7f37; }
-html.zm-theme-dark .zm-mode-row { color: rgba(255,255,255,.66); }
+html.zm-theme-dark .zm-mode-row { color: rgba(255,255,255,.66); background: rgba(255,255,255,.04); }
 html.zm-theme-dark .zm-mode-row > b { color: rgba(255,255,255,.85); }
-html.zm-theme-dark .zm-mode-row.zm-mode-row-on { color: rgba(255,255,255,.88); }
+html.zm-theme-dark .zm-mode-row.zm-mode-row-on { color: rgba(255,255,255,.9); background: rgba(63,185,80,.12); border-left-color: #3fb950; }
 html.zm-theme-dark .zm-mode-row.zm-mode-row-on > b { color: #3fb950; }
 .zm-mode-info { font-size: 12px; opacity: .65; margin-top: 8px; line-height: 1.5; }
 .zm-node {
@@ -79124,12 +79124,23 @@ return view.extend({
 });
 
 /* ------------------------------------------------------------------ шапка */
+function headAct(a, draw) {
+	var bt = zm.busyToast('Отправляем команду', a);
+	callAction(JSON.stringify({ action: a })).then(function(r) {
+		bt.close();
+		if (r.error) { zm.toast(r.error, 'error'); return; }
+		zm.toast('Готово: ' + a, 'ok');
+		setTimeout(function() { callStatus().then(function(s) { draw(s || {}); }); }, 900);
+	}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
+}
+
 function headCard(st, draw) {
 	var badge = st.installed
 		? zm.badge(!!st.running, st.running ? 'работает' : 'остановлен', st.running ? '' : 'не запущен')
 		: zm.badge(false, '', 'не установлен');
 	var rows = [
 		row('Состояние', badge),
+		row('Автозапуск', st.installed ? (st.enabled ? 'включён' : 'выключен') : '—'),
 		row('Podkop', st.installed ? (shortVer(st.version) || 'установлен') : 'не установлен'),
 		row('Пакеты', st.fmt === 'apk' ? 'apk — OpenWrt 25 и новее' : 'opkg — OpenWrt 24 и старше'),
 		row('Архитектура', String(st.arch || '—'))
@@ -79137,8 +79148,17 @@ function headCard(st, draw) {
 	if (st.installed && st.latest && shortVer(st.latest) !== shortVer(st.version))
 		rows.push(row('Обновление', E('span', { 'class': 'zm-badge zm-warn' }, [ E('span', { 'class': 'zm-dot' }), 'есть ' + shortVer(st.latest) ])));
 	if (st.classic) rows.push(E('div', { 'class': 'zm-block-banner' }, 'Стоит обычный podkop (itdoginfo) — он конфликтует с podkop-experimental. Снимите его.'));
+	if (st.installed) rows.push(E('div', { 'class': 'zm-actions' }, [
+		btn(st.running ? 'Перезапустить' : 'Запустить', 'cbi-button-positive', function() { headAct(st.running ? 'restart' : 'start', draw); }),
+		btn('Остановить', 'cbi-button', function() { headAct('stop', draw); }, !st.running),
+		btn(st.enabled ? 'Убрать из автозапуска' : 'В автозапуск', 'cbi-button', function() { headAct(st.enabled ? 'disable' : 'enable', draw); }),
+		btn('Обновить списки', 'cbi-button', function() { headAct('update_lists', draw); }),
+		btn('Скачать подписку заново', 'cbi-button', function() { headAct('sub_update', draw); })
+	]));
 
-	return card('PodkopLite', rows.concat([ hint('Управление podkop-experimental (podkop-exp) прямо с панели: установка с GitHub под вашу архитектуру, подписка, выбор серверов и сервисов.') ]));
+	var tail = [ hint('Управление podkop-experimental (podkop-exp) прямо с панели: установка с GitHub под вашу архитектуру, подписка, выбор серверов и сервисов.') ];
+	if (st.installed) tail.push(hint('Кнопки работают с init-скриптом podkop. Если меняли настройки в самой панели podkop, здесь достаточно «Перезапустить».'));
+	return card('PodkopLite', rows.concat(tail));
 }
 
 /* ------------------------------------------------------------- установка */
@@ -79196,14 +79216,32 @@ function installCard(st, draw) {
 
 /* --------------------------------------------------------------- основное */
 function mainCard(st, draw) {
-	var TABS = [ { id: 'sub', label: 'Подписка' }, { id: 'srv', label: 'Сервера' }, { id: 'svc', label: 'Сервисы' }, { id: 'ctl', label: 'Управление' } ];
-	var S = { tab: 'sub', url: '', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '' };
+	var TABS = [ { id: 'sub', label: 'Подписка' }, { id: 'srv', label: 'Сервера' }, { id: 'svc', label: 'Сервисы' }, { id: 'ctl', label: 'Настройки' } ];
+	var S = { tab: 'sub', url: '', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '', bt: 'off', v6: 'bypass', quic: 0, setLoaded: false, awg: '', awgIfs: [], awgLoaded: false };
 	var panes = {}, tabBar = E('div', { 'class': 'zm-actions' }), body = E('div', {});
 
 	// порядок серверов — как в подписке: от него зависит, какой сервер первый
 	function orderedSel() {
 		if (!S.all.length) return S.sel.slice();
 		return S.all.filter(function(n) { return S.sel.indexOf(n.name) >= 0; }).map(function(n) { return n.name; });
+	}
+	function tileText(items, cur) {
+		for (var i = 0; i < items.length; i++) if (items[i][0] === cur) return items[i][1];
+		return '';
+	}
+	// плитки-переключатели одного значения (настройки)
+	function fillTiles(box, items, cur, onPick) {
+		box.innerHTML = '';
+		items.forEach(function(it) {
+			var on = it[0] === cur;
+			box.appendChild(E('div', { 'class': 'zm-tile' + (on ? ' zm-active' : ''), 'style': 'flex:1 1 120px', 'click': function() { if (on) return; onPick(it[0]); } }, it[1]));
+		});
+	}
+	// что выбрано и что закреплено — строка в карточке «Подписка»
+	function modeSummary() {
+		if (S.mode === 'manual') return S.sel.length ? ('Закреплён: ' + S.sel[0] + '.') : 'Нажмите на сервер в списке, чтобы закрепить его.';
+		if (S.sel.length) return 'Выбрано: ' + orderedSel().length + ' из ' + visAll().length + ' — режим работает с отмеченными.';
+		return 'Ничего не отмечено — берутся все серверы (' + visAll().length + ').';
 	}
 
 	function refresh() { return callStatus().then(function(s) { draw(s || {}); }); }
@@ -79215,6 +79253,15 @@ function mainCard(st, draw) {
 			S.state = g.state || null;
 			S.svcLoaded = true;
 			if (g.rule) S.enabled = g.rule.enabled ? 1 : 0;
+			if (g.settings) {
+				S.bt = g.settings.bt || 'off'; S.v6 = g.settings.v6 || 'bypass';
+				S.quic = g.settings.quic ? 1 : 0; S.setLoaded = true;
+				paintSet();
+			}
+			if (g.awg) {
+				S.awg = g.awg.on || ''; S.awgIfs = g.awg.ifs || []; S.awgLoaded = true;
+				paintAwg();
+			}
 			paintState();
 		}, function() {});
 	}
@@ -79237,7 +79284,9 @@ function mainCard(st, draw) {
 		}
 		callSave(JSON.stringify({ url: S.url, label: 'Main', preset: S.preset, mode: S.mode, interval: srvData.interval,
 			enabled: S.enabled ? '1' : '0', svc: S.svcLoaded ? '1' : '0',
-			nodes: nodesForSave(), pin: S.mode === 'manual' ? (S.sel[0] || '') : '', services: S.svc.join(' ') })).then(function(r) {
+			nodes: nodesForSave(), pin: S.mode === 'manual' ? (S.sel[0] || '') : '', services: S.svc.join(' '),
+			st: S.setLoaded ? '1' : '0', bt: S.bt, v6: S.v6, quic: S.quic ? '1' : '0',
+			awgok: S.awgLoaded ? '1' : '0', awg: S.awg })).then(function(r) {
 			if (r.error) { zm.toast(r.error, 'error'); fin(false); return; }
 			if (r.reload && r.reload !== 'ok') zm.toast('podkop вернул ошибку: ' + (r.message || r.reload), 'warn', 8000);
 			else zm.toast(okText || ('Применено: ' + r.count + ' сервер(ов), режим ' + modeOf(S.mode).t.toLowerCase()), 'ok', 5000);
@@ -79268,8 +79317,9 @@ function mainCard(st, draw) {
 
 	/* --- подписка ------------------------------------------------------- */
 	var subPane = E('div', {});
-	var urlIn = E('input', { 'class': 'cbi-input-text', 'style': 'width:100%;box-sizing:border-box', 'placeholder': 'https://sub.example.com/…', 'value': S.url,
+	var urlIn = E('input', { 'class': 'cbi-input-text zm-secret-in', 'style': 'width:100%;box-sizing:border-box', 'placeholder': 'https://sub.example.com/…', 'value': S.url,
 		'input': function(ev) { S.url = ev.target.value; } });
+	if (zm.secretIn) zm.secretIn(urlIn);
 	var preSel = E('select', { 'class': 'cbi-input-select', 'change': function(ev) { S.preset = ev.target.value; } },
 		[ [ 'happ', 'Happ' ], [ 'incy', 'INCY' ], [ 'sing-box', 'sing-box' ], [ 'podkop', 'как у podkop' ] ].map(function(o) {
 			return E('option', { 'value': o[0], 'selected': o[0] === S.preset ? '' : null }, o[1]);
@@ -79279,7 +79329,9 @@ function mainCard(st, draw) {
 		if (!S.url) { zm.toast('Вставьте адрес подписки', 'warn'); return; }
 		var bt = zm.busyToast('Записываем подписку');
 		callSave(JSON.stringify({ url: S.url, label: 'Main', preset: S.preset, mode: S.mode, enabled: S.enabled ? '1' : '0', load: '1',
-			svc: S.svcLoaded ? '1' : '0', interval: srvData.interval, nodes: nodesForSave(), services: S.svc.join(' ') })).then(function(r) {
+			svc: S.svcLoaded ? '1' : '0', interval: srvData.interval, nodes: nodesForSave(), services: S.svc.join(' '),
+			st: S.setLoaded ? '1' : '0', bt: S.bt, v6: S.v6, quic: S.quic ? '1' : '0',
+			awgok: S.awgLoaded ? '1' : '0', awg: S.awg })).then(function(r) {
 			bt.close();
 			if (r.error) { zm.toast(r.error, 'error'); return; }
 			S.saved = true;
@@ -79309,7 +79361,7 @@ function mainCard(st, draw) {
 	var srvData = { subs: null, subraw: null, proxies: null, interval: 'auto', running: 0, loaded: false, sec: '' };
 	// состояние проверки задержки и сортировки
 	var pingS = { sort: false, busy: false, done: 0, total: 0, skip: 0, res: {}, tcp: {}, why: {}, viaOf: {} };
-	var INTS = [ [ 'auto', 'Авто (как у провайдера)' ], [ '3h', 'Каждые 3 часа' ], [ '6h', 'Каждые 6 часов' ], [ '12h', 'Каждые 12 часов' ], [ '1d', 'Раз в сутки' ] ];
+	var INTS = [ [ '3h', 'Каждые 3 часа' ], [ '6h', 'Каждые 6 часов' ], [ '12h', 'Каждые 12 часов' ], [ '1d', 'Раз в сутки' ] ];
 
 	function jparse(s) {
 		if (s == null || s === '') return null;
@@ -79429,10 +79481,8 @@ function mainCard(st, draw) {
 			cells.map(function(c) {
 				return E('div', {}, [ E('div', { 'class': 'zm-hint', 'style': 'margin:0' }, c[0]), E('div', { 'style': 'font-weight:600' }, c[1]) ]);
 			})));
-		subCard.appendChild(E('div', { 'style': 'margin-bottom:8px' }, [
-			E('span', { 'class': 'zm-label' }, 'Туннель '),
-			srvData.running ? zm.badge(true, 'работает', '') : zm.badge(false, '', 'остановлен')
-		]));
+		var sum = modeSummary();
+		if (sum) subCard.appendChild(E('div', { 'class': 'zm-mode-info', 'style': 'margin:0 0 8px' }, sum));
 		if (s.error) subCard.appendChild(hint('Последняя попытка: ' + s.error));
 		if (s.busy) subCard.appendChild(hint('Список скачивается…'));
 		subCard.appendChild(E('div', { 'class': 'zm-actions' }, [
@@ -79445,8 +79495,6 @@ function mainCard(st, draw) {
 		]));
 		subCard.appendChild(hint('Быстрые — первыми, неотвечающие — в конце.'));
 		subCard.appendChild(hint('Задержка — это не ICMP-пинг: sing-box меряет URL-тест — время от начала соединения через сервер до ответа на HEAD-запрос по check-URL из настроек podkop (https, /generate_204).'));
-		subCard.appendChild(hint('Серверы в конфигурации podkop (входят в правило): кнопка «Проверить задержку» делает один раунд URL-теста правила (podkop clash_api get_group_latency) — как кнопка проверки в podkop. sing-box берёт URL из списка URL-теста по кругу (при неудаче — следующий); на карточке — медиана последних раундов (столько, сколько URL проверки): по ней группа и выбирает сервер. Раунд длится 12 с, а тестов разом в sing-box всего 4 (probeSlots) — на длинном списке он успевает проверить не всех. Кого раунд не успел, страница спрашивает по одному (get_proxy_latency: один URL, при неудаче второй, до 5 с на URL) — эти замеры идут мимо probeSlots; такой одиночный замер на выбор группы не влияет (у сервера со сглаженной медианой его история не перезаписывается). «Нет ответа» остаётся только у тех, кто не ответил и в раунде, и по одному. Если раунд уже идёт (в ответе {}), так же по одному проверяются все.'));
-		subCard.appendChild(hint('Серверы не из конфигурации podkop: TCP-соединение с адресом сервера с роутера (curl time_connect — только рукопожатие, без TLS/HTTP и не через узел), на карточке «мс TCP». Число без пометки «мс TCP», показанное до проверки, — последний замер из истории sing-box (get_proxies → history), не сейчас.'));
 	}
 
 	function subUpdate() {
@@ -79482,11 +79530,7 @@ function mainCard(st, draw) {
 			]));
 		});
 		modeInfo.appendChild(legend);
-		var info;
-		if (S.mode === 'manual') info = S.sel.length ? ('Закреплён: ' + S.sel[0] + '.') : 'Нажмите на сервер в списке, чтобы закрепить его.';
-		else if (S.sel.length) info = 'Выбрано: ' + orderedSel().length + ' из ' + visAll().length + ' — режим работает с отмеченными.';
-		else info = 'Ничего не отмечено — берутся все серверы (' + visAll().length + ').';
-		modeInfo.appendChild(E('div', { 'class': 'zm-mode-info' }, info));
+		paintState();
 	}
 
 	function latCls(ms) { return ms < 400 ? 'zm-lat-good' : ms < 900 ? 'zm-lat-mid' : 'zm-lat-bad'; }
@@ -79717,10 +79761,32 @@ function mainCard(st, draw) {
 	srvPane.appendChild(card('Подписка', [ subCard ]));
 	srvPane.appendChild(card('Режим', [ modeBox, modeInfo ]));
 	srvPane.appendChild(card('Серверы', [ gridHead, gridBox ]));
-	srvPane.appendChild(card('Обновлять подписку', [
-		hint('Как часто podkop скачивает список серверов заново. «Авто» — как просит провайдер, иначе раз в сутки.'),
-		intBox,
-		E('div', { 'class': 'zm-actions' }, [ btn('Обновить сейчас', 'cbi-button', subUpdate) ])
+
+	// AWG-интерфейс роутера — ещё один сервер правила (источник типа interface в podkop)
+	var awgBox = E('div', { 'class': 'zm-grid' });
+	var awgNote = E('div', { 'class': 'zm-hint', 'style': 'margin:0' });
+	function paintAwg() {
+		awgBox.innerHTML = ''; awgNote.textContent = '';
+		if (!S.awgLoaded) return;
+		if (!S.awgIfs.length) {
+			awgNote.textContent = 'На роутере нет интерфейсов AmneziaWG. Создайте туннель в разделе «Сеть → Интерфейсы» (протокол AmneziaWG) — он появится здесь.';
+			return;
+		}
+		var items = [ [ '', 'Не использовать' ] ];
+		S.awgIfs.forEach(function(f) { items.push([ f.name, f.name + (f.up ? '' : ' — выключен') ]); });
+		items.forEach(function(it) {
+			var on = it[0] === S.awg;
+			awgBox.appendChild(E('div', { 'class': 'zm-tile' + (on ? ' zm-active' : ''), 'style': 'flex:1 1 120px', 'click': function() {
+				if (on) return;
+				S.awg = it[0];
+				paintAwg();
+				saveAll(S.awg ? ('Сервер AWG: ' + S.awg) : 'Сервер AWG выключен');
+			} }, it[1]));
+		});
+	}
+	srvPane.appendChild(card('AWG-туннель', [
+		hint('Туннель AmneziaWG с роутера работает как ещё один сервер правила: через него идут те же сайты и сервисы. Пока выбран — он в выборе сервера наравне с серверами подписки.'),
+		awgNote, awgBox
 	]));
 
 
@@ -79830,15 +79896,16 @@ function mainCard(st, draw) {
 
 	/* --- управление ----------------------------------------------------- */
 	var ctlPane = E('div', {});
-
-	function act(a) {
-		var bt = zm.busyToast('Отправляем команду', a);
-		callAction(JSON.stringify({ action: a })).then(function(r) {
-			bt.close();
-			if (r.error) { zm.toast(r.error, 'error'); return; }
-			zm.toast('Готово: ' + a, 'ok');
-			setTimeout(refresh, 800);
-		}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
+	var btBox = E('div', { 'class': 'zm-grid' });
+	var v6Box = E('div', { 'class': 'zm-grid' });
+	var quicBox = E('div', { 'class': 'zm-grid' });
+	var BT_MODES = [ [ 'off', 'Как обычный трафик' ], [ 'bypass', 'Мимо podkop' ], [ 'block', 'Блокировать' ], [ 'section', 'Через серверы' ] ];
+	var V6_MODES = [ [ 'bypass', 'Мимо podkop' ], [ 'podkop', 'Через podkop' ] ];
+	var QUIC_MODES = [ [ 0, 'Не отключать' ], [ 1, 'Отключить' ] ];
+	function paintSet() {
+		fillTiles(btBox, BT_MODES, S.bt, function(v) { S.bt = v; paintSet(); saveAll('BitTorrent: ' + tileText(BT_MODES, v).toLowerCase()); });
+		fillTiles(v6Box, V6_MODES, S.v6, function(v) { S.v6 = v; paintSet(); saveAll('IPv6: ' + tileText(V6_MODES, v).toLowerCase()); });
+		fillTiles(quicBox, QUIC_MODES, S.quic, function(v) { S.quic = v; paintSet(); saveAll('QUIC: ' + tileText(QUIC_MODES, v).toLowerCase()); });
 	}
 
 	function removeAll() {
@@ -79860,18 +79927,21 @@ function mainCard(st, draw) {
 		});
 	}
 
-	ctlPane.appendChild(card('Сервис podkop', [
-		row('Состояние', zm.badge(!!st.running, 'работает', 'остановлен')),
-		row('Автозапуск', st.enabled ? 'включён' : 'выключен'),
-		row('Версия', shortVer(st.version) || '—'),
-		E('div', { 'class': 'zm-actions' }, [
-			btn(st.running ? 'Перезапустить' : 'Запустить', 'cbi-button-positive', function() { act(st.running ? 'restart' : 'start'); }),
-			btn('Остановить', 'cbi-button', function() { act('stop'); }, !st.running),
-			btn(st.enabled ? 'Убрать из автозапуска' : 'В автозапуск', 'cbi-button', function() { act(st.enabled ? 'disable' : 'enable'); }),
-			btn('Обновить списки', 'cbi-button', function() { act('update_lists'); }),
-			btn('Скачать подписку заново', 'cbi-button', function() { act('sub_update'); })
-		]),
-		hint('Кнопки работают с init-скриптом podkop. Если меняли настройки в самой панели podkop, здесь достаточно «Перезапустить».')
+	ctlPane.appendChild(card('Обновлять подписку', [
+		hint('Как часто podkop скачивает список серверов заново.'),
+		intBox
+	]));
+	ctlPane.appendChild(card('BitTorrent (P2P)', [
+		hint('Что делать с торрент-трафиком. «Мимо podkop» — торренты идут напрямую, не через ваши серверы. «Блокировать» — торрент-трафик отбрасывается. «Через серверы» — через серверы вашего правила.'),
+		btBox
+	]));
+	ctlPane.appendChild(card('IPv6', [
+		hint('«Через podkop» — IPv6-трафик к адресам из списков идёт по правилам, как IPv4; серверы правила должны поддерживать IPv6. «Мимо podkop» — IPv6 работает как без podkop.'),
+		v6Box
+	]));
+	ctlPane.appendChild(card('QUIC', [
+		hint('Отключает QUIC (HTTP/3) для сайтов из списков — помогает, если видео или сайты тормозят или не открываются.'),
+		quicBox
 	]));
 	ctlPane.appendChild(card('Удаление', [
 		hint('Убирает пакеты podkop-exp с роутера. Сама страница PodkopLite останется — убрать её можно в «Система → Компоненты панели».'),
@@ -79901,9 +79971,16 @@ function mainCard(st, draw) {
 		S.sel = (g.nodes || []).slice();
 		if (S.mode === 'manual' && !srvData.loaded) S.sel = [];
 		S.svc = (g.services || []).slice();
+		if (g.settings) {
+			S.bt = g.settings.bt || 'off'; S.v6 = g.settings.v6 || 'bypass';
+			S.quic = g.settings.quic ? 1 : 0; S.setLoaded = true;
+		}
+		if (g.awg) {
+			S.awg = g.awg.on || ''; S.awgIfs = g.awg.ifs || []; S.awgLoaded = true;
+		}
 		urlIn.value = S.url;
 		for (var i = 0; i < preSel.options.length; i++) if (preSel.options[i].value === S.preset) preSel.selectedIndex = i;
-		paintMode(); paintState(); paintGrid(); paintInt();
+		paintMode(); paintState(); paintGrid(); paintInt(); paintSet(); paintAwg();
 		return loadSvc();
 	}).then(function() {
 		if (S.url) loadSrv();
@@ -79989,6 +80066,36 @@ inst_ver() {
 	printf '%s' "$v"
 }
 
+# AmneziaWG-интерфейсы роутера: "<имя>\t<поднят 1/0>" — имена netifd, как их берёт source.interface
+_awg_list() {
+	local dump el pr nm up
+	dump=$(ubus -t 5 call network.interface dump 2>/dev/null)
+	case "$dump" in '{'*) ;; *) dump="" ;; esac
+	if [ -n "$dump" ]; then
+		_awg_ubus "$dump"
+		return 0
+	fi
+	uci -q show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.proto='amneziawg'\$/\1/p" | while IFS= read -r nm; do
+		[ -n "$nm" ] && printf '%s\t0\n' "$nm"
+	done
+}
+_awg_ubus() {
+	local el pr nm up
+	_js_arr interface "$1" | while IFS= read -r el; do
+		[ -z "$el" ] && continue
+		pr=$(_js_get proto "$el")
+		[ "$pr" = amneziawg ] || continue
+		nm=$(_js_get interface "$el")
+		[ -n "$nm" ] || continue
+		up=$(_js_get up "$el")
+		[ "$up" = true ] && up=1 || up=0
+		printf '%s\t%s\n' "$nm" "$up"
+	done
+}
+# имя, если такой AmneziaWG-интерфейс есть на роутере
+_awg_has() {
+	_awg_list | awk -F'\t' -v n="$1" '$1 == n { print $1; exit }'
+}
 _first() {
 	[ -f "$CONF" ] || return 0
 	uci -q show podkop 2>/dev/null | sed -n "s/^podkop\.\([^.=]*\)= *$1\$/\1/p" | head -n1
@@ -79996,6 +80103,11 @@ _first() {
 _opt()  { [ -n "$1" ] && uci -q get "podkop.$1.$2" 2>/dev/null; }
 uci_list() { uci -q show "$1" 2>/dev/null | awk -F"'" '{for(i=2;i<=NF;i+=2) if($i!="") print $i}'; }
 is_service() { case " $BUILTIN " in *" $1 "*) return 0 ;; esac; return 1; }
+# первый источник-подписка (не «первый source вообще»: им может стать AWG-интерфейс)
+_sub_src() {
+	[ -f "$CONF" ] || return 0
+	uci -q show podkop 2>/dev/null | sed -n "s/^podkop\.\([^.]*\)\.type='subscription'\$/\1/p" | head -n1
+}
 
 # --- разбор JSON без jsonfilter (busybox awk) -------------------------------------
 _awklib() {
@@ -80336,7 +80448,7 @@ _hidden_arr() {
 pl_srv() {
 	_env
 	local src sec subraw="" subs="" run=0 interval
-	src=$(_first source)
+	src=$(_sub_src)
 	sec=$(_rule_for "$src"); [ -z "$sec" ] && sec=$(_first section)
 	interval=$(_opt "$src" update_interval); [ -z "$interval" ] && interval=auto
 	[ -n "$src" ] && [ -s "/usr/share/podkop/subscriptions/$src.json" ] && subraw=$(cat "/usr/share/podkop/subscriptions/$src.json" 2>/dev/null)
@@ -80491,7 +80603,7 @@ pl_status() {
 	[ "$inst" = 1 ] && ver=$(inst_ver)
 	pgrep -f '/usr/bin/podkop daemon' >/dev/null 2>&1 && run=1
 	ls /etc/rc.d/S*podkop >/dev/null 2>&1 && en=1
-	[ -n "$(_first source)" ] && sub=1
+	[ -n "$(_sub_src)" ] && sub=1
 	job=$(cat "$JOB" 2>/dev/null)
 	latest=$(latest_ver)
 	printf '{"installed":%s,"version":%s,"latest":%s,"running":%s,"enabled":%s,"luci":%s,"classic":%s,"sub":%s,"job":"%s","fmt":"%s","arch":%s,"os":%s,"pm":"%s"}\n' \
@@ -80527,8 +80639,8 @@ pl_services() {
 }
 
 pl_get() {
-	local src sec url label preset mode en rl n svc fb=0 first=1 st run=0 interval
-	src=$(_first source)
+	local src sec url label preset mode en rl n svc fb=0 first=1 st run=0 interval bt v6 quic awg_on awg_ifs nm up firstif=1
+	src=$(_sub_src)
 	sec=$(_rule_for "$src"); [ -z "$sec" ] && sec=$(_first section)
 	url=$(_opt "$src" url); label="Main"; preset=$(_opt "$src" user_agent_preset)
 	interval=$(_opt "$src" update_interval); [ -z "$interval" ] && interval=auto
@@ -80542,6 +80654,13 @@ pl_get() {
 	pgrep -f '/usr/bin/podkop daemon' >/dev/null 2>&1 && run=1
 
 	st=$(_sub_state "$src"); [ -z "$st" ] && st='null'
+
+	bt=$(_opt settings bittorrent); [ -z "$bt" ] && bt=off
+	v6=$(_opt settings ipv6_routing); [ -z "$v6" ] && v6=bypass
+	quic=$(_opt settings disable_quic); [ "$quic" = 1 ] || quic=0
+	awg_on=""
+	[ -n "$(_opt p_awg section)" ] && awg_on=$(_opt pl_awg interface)
+	_awg_list > "$STATE/awg.list" 2>/dev/null
 
 	printf '{"sub":{"name":%s,"url":%s,"label":%s,"preset":%s},"rule":{"name":%s,"label":%s,"enabled":%s},"mode":%s,"state":%s,"nodes":[' \
 		"$(jstr "$src")" "$(jstr "$url")" "$(jstr "$label")" "$(jstr "$preset")" \
@@ -80566,7 +80685,15 @@ pl_get() {
 		[ $first = 0 ] && printf ','
 		printf '%s' "$(jstr "$svc")"; first=0
 	done < "$STATE/s.list"
-	printf '],"running":%s,"interval":%s}\n' "$(jb $run)" "$(jstr "$interval")"
+	printf '],"running":%s,"interval":%s,"settings":{"bt":%s,"v6":%s,"quic":%s},"awg":{"on":%s,"ifs":[' \
+		"$(jb $run)" "$(jstr "$interval")" "$(jstr "$bt")" "$(jstr "$v6")" "$(jb $quic)" "$(jstr "$awg_on")"
+	while IFS="$(printf '\t')" read -r nm up; do
+		[ -z "$nm" ] && continue
+		[ $firstif = 0 ] && printf ','
+		printf '{"name":%s,"up":%s}' "$(jstr "$nm")" "$(jb "$up")"
+		firstif=0
+	done < "$STATE/awg.list"
+	printf ']}}\n'
 }
 
 _jget() {
@@ -80585,7 +80712,7 @@ pl_nodes() {
 	job=$(_pget job "$data")
 	[ -x /usr/bin/podkop ] || { err "PodkopLite не установлен"; return; }
 	if [ -z "$url" ]; then
-		u=$(_first source); url=$(_opt "$u" url)
+		u=$(_sub_src); url=$(_opt "$u" url)
 		[ -z "$preset" ] && preset=$(_opt "$u" user_agent_preset)
 	fi
 	[ -z "$url" ] && { err "нет адреса подписки"; return; }
@@ -80659,6 +80786,7 @@ _px_select() { # sec src mode pin
 				if [ "$mode" = manual ]; then
 					[ -n "$pin" ] || return 0
 					tag=$(_js_tagof "$px" "$src" "$pin")
+					[ -z "$tag" ] && tag=$(_js_tagof "$px" "pl_awg" "$pin")
 					[ -n "$tag" ] && { /usr/bin/podkop clash_api set_group_proxy "$sel" "$tag" >/dev/null 2>&1; return 0; }
 				else
 					test=$(_js_get "podkop_tags.rules.$sec.test" "$px")
@@ -80674,6 +80802,7 @@ _px_select() { # sec src mode pin
 
 pl_save() {
 	local data url label preset mode enabled nodes svcs src sec i j n found rl svcok msg out rc want oldurl interval pin
+	local setok bt v6 quic awgok awg awg_on
 	data=$(_in)
 	url=$(_pget url "$data")
 	# название подписки в PodkopLite всегда Main — поле со страницы убрано
@@ -80686,6 +80815,12 @@ pl_save() {
 	svcs=$(_pget services "$data")
 	want=$(_pget load "$data")
 	pin=$(_pget pin "$data")
+	setok=$(_pget st "$data")
+	bt=$(_pget bt "$data")
+	v6=$(_pget v6 "$data")
+	quic=$(_pget quic "$data")
+	awgok=$(_pget awgok "$data")
+	awg=$(_pget awg "$data")
 	[ -z "$mode" ] && mode=fastest
 	case "$mode" in fastest|failover|manual|balance) ;; *) mode=fastest ;; esac
 	interval=$(_pget interval "$data")
@@ -80700,7 +80835,7 @@ pl_save() {
 	case "$url" in ''|http*|https*) ;; *) err "адрес подписки должен начинаться с http"; return ;; esac
 	[ -n "$url" ] || { err "нет адреса подписки"; return; }
 
-	src=$(_first source)
+	src=$(_sub_src)
 	case "$src" in
 		'') src=src1; uci -q set "podkop.$src=source" ;;
 		@*) ;;
@@ -80757,6 +80892,37 @@ pl_save() {
 	if [ "$mode" = manual ]; then uci -q set "podkop.$sec.pl_manual=1"
 	else uci -q delete "podkop.$sec.pl_manual"; fi
 	uci -q delete "podkop.$sec.pl_group"
+
+	# настройки podkop: BitTorrent, IPv6, QUIC (пришли только со страницы, которая их знает)
+	if [ "$setok" = "1" ]; then
+		uci -q get podkop.settings >/dev/null 2>&1 || uci -q set podkop.settings=settings
+		case "$bt" in
+			off|bypass|block|section)
+				uci -q set "podkop.settings.bittorrent=$bt"
+				[ "$bt" = section ] && uci -q set "podkop.settings.bittorrent_section=$sec" ;;
+		esac
+		case "$v6" in bypass|podkop) uci -q set "podkop.settings.ipv6_routing=$v6" ;; esac
+		case "$quic" in 0|1) uci -q set "podkop.settings.disable_quic=$quic" ;; esac
+	fi
+
+	# AmneziaWG-интерфейс как сервер правила: источник типа interface и строка правила
+	if [ "$awgok" = "1" ]; then
+		awg_on=""
+		[ -n "$awg" ] && awg_on=$(_awg_has "$awg")
+		uci -q delete podkop.p_awg
+		if [ -n "$awg_on" ]; then
+			uci -q set podkop.pl_awg=source
+			uci -q set podkop.pl_awg.type=interface
+			uci -q set podkop.pl_awg.interface=$awg_on
+			uci -q delete podkop.pl_awg.label
+			uci -q set podkop.p_awg=member
+			uci -q set "podkop.p_awg.section=$sec"
+			uci -q set podkop.p_awg.role=server
+			uci -q set podkop.p_awg.source=pl_awg
+		else
+			uci -q delete podkop.pl_awg
+		fi
+	fi
 
 	uci -q commit podkop || { err "uci не смог сохранить $CONF"; return; }
 
