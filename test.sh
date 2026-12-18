@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.131
+# Version: 5.132
 ZM_VERSION_EOF
 set -e
 
@@ -79014,8 +79014,7 @@ var RI_LIST = [ 'youtube', 'discord', 'meta', 'instagram', 'facebook', 'whatsapp
 	'geoblock', 'block', 'news', 'anime', 'porn' ];
 
 var MODES = [
-	{ id: 'fastest',  t: 'По пингу',      h: 'podkop сам меряет задержку и держит самый быстрый сервер из отмеченных (sing-box urltest).' },
-	{ id: 'group',    t: 'Группа АВТО',   h: 'podkop сам выбирает самый быстрый из всех не скрытых серверов подписки — отмечать ничего не нужно, лишние просто скройте.' },
+	{ id: 'fastest',  t: 'По пингу',      h: 'podkop сам меряет задержку URL-тестом (sing-box urltest: медиана последних раундов по check-URL) и держит самый быстрый сервер из отмеченных.' },
 	{ id: 'manual',   t: 'Вручную',       h: 'Только выбранный сервер, без переключений. Упал — интернет через прокси не пойдёт.' },
 	{ id: 'failover', t: 'Если упадёт',   h: 'Работает первый сервер, остальные — резерв: включаются, когда основной перестал отвечать.' },
 	{ id: 'balance',  t: 'Баланс',        h: 'Устройства расходятся по лучшим серверам — меньше нагрузка на один.' }
@@ -79023,6 +79022,8 @@ var MODES = [
 
 function svcLabel(n) { return SVC[n] || n; }
 function modeOf(id) { for (var i = 0; i < MODES.length; i++) if (MODES[i].id === id) return MODES[i]; return MODES[0]; }
+// режим из старого конфига (pl_group=1 — «Группа АВТО», её больше нет) — это обычный режим «По пингу»
+function normMode(id) { return (id && modeOf(id).id === id) ? id : MODES[0].id; }
 function shortVer(v) { return String(v || '').replace(/^v/, ''); }
 
 function linkParts(link) {
@@ -79223,7 +79224,7 @@ function mainCard(st, draw) {
 			if (r.error) { zm.toast(r.error, 'error'); fin(false); return; }
 			if (r.reload && r.reload !== 'ok') zm.toast('podkop вернул ошибку: ' + (r.message || r.reload), 'warn', 8000);
 			else zm.toast(okText || ('Применено: ' + r.count + ' сервер(ов), режим ' + modeOf(S.mode).t.toLowerCase()), 'ok', 5000);
-			pingS.res = {}; pingS.tcp = {}; pingS.why = {}; pingS.skip = 0;
+			pingS.res = {}; pingS.tcp = {}; pingS.why = {}; pingS.skip = 0; pingS.via = '';
 			paintGrid(); paintState();
 			fin(true);
 		}, function() { zm.toast('Роутер не ответил', 'error'); fin(false); });
@@ -79291,7 +79292,7 @@ function mainCard(st, draw) {
 	// что знаем о подписке и серверах (всё приходит из pl_srv / pl_prx)
 	var srvData = { subs: null, subraw: null, proxies: null, hidden: [], interval: 'auto', running: 0, loaded: false, sec: '' };
 	// состояние проверки задержки, сортировки и режима скрытия
-	var pingS = { sort: false, busy: false, done: 0, total: 0, skip: 0, res: {}, tcp: {}, why: {}, hideEdit: false, hideOrig: [] };
+	var pingS = { sort: false, busy: false, done: 0, total: 0, skip: 0, res: {}, tcp: {}, why: {}, via: '', hideEdit: false, hideOrig: [] };
 	var INTS = [ [ 'auto', 'Авто (как у провайдера)' ], [ '3h', 'Каждые 3 часа' ], [ '6h', 'Каждые 6 часов' ], [ '12h', 'Каждые 12 часов' ], [ '1d', 'Раз в сутки' ] ];
 
 	function jparse(s) {
@@ -79426,10 +79427,12 @@ function mainCard(st, draw) {
 		]));
 		subCard.appendChild(E('label', { 'style': 'display:flex;align-items:center;gap:8px;margin:8px 0 0;cursor:pointer' }, [
 			E('input', { 'type': 'checkbox', 'checked': pingS.sort ? '' : null, 'change': function(ev) { pingS.sort = !!ev.target.checked; paintGrid(); } }),
-			E('span', {}, 'Сортировать по пингу')
+			E('span', {}, 'Сортировать по задержке')
 		]));
 		subCard.appendChild(hint('Быстрые — первыми, неотвечающие — в конце.'));
-		subCard.appendChild(hint('Проверяются все серверы, в любом режиме: серверы в конфигурации podkop — через узел, раундом URL-теста правила (как в podkop); остальные — TCP до их адреса с роутера (на карточке «мс TCP»).'));
+		subCard.appendChild(hint('Задержка — это не ICMP-пинг: sing-box меряет URL-тест — время от начала соединения через сервер до ответа на HEAD-запрос по check-URL из настроек podkop (https, /generate_204).'));
+		subCard.appendChild(hint('Серверы в конфигурации podkop (входят в правило): кнопка «Проверить задержку» делает один раунд URL-теста правила (podkop clash_api get_group_latency) — как кнопка проверки в podkop. sing-box берёт URL из списка URL-теста по кругу (при неудаче — следующий); на карточке — медиана последних раундов (столько, сколько URL проверки): по ней группа и выбирает сервер. Раунд длится 12 с, а тестов разом в sing-box всего 4 — кто не успел или не ответил, будет «нет ответа в раунде». Если раунд уже идёт (в ответе {}), серверы проверяются по одному (get_proxy_latency: один URL, при неудаче второй, до 5 с на URL); такой одиночный замер на выбор группы не влияет.'));
+		subCard.appendChild(hint('Серверы не из конфигурации podkop: TCP-соединение с адресом сервера с роутера (curl time_connect — только рукопожатие, без TLS/HTTP и не через узел), на карточке «мс TCP». Число без пометки «мс TCP», показанное до проверки, — последний замер из истории sing-box (get_proxies → history), не сейчас.'));
 	}
 
 	function subUpdate() {
@@ -79442,8 +79445,9 @@ function mainCard(st, draw) {
 		}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
 	}
 
-	// режим: Авто (по пингу), Группа АВТО, Вручную, Если упадёт, Баланс
+	// режим: Авто (по пингу), Вручную, Если упадёт, Баланс
 	function paintMode() {
+		S.mode = normMode(S.mode);
 		modeBox.innerHTML = '';
 		MODES.forEach(function(m) {
 			var on = m.id === S.mode;
@@ -79457,8 +79461,7 @@ function mainCard(st, draw) {
 		});
 		modeInfo.innerHTML = '';
 		modeInfo.appendChild(E('span', {}, modeOf(S.mode).h));
-		if (S.mode === 'group') modeInfo.appendChild(E('span', {}, ' В группе: ' + visAll().length + ' из ' + S.all.length + (srvData.hidden.length ? ', скрыто ' + srvData.hidden.length : '') + '.'));
-		else if (S.mode === 'manual') modeInfo.appendChild(E('span', {}, S.sel.length ? (' Закреплён: ' + S.sel[0] + '.') : ' Нажмите на сервер в списке, чтобы закрепить его.'));
+		if (S.mode === 'manual') modeInfo.appendChild(E('span', {}, S.sel.length ? (' Закреплён: ' + S.sel[0] + '.') : ' Нажмите на сервер в списке, чтобы закрепить его.'));
 		else if (S.sel.length) modeInfo.appendChild(E('span', {}, ' Выбрано: ' + orderedSel().length + ' из ' + visAll().length + '.'));
 		else modeInfo.appendChild(E('span', {}, ' Ничего не отмечено — берутся все не скрытые серверы.'));
 	}
@@ -79466,7 +79469,7 @@ function mainCard(st, draw) {
 	function latCls(ms) { return ms < 400 ? 'zm-lat-good' : ms < 900 ? 'zm-lat-mid' : 'zm-lat-bad'; }
 	function pingVal(n) {
 		var r = pingS.res[n.name];
-		if (typeof r === 'number') return r > 0 ? { ms: r, cls: latCls(r), txt: r + ' мс' } : { ms: 0, cls: 'zm-lat-bad', txt: 'не отвечает' };
+		if (typeof r === 'number') return r > 0 ? { ms: r, cls: latCls(r), txt: r + ' мс' } : { ms: 0, cls: 'zm-lat-bad', txt: 'нет ответа' };
 		var t = pingS.tcp[n.name];
 		if (typeof t === 'number') return t > 0 ? { ms: t, cls: latCls(t), txt: t + ' мс TCP' } : { ms: 0, cls: 'zm-lat-bad', txt: 'нет ответа TCP' };
 		if (typeof n.delay === 'number') {
@@ -79487,13 +79490,28 @@ function mainCard(st, draw) {
 	}
 	function byPingName(a, b) { var x = effMs(a), y = effMs(b); if (x === y) return 0; return x - y; }
 
+	// что за число на карточке — для всплывающей подсказки
+	function latNote(n) {
+		if (typeof pingS.res[n.name] === 'number') {
+			if (pingS.res[n.name] > 0) {
+				if (pingS.via === 'round') return 'раунд URL-теста правила (get_group_latency): задержка URL-теста через сервер; медиана последних раундов, по ней выбирает группа sing-box';
+				return 'одиночный URL-тест через сервер (get_proxy_latency: один URL, при неудаче второй, до 5 с на URL)';
+			}
+			return pingS.via === 'round' ? 'раунд URL-теста правила (get_group_latency)' : 'одиночный замер через сервер (get_proxy_latency)';
+		}
+		if (typeof pingS.tcp[n.name] === 'number') return pingS.tcp[n.name] > 0 ? 'TCP-соединение с адресом сервера с роутера (curl time_connect): без TLS/HTTP и не через узел' : 'TCP до адреса сервера с роутера (curl time_connect): ответа нет';
+		if (typeof n.delay === 'number' && n.delay > 0) return 'последний замер из истории sing-box (get_proxies → history), не сейчас';
+		return '';
+	}
+
 	function srvCard(n) {
 		var hid = isHidden(n.name);
 		var sel = S.sel.indexOf(n.name) >= 0;
-		var act = pingS.hideEdit ? hid : (S.mode === 'group' ? false : sel);
+		var act = pingS.hideEdit ? hid : sel;
 		var pv = pingVal(n);
 		var cls = 'zm-node' + (act ? ' zm-active' : '') + ((hid && pingS.hideEdit) || n.reason ? ' zm-node-dead' : '');
-		return E('div', { 'class': cls, 'title': n.reason ? ('Не поддерживается: ' + n.reason) : (n.name + (pingS.why[n.name] ? ' — ' + pingS.why[n.name] : '')), 'click': function() { clickSrv(n); } }, [
+		var note = latNote(n);
+		return E('div', { 'class': cls, 'title': n.reason ? ('Не поддерживается: ' + n.reason) : (n.name + (pingS.why[n.name] ? ' — ' + pingS.why[n.name] : '') + (note ? ' · ' + note : '')), 'click': function() { clickSrv(n); } }, [
 			E('div', { 'class': 'zm-node-name' }, [ n.name ]),
 			E('div', { 'class': 'zm-node-foot' }, [
 				E('span', {}, [ protoLine(n) || (n.reason ? 'не поддерживается' : '') ]),
@@ -79525,7 +79543,7 @@ function mainCard(st, draw) {
 		if (pingS.hideEdit) {
 			gridActs.appendChild(btn('Сохранить', 'cbi-button-positive', hideSave));
 			gridActs.appendChild(btn('Отмена', 'cbi-button', hideCancel));
-			gridActs.appendChild(hint('Нажмите на сервер, чтобы скрыть его или вернуть. Скрытые не показываются в списке и не входят в «Группу АВТО».'));
+			gridActs.appendChild(hint('Нажмите на сервер, чтобы скрыть его или вернуть. Скрытые не показываются в списке и не попадают в выбранные.'));
 		} else {
 			gridActs.appendChild(btn('Скрыть лишние серверы…', 'cbi-button', startHide));
 			if (srvData.hidden.length) gridActs.appendChild(btn('Вернуть скрытые (' + srvData.hidden.length + ')', 'cbi-button', unhideAll));
@@ -79539,7 +79557,6 @@ function mainCard(st, draw) {
 			paintGrid();
 			return;
 		}
-		if (S.mode === 'group') { zm.toast('В «Группе АВТО» сервер выбирает podkop. Лишние серверы просто скройте.', 'info'); return; }
 		if (n.reason) { zm.toast('Сервер не поддерживается podkop: ' + n.reason, 'warn'); return; }
 		if (S.mode === 'manual') S.sel = [ n.name ];
 		else {
@@ -79589,7 +79606,7 @@ function mainCard(st, draw) {
 		if (pingS.busy) return;
 		var vis = visAll().filter(function(n) { return !n.reason; });
 		if (!vis.length) { zm.toast('Нет серверов для проверки', 'warn'); return; }
-		pingS.busy = true; pingS.done = 0; pingS.total = 0; pingS.skip = 0; pingS.res = {}; pingS.tcp = {}; pingS.why = {};
+		pingS.busy = true; pingS.done = 0; pingS.total = 0; pingS.skip = 0; pingS.res = {}; pingS.tcp = {}; pingS.why = {}; pingS.via = '';
 		paintState(); paintGrid();
 		var q = [], tq = [];
 		vis.forEach(function(n) {
@@ -79623,6 +79640,7 @@ function mainCard(st, draw) {
 			paintGrid(); paintState();
 		}
 		function each() {
+			pingS.via = 'single';
 			var next = 0, active = 0, PAR = 6;
 			function worker() {
 				while (active < PAR && next < q.length) {
@@ -79651,9 +79669,11 @@ function mainCard(st, draw) {
 			var res = (r && r.res) || {}, any = false;
 			Object.keys(res).forEach(function(k) { if (typeof res[k] === 'number' && res[k] > 0) any = true; });
 			if (!any) { each(); return; }
+			pingS.via = 'round';
 			q.forEach(function(x) {
 				var d = res[x.tag];
 				pingS.res[x.name] = (typeof d === 'number' && d > 0) ? d : 0;
+				if (!(typeof d === 'number' && d > 0)) pingS.why[x.name] = 'в раунде URL-теста ответа не было: сервер не ответил или не успел провериться (12 с на раунд, в sing-box 4 теста разом)';
 				pingS.done++;
 			});
 			finish();
@@ -79691,13 +79711,12 @@ function mainCard(st, draw) {
 		});
 	}
 
-	// что уйдёт в podkop как список серверов: для «Группы АВТО» — все не скрытые
+	// что уйдёт в podkop как список серверов: отмеченные, а если не отмечено ничего — все видимые
 	function nodesForSave() {
 		var vis = visAll().map(function(n) { return n.name; });
 		if (!vis.length) return '';
-		// «Группа АВТО» и «Вручную» — все видимые серверы в конфигурации podkop (у всех теги — пинг у всех);
-		// в «Вручную» закреплённый выбирается в selector правила (pin в pl_save)
-		if (S.mode === 'group' || S.mode === 'manual') return vis.join('\n');
+		// в «Вручную» — все видимые серверы в конфигурации podkop, закреплённый выбирается в selector правила (pin в pl_save)
+		if (S.mode === 'manual') return vis.join('\n');
 		var pick = orderedSel().filter(function(n) { return vis.indexOf(n) >= 0; });
 		return pick.length ? pick.join('\n') : vis.join('\n');
 	}
@@ -79888,7 +79907,7 @@ function mainCard(st, draw) {
 		if (g.error) { zm.toast(g.error, 'error'); return; }
 		S.url = (g.sub && g.sub.url) || '';
 		S.preset = (g.sub && g.sub.preset) || 'happ';
-		S.mode = g.mode || 'fastest';
+		S.mode = normMode(g.mode || 'fastest');
 		S.enabled = g.rule && g.rule.enabled ? 1 : 0;
 		S.svcLoaded = true;
 		S.state = g.state || null;
@@ -80360,11 +80379,24 @@ pl_prx() {
 # время TCP-соединения с host:port в миллисекундах из time_connect curl; 0 — соединения не было
 _tcp_m() { awk -v t="$1" 'BEGIN { m = int((t + 0) * 1000 + 0.5); if (t + 0 <= 0) m = 0; else if (m < 1) m = 1; printf "%d", m }'; }
 
-# замер задержки:
-#   {"group":"main-out","timeout":12000} — раунд URL-теста правила podkop (podkop clash_api get_group_latency):
-#       задержки всех серверов правила разом, как кнопка проверки в самом podkop -> {"res":{тег: мс, ...}}
-#   {"tags":["тег",...],"timeout":5000} — по одному (podkop clash_api get_proxy_latency), параллельно -> {"res":{тег: мс},"why":{тег: текст}}
-#   {"addrs":["host:port",...]} — TCP-соединение с адресом сервера (curl), параллельно -> {"res":[мс, ...]}
+# замер задержки (это не ICMP-пинг: sing-box на роутере меряет URL-тест):
+#   {"group":"<селектор>","timeout":12000} — один раунд URL-теста правила (podkop clash_api get_group_latency):
+#       тот же путь, что у кнопки проверки в podkop. sing-box берёт URL из списка URL-теста группы по кругу
+#       (url из запроса для urltest-группы не используется), сервер проверяется URL раунда, при неудаче —
+#       следующим URL; время одного теста режет ctx раунда (timeout), а не TCPTimeout sing-box (15 с).
+#       Тестов во всём процессе sing-box не больше 4 (probeSlots): кто в 12 с не успел или не ответил —
+#       в ответе его нет вовсе (не 0). {"тег": мс} — только ответившие; мс — медиана последних раундов
+#       (столько, сколько URL проверки: у группы с 5 URL — медиана последних 5 раундов), а не только этого.
+#       Селектор без URL-теста (правило из одного сервера) — каждый сервер как get_proxy_latency, 0 — нет ответа.
+#       Раунд уже идёт — ответ {} (пусто); занятый раунд всё равно запросит перепроверку.
+#       -> {"res":{тег: мс, ...}}; при ошибке или пустом ответе — {"res":{}}
+#   {"tags":["тег",...],"timeout":5000} — по одному (podkop clash_api get_proxy_latency): через /proxies/<тег>/delay,
+#       один URL, при неудаче второй, каждый не дольше timeout и всё в 12 с (oneOffBudget). Это одиночный замер:
+#       у сервера со сглаженной медианой (группа с несколькими URL) он её не перезаписывает (URLTestSmoothed),
+#       поэтому выбор группы такой замер не меняет. 0 / нет delay — ответа не было.
+#       -> {"res":{тег: мс},"why":{тег: текст}}
+#   {"addrs":["host:port",...]} — TCP-соединение с адресом сервера с роутера (curl time_connect: только TCP-рукопожатие,
+#       без TLS/HTTP и не через узел), параллельно -> {"res":[мс, ...]}
 pl_ping() {
 	local data to group tags addrs t out d a ms rc why first=1 i n
 	data=$(_in)
@@ -80520,7 +80552,6 @@ pl_get() {
 	uci -q get podkop.p_fb.role >/dev/null 2>&1 && fb=1
 	[ "$fb" = 1 ] && mode=failover
 	[ "$(_opt "$sec" pl_manual)" = "1" ] && mode=manual
-	[ "$(_opt "$sec" pl_group)" = "1" ] && mode=group
 	pgrep -f '/usr/bin/podkop daemon' >/dev/null 2>&1 && run=1
 
 	st=$(_sub_state "$src"); [ -z "$st" ] && st='null'
@@ -80669,7 +80700,7 @@ pl_save() {
 	want=$(_pget load "$data")
 	pin=$(_pget pin "$data")
 	[ -z "$mode" ] && mode=fastest
-	case "$mode" in fastest|failover|manual|balance|group) ;; *) mode=fastest ;; esac
+	case "$mode" in fastest|failover|manual|balance) ;; *) mode=fastest ;; esac
 	interval=$(_pget interval "$data")
 	case "$interval" in
 		auto) ;;
@@ -80738,8 +80769,7 @@ pl_save() {
 	else uci -q delete "podkop.$sec.fallback_choice"; fi
 	if [ "$mode" = manual ]; then uci -q set "podkop.$sec.pl_manual=1"
 	else uci -q delete "podkop.$sec.pl_manual"; fi
-	if [ "$mode" = group ]; then uci -q set "podkop.$sec.pl_group=1"
-	else uci -q delete "podkop.$sec.pl_group"; fi
+	uci -q delete "podkop.$sec.pl_group"
 
 	uci -q commit podkop || { err "uci не смог сохранить $CONF"; return; }
 
