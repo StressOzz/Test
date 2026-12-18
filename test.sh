@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.128
+# Version: 5.130
 ZM_VERSION_EOF
 set -e
 
@@ -79202,7 +79202,7 @@ function mainCard(st, draw) {
 		}
 		callSave(JSON.stringify({ url: S.url, label: 'Main', preset: S.preset, mode: S.mode, interval: srvData.interval,
 			enabled: S.enabled ? '1' : '0', svc: S.svcLoaded ? '1' : '0',
-			nodes: nodesForSave(), services: S.svc.join(' ') })).then(function(r) {
+			nodes: nodesForSave(), pin: S.mode === 'manual' ? (S.sel[0] || '') : '', services: S.svc.join(' ') })).then(function(r) {
 			if (r.error) { zm.toast(r.error, 'error'); fin(false); return; }
 			if (r.reload && r.reload !== 'ok') zm.toast('podkop вернул ошибку: ' + (r.message || r.reload), 'warn', 8000);
 			else zm.toast(okText || ('Применено: ' + r.count + ' сервер(ов), режим ' + modeOf(S.mode).t.toLowerCase()), 'ok', 5000);
@@ -79272,7 +79272,7 @@ function mainCard(st, draw) {
 	var gridActs = E('div', {});
 	var intBox = E('div', { 'class': 'zm-actions' });
 	// что знаем о подписке и серверах (всё приходит из pl_srv / pl_prx)
-	var srvData = { subs: null, subraw: null, proxies: null, hidden: [], interval: 'auto', running: 0, loaded: false };
+	var srvData = { subs: null, subraw: null, proxies: null, hidden: [], interval: 'auto', running: 0, loaded: false, sec: '' };
 	// состояние проверки задержки, сортировки и режима скрытия
 	var pingS = { mode: 'node', sort: false, busy: false, done: 0, total: 0, skip: 0, res: {}, tcp: {}, why: {}, hideEdit: false, hideOrig: [] };
 	var INTS = [ [ 'auto', 'Авто (как у провайдера)' ], [ '3h', 'Каждые 3 часа' ], [ '6h', 'Каждые 6 часов' ], [ '12h', 'Каждые 12 часов' ], [ '1d', 'Раз в сутки' ] ];
@@ -79312,6 +79312,21 @@ function mainCard(st, draw) {
 		return out;
 	}
 
+	// Закреплённый сервер («Вручную») — это выбор селектора правила podkop
+	// (podkop clash_api get_proxies: proxies[selector].now); в конфигурации podkop теперь все серверы,
+	// поэтому закреплённый берётся оттуда, а не из списка include
+	function pinnedSel() {
+		var pr = srvData.proxies || {}, tg = pr.podkop_tags || {}, rl = tg.rules || {};
+		var sec = srvData.sec || 'main', r = rl[sec] || null, sel = '', k;
+		if (r && r.selector) sel = r.selector;
+		if (!sel) for (k in rl) if (rl[k] && rl[k].selector) { sel = rl[k].selector; break; }
+		var g = sel ? ((pr.proxies || {})[sel] || null) : null;
+		var t = (g && g.now) ? String(g.now) : '';
+		if (!t || t === sel) return '';
+		for (var i = 0; i < S.all.length; i++) if (S.all[i].tag === t) return S.all[i].name;
+		return '';
+	}
+
 	function loadSrv() {
 		return Promise.all([ callSrv().catch(function() { return {}; }), callPrx().catch(function() { return {}; }) ]).then(function(rr) {
 			var r = rr[0] || {}, pr = rr[1] || {};
@@ -79320,11 +79335,17 @@ function mainCard(st, draw) {
 			srvData.subraw = jparse(r.subraw);
 			srvData.proxies = jparse(pr.proxies);
 			srvData.hidden = Array.isArray(r.hidden) ? r.hidden.slice() : [];
+			srvData.sec = r.sec || '';
 			srvData.interval = r.interval || 'auto';
 			srvData.running = r.running ? 1 : 0;
 			srvData.loaded = true;
 			S.all = buildAll();
-			S.sel = S.sel.filter(function(n) { return !isHidden(n) && S.all.some(function(x) { return x.name === n; }); });
+			if (S.mode === 'manual') {
+				var pn = pinnedSel();
+				S.sel = (pn && !isHidden(pn)) ? [ pn ] : [];
+			} else {
+				S.sel = S.sel.filter(function(n) { return !isHidden(n) && S.all.some(function(x) { return x.name === n; }); });
+			}
 			paintState(); paintMode(); paintGrid(); paintInt();
 		}, function() {});
 	}
@@ -79400,7 +79421,7 @@ function mainCard(st, draw) {
 		]));
 		subCard.appendChild(hint(pingS.mode === 'tcp'
 			? 'TCP: только соединение с адресом сервера — быстро, но сервер может отвечать на порт и не пускать трафик.'
-			: 'Через узел: полная проверка тем же способом, что и podkop (HTTPS-запрос через сервер). Точнее, но дольше. Проверяются только серверы из конфигурации podkop: в режиме «Вручную» это один закреплённый сервер.'));
+			: 'Через узел: полная проверка тем же способом, что и podkop (HTTPS-запрос через сервер). Точнее, но дольше. Проверяются все серверы, в любом режиме: серверы из конфигурации podkop — через узел, остальные — TCP до их адреса с роутера (помечены «TCP»).'));
 	}
 
 	function subUpdate() {
@@ -79557,19 +79578,28 @@ function mainCard(st, draw) {
 		var ok = 0, bad = 0;
 		Object.keys(pingS.res).forEach(function(k) { if (pingS.res[k] > 0) ok++; else bad++; });
 		Object.keys(pingS.tcp).forEach(function(k) { if (pingS.tcp[k] > 0) ok++; else bad++; });
-		if (!pingS.total) { zm.toast('Проверять нечего: серверов в конфигурации podkop нет' + (pingS.skip ? ' (вне конфигурации ' + pingS.skip + ')' : ''), 'warn'); return; }
-		zm.toast('Проверка закончена: отвечают ' + ok + ' из ' + pingS.total + (bad ? ', не отвечают ' + bad : '') + (pingS.skip ? ', не в конфигурации podkop ' + pingS.skip : ''), ok ? 'ok' : 'warn');
+		var viaTcp = Object.keys(pingS.tcp).length, viaNode = Object.keys(pingS.res).length;
+		if (!pingS.total) { zm.toast('Проверять нечего: у серверов нет адресов' + (pingS.skip ? ' (без адреса ' + pingS.skip + ')' : ''), 'warn'); return; }
+		zm.toast('Проверка закончена: отвечают ' + ok + ' из ' + pingS.total + (bad ? ', не отвечают ' + bad : '') + (viaTcp && viaNode ? ' (через узел ' + viaNode + ', TCP ' + viaTcp + ')' : '') + (pingS.skip ? ', без адреса ' + pingS.skip : ''), ok ? 'ok' : 'warn');
 	}
 	// Один тег — один вызов rpc. podkop на один сервер тратит до 12 с (две проверочные ссылки
 	// по timeout), а вызов rpc живёт около 30 с: три тега подряд в него не влезали. Разом —
-	// до 6 серверов, как у podkop (там 10). Сервер без тега в конфигурацию podkop не входит
-	// (например, в режиме «Вручную» там один закреплённый) — это не «не отвечает».
+	// до 6 серверов, как у podkop (там 10).
+	// Сервер с тегом (в конфигурации podkop) — замер через узел (get_proxy_latency, как у podkop).
+	// Без тега (не в конфигурации: «Быстрый», невыбранные в списке и т. п.) — TCP до адреса
+	// сервера с роутера (pl_ping addrs, тот же замер, что в «Только TCP»): так задержка
+	// есть у всех серверов, в любом режиме.
 	function probeNode(vis) {
-		var q = [], next = 0, active = 0, PAR = 6, said = 0;
-		vis.forEach(function(n) { if (n.tag) q.push({ name: n.name, tag: n.tag }); else pingS.skip++; });
-		pingS.total = q.length; pingS.done = 0;
+		var q = [], tq = [], next = 0, active = 0, PAR = 6, said = 0, tcpBusy = 0, finished = 0;
+		vis.forEach(function(n) {
+			if (n.tag) { q.push({ name: n.name, tag: n.tag }); return; }
+			var h = linkParts(n.link).host;
+			if (h) tq.push({ name: n.name, addr: h }); else pingS.skip++;
+		});
+		pingS.total = q.length + tq.length; pingS.done = 0;
+		function fin() { if (!finished && next >= q.length && active === 0 && tcpBusy === 0 && !tq.length) { finished = 1; probeDone(); } }
 		function worker() {
-			if (next >= q.length && active === 0) { probeDone(); return; }
+			if (next >= q.length && active === 0) { fin(); return; }
 			while (active < PAR && next < q.length) {
 				(function(x) {
 					active++;
@@ -79587,6 +79617,21 @@ function mainCard(st, draw) {
 				})(q[next++]);
 			}
 		}
+		function tcpStep() {
+			if (!tq.length) { fin(); return; }
+			tcpBusy++;
+			var ch = tq.splice(0, 4);
+			callPing(JSON.stringify({ addrs: ch.map(function(x) { return x.addr; }) })).then(function(r) {
+				if (r && r.error) { ch.forEach(function(x) { pingS.tcp[x.name] = 0; pingS.done++; }); return; }
+				var arr = (r && r.res) || [];
+				ch.forEach(function(x, i) { pingS.tcp[x.name] = typeof arr[i] === 'number' ? arr[i] : 0; pingS.done++; });
+			}, function() { ch.forEach(function(x) { pingS.tcp[x.name] = 0; pingS.done++; }); }).then(function() {
+				tcpBusy--;
+				paintGrid(); paintState();
+				tcpStep();
+			});
+		}
+		tcpStep();
 		worker();
 	}
 	function probeTcp(vis) {
@@ -79627,12 +79672,10 @@ function mainCard(st, draw) {
 	function nodesForSave() {
 		var vis = visAll().map(function(n) { return n.name; });
 		if (!vis.length) return '';
-		if (S.mode === 'group') return vis.join('\n');
+		// «Группа АВТО» и «Вручную» — все видимые серверы в конфигурации podkop (у всех теги — пинг у всех);
+		// в «Вручную» закреплённый выбирается в selector правила (pin в pl_save)
+		if (S.mode === 'group' || S.mode === 'manual') return vis.join('\n');
 		var pick = orderedSel().filter(function(n) { return vis.indexOf(n) >= 0; });
-		if (S.mode === 'manual') {
-			var p = S.sel.length ? S.sel[0] : '';
-			return (p && vis.indexOf(p) >= 0) ? p : vis.join('\n');
-		}
 		return pick.length ? pick.join('\n') : vis.join('\n');
 	}
 
@@ -79827,6 +79870,7 @@ function mainCard(st, draw) {
 		S.svcLoaded = true;
 		S.state = g.state || null;
 		S.sel = (g.nodes || []).slice();
+		if (S.mode === 'manual' && !srvData.loaded) S.sel = [];
 		S.svc = (g.services || []).slice();
 		urlIn.value = S.url;
 		for (var i = 0; i < preSel.options.length; i++) if (preSel.options[i].value === S.preset) preSel.selectedIndex = i;
@@ -79926,8 +79970,8 @@ is_service() { case " $BUILTIN " in *" $1 "*) return 0 ;; esac; return 1; }
 
 # --- разбор JSON без jsonfilter (busybox awk) -------------------------------------
 _awklib() {
-	[ -s "$STATE/pl.awk" ] && return 0
-	cat > "$STATE/pl.awk" <<'PL_AWK_EOF'
+	[ -s "$STATE/pl2.awk" ] && return 0
+	cat > "$STATE/pl2.awk" <<'PL_AWK_EOF'
 # podkoplite: маленький JSON-разборщик для busybox awk.
 # op=getstr key=путь  — значение как текст (строки раскодируются)
 # op=getraw key=путь  — значение как есть (сырой JSON)
@@ -80093,6 +80137,38 @@ function emitarr(a,    i, n, c, ve) {
 		if (substr(a, i, 1) == ",") i++
 	}
 }
+# tagof(map): тег сервера в podkop_tags.outbounds, у которого source == pin_src и server == pin_name
+# (имя может быть с номером « #2» у одинаковых имён); без via и без rule (это не группа)
+function tagof(map,    i, n, c, ve, k, el, sv, sr, via, rl, m) {
+	n = length(map)
+	i = skipws(map, 1)
+	if (substr(map, i, 1) != "{") return
+	i++
+	while (i <= n) {
+		i = skipws(map, i)
+		c = substr(map, i, 1)
+		if (c == "}") break
+		if (c == ",") { i++; continue }
+		if (c != "\"") break
+		decstr(map, i); k = DEC; i = DECEND
+		i = skipws(map, i)
+		if (substr(map, i, 1) != ":") break
+		i++
+		i = skipws(map, i)
+		ve = skipval(map, i)
+		el = substr(map, i, ve - i)
+		sv = textval(objget(el, "server"))
+		sr = textval(objget(el, "source"))
+		via = textval(objget(el, "via"))
+		rl = textval(objget(el, "rule"))
+		m = 0
+		if (sv == pin_name) m = 1
+		else if (length(sv) > length(pin_name) && substr(sv, 1, length(pin_name)) == pin_name && substr(sv, length(pin_name) + 1, 2) == " #") m = 1
+		if (m && sr == pin_src && via == "" && rl == "") { print k; return }
+		i = skipws(map, ve)
+		if (substr(map, i, 1) == ",") i++
+	}
+}
 function emitlines(a,    i, n, c, ve) {
 	n = length(a)
 	i = skipws(a, 1)
@@ -80132,19 +80208,24 @@ END {
 	if (op == "arr") { emitarr(getpath(doc, key)); exit }
 	if (op == "srvlist") { emitservers(getpath(doc, key)); exit }
 	if (op == "lines") { emitlines(getpath(doc, key)); exit }
+	if (op == "tagof") { tagof(getpath(doc, key)); exit }
 }
 PL_AWK_EOF
 }
 _jop() { # op key [json] — без третьего аргумента читает stdin
 	_awklib
-	if [ -n "$3" ]; then printf '%s' "$3" | awk -v op="$1" -v key="$2" -f "$STATE/pl.awk"
-	else awk -v op="$1" -v key="$2" -f "$STATE/pl.awk"; fi
+	if [ -n "$3" ]; then printf '%s' "$3" | awk -v op="$1" -v key="$2" -f "$STATE/pl2.awk"
+	else awk -v op="$1" -v key="$2" -f "$STATE/pl2.awk"; fi
 }
 _js_get()  { _jop getstr  "$1" "$2"; }
 _js_raw()  { _jop getraw  "$1" "$2"; }
 _js_arr()  { _jop arr     "$1" "$2"; }
 _js_lines(){ _jop lines   "$1" "$2"; }
 _js_srv()  { _jop srvlist "$1" "$2"; }
+_js_tagof() { # json src name -> тег сервера в podkop_tags.outbounds
+	_awklib
+	printf '%s' "$1" | awk -v op=tagof -v key="podkop_tags.outbounds" -v pin_src="$2" -v pin_name="$3" -f "$STATE/pl2.awk"
+}
 
 # правило (section), которое берёт сервера из источника $1; пусто — такого нет
 _rule_for() {
@@ -80478,8 +80559,37 @@ pl_nodes() {
 	printf '],"warning":%s}\n' "$(jstr "$errmsg")"
 }
 
+# выбор в selector правила после reload: «Вручную» — закреплённый сервер, иначе — URL-тест (авто).
+# podkop хранит выбор селектора в кэше sing-box, поэтому пин переживает reload и перезапуск;
+# без возврата на URL-тест ручной пин остался бы и после смены режима.
+# Теги — из podkop_tags (podkop clash_api get_proxies); после reload API может быть ещё не готов — несколько попыток.
+_px_select() { # sec src mode pin
+	local sec=$1 src=$2 mode=$3 pin=$4 px sel test tag i=0
+	[ -x /usr/bin/podkop ] || return 0
+	while [ "$i" -lt 6 ]; do
+		px=$(/usr/bin/podkop clash_api get_proxies 2>/dev/null)
+		case "$px" in '{'*) ;; *) px="" ;; esac
+		if [ -n "$px" ]; then
+			sel=$(_js_get "podkop_tags.rules.$sec.selector" "$px")
+			if [ -n "$sel" ]; then
+				if [ "$mode" = manual ]; then
+					[ -n "$pin" ] || return 0
+					tag=$(_js_tagof "$px" "$src" "$pin")
+					[ -n "$tag" ] && { /usr/bin/podkop clash_api set_group_proxy "$sel" "$tag" >/dev/null 2>&1; return 0; }
+				else
+					test=$(_js_get "podkop_tags.rules.$sec.test" "$px")
+					[ -n "$test" ] && /usr/bin/podkop clash_api set_group_proxy "$sel" "$test" >/dev/null 2>&1
+					return 0
+				fi
+			fi
+		fi
+		sleep 1; i=$((i + 1))
+	done
+	return 0
+}
+
 pl_save() {
-	local data url label preset mode enabled nodes svcs src sec i j n found rl svcok msg out rc want oldurl interval
+	local data url label preset mode enabled nodes svcs src sec i j n found rl svcok msg out rc want oldurl interval pin
 	data=$(_in)
 	url=$(_pget url "$data")
 	# название подписки в PodkopLite всегда Main — поле со страницы убрано
@@ -80491,6 +80601,7 @@ pl_save() {
 	nodes=$(_pget nodes "$data")
 	svcs=$(_pget services "$data")
 	want=$(_pget load "$data")
+	pin=$(_pget pin "$data")
 	[ -z "$mode" ] && mode=fastest
 	case "$mode" in fastest|failover|manual|balance|group) ;; *) mode=fastest ;; esac
 	interval=$(_pget interval "$data")
@@ -80580,6 +80691,7 @@ pl_save() {
 	fi
 	# список скачиваем, только если попросили (load=1) или адрес подписки сменился
 	if [ "$rl" = "ok" ] && { [ "$want" = "1" ] || [ "$oldurl" != "$url" ]; }; then _sub_update_bg "$src"; fi
+	[ "$rl" = "ok" ] && _px_select "$sec" "$src" "$mode" "$pin"
 
 	printf '{"ok":true,"reload":%s,"message":%s,"mode":%s,"count":%s}\n' \
 		"$(jstr "$rl")" "$(jstr "$msg")" "$(jstr "$mode")" "$(wc -l < "$STATE/sel.nodes" | tr -d ' ')"
@@ -80609,7 +80721,6 @@ _apply_members() {
 		fi
 		uci -q add_list "podkop.p_srv.include=$n"
 		[ -z "$first" ] && first=$n
-		[ "$mode" = manual ] && break
 	done < "$STATE/sel.nodes"
 }
 
