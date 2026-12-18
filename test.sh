@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.127
+# Version: 5.128
 ZM_VERSION_EOF
 set -e
 
@@ -79197,6 +79197,7 @@ function mainCard(st, draw) {
 			if (saveBt) { saveBt.close(); saveBt = null; }
 			if (onDone) onDone(ok);
 			setTimeout(refreshGet, ok ? 3000 : 600);
+			setTimeout(loadSrv, ok ? 4000 : 1000);
 			if (again) saveAll(okText, onDone);
 		}
 		callSave(JSON.stringify({ url: S.url, label: 'Main', preset: S.preset, mode: S.mode, interval: srvData.interval,
@@ -79205,6 +79206,8 @@ function mainCard(st, draw) {
 			if (r.error) { zm.toast(r.error, 'error'); fin(false); return; }
 			if (r.reload && r.reload !== 'ok') zm.toast('podkop вернул ошибку: ' + (r.message || r.reload), 'warn', 8000);
 			else zm.toast(okText || ('Применено: ' + r.count + ' сервер(ов), режим ' + modeOf(S.mode).t.toLowerCase()), 'ok', 5000);
+			pingS.res = {}; pingS.tcp = {}; pingS.why = {}; pingS.skip = 0;
+			paintGrid(); paintState();
 			fin(true);
 		}, function() { zm.toast('Роутер не ответил', 'error'); fin(false); });
 	}
@@ -79271,7 +79274,7 @@ function mainCard(st, draw) {
 	// что знаем о подписке и серверах (всё приходит из pl_srv / pl_prx)
 	var srvData = { subs: null, subraw: null, proxies: null, hidden: [], interval: 'auto', running: 0, loaded: false };
 	// состояние проверки задержки, сортировки и режима скрытия
-	var pingS = { mode: 'node', sort: false, busy: false, done: 0, total: 0, res: {}, tcp: {}, hideEdit: false, hideOrig: [] };
+	var pingS = { mode: 'node', sort: false, busy: false, done: 0, total: 0, skip: 0, res: {}, tcp: {}, why: {}, hideEdit: false, hideOrig: [] };
 	var INTS = [ [ 'auto', 'Авто (как у провайдера)' ], [ '3h', 'Каждые 3 часа' ], [ '6h', 'Каждые 6 часов' ], [ '12h', 'Каждые 12 часов' ], [ '1d', 'Раз в сутки' ] ];
 
 	function jparse(s) {
@@ -79397,7 +79400,7 @@ function mainCard(st, draw) {
 		]));
 		subCard.appendChild(hint(pingS.mode === 'tcp'
 			? 'TCP: только соединение с адресом сервера — быстро, но сервер может отвечать на порт и не пускать трафик.'
-			: 'Через узел: полная проверка тем же способом, что и podkop (HTTPS-запрос через сервер). Точнее, но дольше.'));
+			: 'Через узел: полная проверка тем же способом, что и podkop (HTTPS-запрос через сервер). Точнее, но дольше. Проверяются только серверы из конфигурации podkop: в режиме «Вручную» это один закреплённый сервер.'));
 	}
 
 	function subUpdate() {
@@ -79461,7 +79464,7 @@ function mainCard(st, draw) {
 		var act = pingS.hideEdit ? hid : (S.mode === 'group' ? false : sel);
 		var pv = pingVal(n);
 		var cls = 'zm-node' + (act ? ' zm-active' : '') + ((hid && pingS.hideEdit) || n.reason ? ' zm-node-dead' : '');
-		return E('div', { 'class': cls, 'title': n.reason ? ('Не поддерживается: ' + n.reason) : n.name, 'click': function() { clickSrv(n); } }, [
+		return E('div', { 'class': cls, 'title': n.reason ? ('Не поддерживается: ' + n.reason) : (n.name + (pingS.why[n.name] ? ' — ' + pingS.why[n.name] : '')), 'click': function() { clickSrv(n); } }, [
 			E('div', { 'class': 'zm-node-name' }, [ n.name ]),
 			E('div', { 'class': 'zm-node-foot' }, [
 				E('span', {}, [ protoLine(n) || (n.reason ? 'не поддерживается' : '') ]),
@@ -79474,8 +79477,9 @@ function mainCard(st, draw) {
 		gridBox.innerHTML = '';
 		gridActs.innerHTML = '';
 		gridHead.textContent = '';
+		var noCfg = visAll().filter(function(n) { return !n.tag && !n.reason; }).length;
 		gridHead.appendChild(E('span', {}, S.all.length
-			? ('Серверы: ' + visAll().length + (srvData.hidden.length ? ' · скрыто ' + srvData.hidden.length : ''))
+			? ('Серверы: ' + visAll().length + (srvData.hidden.length ? ' · скрыто ' + srvData.hidden.length : '') + (noCfg ? ' · не в конфигурации podkop ' + noCfg : ''))
 			: ''));
 		if (!S.all.length) {
 			gridBox.appendChild(hint(srvData.loaded ? 'В подписке пока нет серверов — нажмите «Обновить».' : 'Список серверов ещё не загружен.'));
@@ -79543,7 +79547,7 @@ function mainCard(st, draw) {
 		if (pingS.busy) return;
 		var vis = visAll().filter(function(n) { return !n.reason; });
 		if (!vis.length) { zm.toast('Нет серверов для проверки', 'warn'); return; }
-		pingS.busy = true; pingS.done = 0; pingS.total = vis.length; pingS.res = {}; pingS.tcp = {};
+		pingS.busy = true; pingS.done = 0; pingS.total = 0; pingS.skip = 0; pingS.res = {}; pingS.tcp = {}; pingS.why = {};
 		paintState(); paintGrid();
 		if (pingS.mode === 'tcp') probeTcp(vis); else probeNode(vis);
 	}
@@ -79553,35 +79557,46 @@ function mainCard(st, draw) {
 		var ok = 0, bad = 0;
 		Object.keys(pingS.res).forEach(function(k) { if (pingS.res[k] > 0) ok++; else bad++; });
 		Object.keys(pingS.tcp).forEach(function(k) { if (pingS.tcp[k] > 0) ok++; else bad++; });
-		zm.toast('Проверка закончена: отвечают ' + ok + ' из ' + pingS.total + (bad ? ', не отвечают ' + bad : ''), ok ? 'ok' : 'warn');
+		if (!pingS.total) { zm.toast('Проверять нечего: серверов в конфигурации podkop нет' + (pingS.skip ? ' (вне конфигурации ' + pingS.skip + ')' : ''), 'warn'); return; }
+		zm.toast('Проверка закончена: отвечают ' + ok + ' из ' + pingS.total + (bad ? ', не отвечают ' + bad : '') + (pingS.skip ? ', не в конфигурации podkop ' + pingS.skip : ''), ok ? 'ok' : 'warn');
 	}
+	// Один тег — один вызов rpc. podkop на один сервер тратит до 12 с (две проверочные ссылки
+	// по timeout), а вызов rpc живёт около 30 с: три тега подряд в него не влезали. Разом —
+	// до 6 серверов, как у podkop (там 10). Сервер без тега в конфигурацию podkop не входит
+	// (например, в режиме «Вручную» там один закреплённый) — это не «не отвечает».
 	function probeNode(vis) {
-		var q = [], miss = 0;
-		vis.forEach(function(n) { if (n.tag) q.push({ name: n.name, tag: n.tag }); else { pingS.res[n.name] = 0; miss++; } });
-		pingS.done = miss;
-		function step() {
-			if (!q.length) { probeDone(); return; }
-			var ch = q.splice(0, 3);
-			callPing(JSON.stringify({ tags: ch.map(function(x) { return x.tag; }), timeout: 4000 })).then(function(r) {
-				var res = (r && r.res) || {};
-				ch.forEach(function(x) {
-					var d = res[x.tag];
-					pingS.res[x.name] = (typeof d === 'number' && d > 0) ? d : 0;
-					pingS.done++;
-				});
-				paintGrid(); paintState();
-				step();
-			}, function() { probeDone(); });
+		var q = [], next = 0, active = 0, PAR = 6, said = 0;
+		vis.forEach(function(n) { if (n.tag) q.push({ name: n.name, tag: n.tag }); else pingS.skip++; });
+		pingS.total = q.length; pingS.done = 0;
+		function worker() {
+			if (next >= q.length && active === 0) { probeDone(); return; }
+			while (active < PAR && next < q.length) {
+				(function(x) {
+					active++;
+					callPing(JSON.stringify({ tags: [ x.tag ], timeout: 5000 })).then(function(r) {
+						if (r && r.error) { if (!said) { said = 1; zm.toast(r.error, 'error'); } pingS.res[x.name] = 0; return; }
+						var res = (r && r.res) || {}, why = (r && r.why) || {};
+						var d = res[x.tag];
+						pingS.res[x.name] = (typeof d === 'number' && d > 0) ? d : 0;
+						if (why[x.tag]) pingS.why[x.name] = String(why[x.tag]);
+					}, function() { pingS.res[x.name] = 0; pingS.why[x.name] = 'роутер не ответил'; }).then(function() {
+						active--; pingS.done++;
+						paintGrid(); paintState();
+						worker();
+					});
+				})(q[next++]);
+			}
 		}
-		step();
+		worker();
 	}
 	function probeTcp(vis) {
 		var q = [];
 		vis.forEach(function(n) {
 			var h = linkParts(n.link).host;
-			if (!h) { pingS.tcp[n.name] = 0; return; }
+			if (!h) { pingS.skip++; return; }
 			q.push({ name: n.name, addr: h });
 		});
+		pingS.total = q.length; pingS.done = 0;
 		function step() {
 			if (!q.length) { probeDone(); return; }
 			var ch = q.splice(0, 4);
@@ -80241,9 +80256,9 @@ pl_prx() {
 # замер задержки: {"tags":[...],"timeout":4000} — через узел (podkop clash_api),
 # или {"addrs":["host:port",...]} — только TCP-соединение (curl)
 pl_ping() {
-	local data to tags addrs t out d a ms first=1
+	local data to tags addrs t out d a ms why first=1
 	data=$(_in)
-	to=$(_pget timeout "$data"); case "$to" in ''|*[!0-9]*) to=4000 ;; esac
+	to=$(_pget timeout "$data"); case "$to" in ''|*[!0-9]*) to=5000 ;; esac
 	[ "$to" -gt 15000 ] && to=15000
 	addrs=$(_js_lines addrs "$data")
 	if [ -n "$addrs" ]; then
@@ -80266,16 +80281,22 @@ EOT
 	tags=$(_js_lines tags "$data")
 	[ -z "$tags" ] && { err "нет тегов"; return; }
 	[ -x /usr/bin/podkop ] || { err "PodkopLite не установлен"; return; }
-	: > "$STATE/ping.out"
+	: > "$STATE/ping.out"; : > "$STATE/ping.why"
 	printf '%s\n' "$tags" | while IFS= read -r t; do
 		[ -z "$t" ] && continue
 		out=$(/usr/bin/podkop clash_api get_proxy_latency "$t" "$to" 2>/dev/null)
 		d=$(_js_get delay "$out")
 		case "$d" in ''|*[!0-9]*) d=0 ;; esac
 		printf '%s:%s\n' "$(jstr "$t")" "$d" >> "$STATE/ping.out"
+		if [ "$d" = 0 ]; then
+			why=$(_js_get message "$out"); [ -z "$why" ] && why=$(_js_get error "$out")
+			[ -n "$why" ] && printf '%s:%s\n' "$(jstr "$t")" "$(jstr "$why")" >> "$STATE/ping.why"
+		fi
 	done
 	printf '{"res":{'
 	awk 'NR > 1 { printf "," } { printf "%s", $0 }' "$STATE/ping.out"
+	printf '},"why":{'
+	awk 'NR > 1 { printf "," } { printf "%s", $0 }' "$STATE/ping.why"
 	printf '}}\n'
 }
 
