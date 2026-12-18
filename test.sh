@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.133
+# Version: 5.134
 ZM_VERSION_EOF
 set -e
 
@@ -67683,6 +67683,24 @@ html.zm-theme-dark .zm-svc { background: #22272e; border-color: rgba(255,255,255
 }
 .zm-nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr)); gap: 10px; margin-top: 6px; }
 .zm-nodes > .zm-node { min-width: 0; }
+/* PodkopLite: плитки серверов — все одного размера: название в две строки (лишнее обрезается), подвал и задержка на одной линии */
+.zm-nodes.zm-srv-nodes { grid-auto-rows: 1fr; align-items: stretch; }
+.zm-nodes.zm-srv-nodes > .zm-node { height: 100%; min-height: 78px; padding: 11px 12px 10px; gap: 8px; border-radius: 12px; }
+.zm-nodes.zm-srv-nodes > .zm-node .zm-node-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; min-height: 2.7em; max-height: 2.7em; }
+.zm-nodes.zm-srv-nodes > .zm-node .zm-lat { font-size: 12px; }
+.zm-nodes.zm-srv-nodes > .zm-node:not(.zm-active) { border-color: rgba(0,0,0,.14); box-shadow: 0 1px 2px rgba(0,0,0,.05); }
+html.zm-theme-dark .zm-nodes.zm-srv-nodes > .zm-node:not(.zm-active) { border-color: rgba(255,255,255,.16); box-shadow: none; }
+/* PodkopLite: под плитками режима — простыми словами, что делает каждый режим; выбранный подсвечен */
+.zm-mode-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr)); gap: 5px 22px; margin-top: 10px; }
+.zm-mode-row { font-size: 12.5px; line-height: 1.45; color: rgba(0,0,0,.66); }
+.zm-mode-row > b { font-weight: 700; color: rgba(0,0,0,.82); }
+.zm-mode-row.zm-mode-row-on { color: rgba(0,0,0,.86); }
+.zm-mode-row.zm-mode-row-on > b { color: #1a7f37; }
+html.zm-theme-dark .zm-mode-row { color: rgba(255,255,255,.66); }
+html.zm-theme-dark .zm-mode-row > b { color: rgba(255,255,255,.85); }
+html.zm-theme-dark .zm-mode-row.zm-mode-row-on { color: rgba(255,255,255,.88); }
+html.zm-theme-dark .zm-mode-row.zm-mode-row-on > b { color: #3fb950; }
+.zm-mode-info { font-size: 12px; opacity: .65; margin-top: 8px; line-height: 1.5; }
 .zm-node {
 	position: relative; display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
 	min-height: 64px; padding: 10px 12px; border-radius: 10px; cursor: pointer; box-sizing: border-box;
@@ -78966,7 +78984,6 @@ var callJob      = rpc.declare({ object: 'podkoplite', method: 'pl_job', expect:
 var callSrv      = rpc.declare({ object: 'podkoplite', method: 'pl_srv', expect: {} });
 var callPrx      = rpc.declare({ object: 'podkoplite', method: 'pl_prx', expect: {} });
 var callPing     = rpc.declare({ object: 'podkoplite', method: 'pl_ping', params: [ 'data' ], expect: {} });
-var callHide     = rpc.declare({ object: 'podkoplite', method: 'pl_hide', params: [ 'data' ], expect: {} });
 
 var SVC = {
 	youtube: 'YouTube',
@@ -79014,10 +79031,10 @@ var RI_LIST = [ 'youtube', 'discord', 'meta', 'instagram', 'facebook', 'whatsapp
 	'geoblock', 'block', 'news', 'anime', 'porn' ];
 
 var MODES = [
-	{ id: 'fastest',  t: 'По пингу',      h: 'podkop сам меряет задержку URL-тестом (sing-box urltest: медиана последних раундов по check-URL) и держит самый быстрый сервер из отмеченных.' },
-	{ id: 'manual',   t: 'Вручную',       h: 'Только выбранный сервер, без переключений. Упал — интернет через прокси не пойдёт.' },
-	{ id: 'failover', t: 'Если упадёт',   h: 'Работает первый сервер, остальные — резерв: включаются, когда основной перестал отвечать.' },
-	{ id: 'balance',  t: 'Баланс',        h: 'Устройства расходятся по лучшим серверам — меньше нагрузка на один.' }
+	{ id: 'fastest',  t: 'По пингу',      h: 'самый быстрый сервер из отмеченных. Стал медленнее или перестал отвечать — podkop сам включит другой из отмеченных.' },
+	{ id: 'manual',   t: 'Вручную',       h: 'всегда один выбранный сервер, без переключений. Упадёт — интернета через прокси не будет, пока не выберете рабочий.' },
+	{ id: 'failover', t: 'Если упадёт',   h: 'работает первый отмеченный сервер, остальные отмеченные — в запасе. Запасной включится, только когда основной перестанет отвечать.' },
+	{ id: 'balance',  t: 'Баланс',        h: 'устройства распределяются по лучшим отмеченным серверам, каждое держится своего. Нагрузка на один сервер меньше.' }
 ];
 
 function svcLabel(n) { return SVC[n] || n; }
@@ -79202,7 +79219,7 @@ function mainCard(st, draw) {
 		}, function() {});
 	}
 
-	// одно сохранение всей формы: его зовут кнопка «Применить» и переключатели сервисов
+	// одно сохранение всей формы: его зовут выбор режима, серверов, интервала и переключатели сервисов
 	var saveBusy = false, saveAgain = false, saveBt = null;
 	function saveAll(okText, onDone) {
 		if (saveBusy) { saveAgain = true; return; }
@@ -79284,15 +79301,14 @@ function mainCard(st, draw) {
 	var srvPane = E('div', {});
 	var subCard = E('div', {});
 	var modeBox = E('div', { 'class': 'zm-grid' });
-	var modeInfo = E('div', { 'class': 'zm-hint' });
+	var modeInfo = E('div', {});
 	var gridHead = E('div', { 'class': 'zm-hint' });
 	var gridBox = E('div', {});
-	var gridActs = E('div', {});
 	var intBox = E('div', { 'class': 'zm-actions' });
 	// что знаем о подписке и серверах (всё приходит из pl_srv / pl_prx)
-	var srvData = { subs: null, subraw: null, proxies: null, hidden: [], interval: 'auto', running: 0, loaded: false, sec: '' };
-	// состояние проверки задержки, сортировки и режима скрытия
-	var pingS = { sort: false, busy: false, done: 0, total: 0, skip: 0, res: {}, tcp: {}, why: {}, viaOf: {}, hideEdit: false, hideOrig: [] };
+	var srvData = { subs: null, subraw: null, proxies: null, interval: 'auto', running: 0, loaded: false, sec: '' };
+	// состояние проверки задержки и сортировки
+	var pingS = { sort: false, busy: false, done: 0, total: 0, skip: 0, res: {}, tcp: {}, why: {}, viaOf: {} };
 	var INTS = [ [ 'auto', 'Авто (как у провайдера)' ], [ '3h', 'Каждые 3 часа' ], [ '6h', 'Каждые 6 часов' ], [ '12h', 'Каждые 12 часов' ], [ '1d', 'Раз в сутки' ] ];
 
 	function jparse(s) {
@@ -79300,8 +79316,7 @@ function mainCard(st, draw) {
 		if (typeof s !== 'string') return s;
 		try { return JSON.parse(s); } catch (e) { return null; }
 	}
-	function isHidden(name) { return srvData.hidden.indexOf(name) >= 0; }
-	function visAll() { return S.all.filter(function(n) { return !isHidden(n.name); }); }
+	function visAll() { return S.all.slice(); }
 
 	// подписка хранит серверы: имя, ссылка, причина «не поддерживается», примечания.
 	// Теги для проверки через узел и последний замер podkop берём из clash_api get_proxies.
@@ -79352,7 +79367,6 @@ function mainCard(st, draw) {
 			srvData.subs = jparse(r.subs);
 			srvData.subraw = jparse(r.subraw);
 			srvData.proxies = jparse(pr.proxies);
-			srvData.hidden = Array.isArray(r.hidden) ? r.hidden.slice() : [];
 			srvData.sec = r.sec || '';
 			srvData.interval = r.interval || 'auto';
 			srvData.running = r.running ? 1 : 0;
@@ -79360,9 +79374,9 @@ function mainCard(st, draw) {
 			S.all = buildAll();
 			if (S.mode === 'manual') {
 				var pn = pinnedSel();
-				S.sel = (pn && !isHidden(pn)) ? [ pn ] : [];
+				S.sel = pn ? [ pn ] : [];
 			} else {
-				S.sel = S.sel.filter(function(n) { return !isHidden(n) && S.all.some(function(x) { return x.name === n; }); });
+				S.sel = S.sel.filter(function(n) { return S.all.some(function(x) { return x.name === n; }); });
 			}
 			paintState(); paintMode(); paintGrid(); paintInt();
 		}, function() {});
@@ -79445,7 +79459,7 @@ function mainCard(st, draw) {
 		}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
 	}
 
-	// режим: Авто (по пингу), Вручную, Если упадёт, Баланс
+	// режим: По пингу, Вручную, Если упадёт, Баланс
 	function paintMode() {
 		S.mode = normMode(S.mode);
 		modeBox.innerHTML = '';
@@ -79460,10 +79474,19 @@ function mainCard(st, draw) {
 			} }, m.t));
 		});
 		modeInfo.innerHTML = '';
-		modeInfo.appendChild(E('span', {}, modeOf(S.mode).h));
-		if (S.mode === 'manual') modeInfo.appendChild(E('span', {}, S.sel.length ? (' Закреплён: ' + S.sel[0] + '.') : ' Нажмите на сервер в списке, чтобы закрепить его.'));
-		else if (S.sel.length) modeInfo.appendChild(E('span', {}, ' Выбрано: ' + orderedSel().length + ' из ' + visAll().length + '.'));
-		else modeInfo.appendChild(E('span', {}, ' Ничего не отмечено — берутся все не скрытые серверы.'));
+		// что делает каждый режим — простыми словами; выбранный подсвечен
+		var legend = E('div', { 'class': 'zm-mode-legend' });
+		MODES.forEach(function(m) {
+			legend.appendChild(E('div', { 'class': 'zm-mode-row' + (m.id === S.mode ? ' zm-mode-row-on' : '') }, [
+				E('b', {}, m.t), E('span', {}, ' — ' + m.h)
+			]));
+		});
+		modeInfo.appendChild(legend);
+		var info;
+		if (S.mode === 'manual') info = S.sel.length ? ('Закреплён: ' + S.sel[0] + '.') : 'Нажмите на сервер в списке, чтобы закрепить его.';
+		else if (S.sel.length) info = 'Выбрано: ' + orderedSel().length + ' из ' + visAll().length + ' — режим работает с отмеченными.';
+		else info = 'Ничего не отмечено — берутся все серверы (' + visAll().length + ').';
+		modeInfo.appendChild(E('div', { 'class': 'zm-mode-info' }, info));
 	}
 
 	function latCls(ms) { return ms < 400 ? 'zm-lat-good' : ms < 900 ? 'zm-lat-mid' : 'zm-lat-bad'; }
@@ -79505,11 +79528,9 @@ function mainCard(st, draw) {
 	}
 
 	function srvCard(n) {
-		var hid = isHidden(n.name);
 		var sel = S.sel.indexOf(n.name) >= 0;
-		var act = pingS.hideEdit ? hid : sel;
 		var pv = pingVal(n);
-		var cls = 'zm-node' + (act ? ' zm-active' : '') + ((hid && pingS.hideEdit) || n.reason ? ' zm-node-dead' : '');
+		var cls = 'zm-node' + (sel ? ' zm-active' : '') + (n.reason ? ' zm-node-dead' : '');
 		var note = latNote(n);
 		return E('div', { 'class': cls, 'title': n.reason ? ('Не поддерживается: ' + n.reason) : (n.name + (pingS.why[n.name] ? ' — ' + pingS.why[n.name] : '') + (note ? ' · ' + note : '')), 'click': function() { clickSrv(n); } }, [
 			E('div', { 'class': 'zm-node-name' }, [ n.name ]),
@@ -79522,41 +79543,23 @@ function mainCard(st, draw) {
 
 	function paintGrid() {
 		gridBox.innerHTML = '';
-		gridActs.innerHTML = '';
 		gridHead.textContent = '';
 		var noCfg = visAll().filter(function(n) { return !n.tag && !n.reason; }).length;
 		gridHead.appendChild(E('span', {}, S.all.length
-			? ('Серверы: ' + visAll().length + (srvData.hidden.length ? ' · скрыто ' + srvData.hidden.length : '') + (noCfg ? ' · не в конфигурации podkop ' + noCfg : ''))
+			? ('Серверы: ' + visAll().length + (noCfg ? ' · не в конфигурации podkop ' + noCfg : ''))
 			: ''));
 		if (!S.all.length) {
 			gridBox.appendChild(hint(srvData.loaded ? 'В подписке пока нет серверов — нажмите «Обновить».' : 'Список серверов ещё не загружен.'));
 		} else {
-			var vis = pingS.hideEdit ? S.all.slice() : visAll();
-			if (!vis.length) gridBox.appendChild(hint('Все серверы скрыты. Нажмите «Вернуть скрытые», чтобы показать их снова.'));
-			else {
-				if (pingS.sort && !pingS.hideEdit) vis.sort(byPingName);
-				var g = E('div', { 'class': 'zm-nodes' });
-				vis.forEach(function(n) { g.appendChild(srvCard(n)); });
-				gridBox.appendChild(g);
-			}
-		}
-		if (pingS.hideEdit) {
-			gridActs.appendChild(btn('Сохранить', 'cbi-button-positive', hideSave));
-			gridActs.appendChild(btn('Отмена', 'cbi-button', hideCancel));
-			gridActs.appendChild(hint('Нажмите на сервер, чтобы скрыть его или вернуть. Скрытые не показываются в списке и не попадают в выбранные.'));
-		} else {
-			gridActs.appendChild(btn('Скрыть лишние серверы…', 'cbi-button', startHide));
-			if (srvData.hidden.length) gridActs.appendChild(btn('Вернуть скрытые (' + srvData.hidden.length + ')', 'cbi-button', unhideAll));
+			var vis = visAll();
+			if (pingS.sort) vis.sort(byPingName);
+			var g = E('div', { 'class': 'zm-nodes zm-srv-nodes' });
+			vis.forEach(function(n) { g.appendChild(srvCard(n)); });
+			gridBox.appendChild(g);
 		}
 	}
 
 	function clickSrv(n) {
-		if (pingS.hideEdit) {
-			var hi = srvData.hidden.indexOf(n.name);
-			if (hi >= 0) srvData.hidden.splice(hi, 1); else srvData.hidden.push(n.name);
-			paintGrid();
-			return;
-		}
 		if (n.reason) { zm.toast('Сервер не поддерживается podkop: ' + n.reason, 'warn'); return; }
 		if (S.mode === 'manual') S.sel = [ n.name ];
 		else {
@@ -79565,28 +79568,6 @@ function mainCard(st, draw) {
 		}
 		paintGrid(); paintMode();
 		saveAll(S.mode === 'manual' ? ('Закреплён: ' + n.name) : ('Серверов выбрано: ' + S.sel.length));
-	}
-
-	function startHide() { pingS.hideOrig = srvData.hidden.slice(); pingS.hideEdit = true; paintGrid(); paintState(); }
-	function hideCancel() { srvData.hidden = pingS.hideOrig.slice(); pingS.hideEdit = false; paintGrid(); paintState(); }
-	function hideSave() {
-		pingS.hideEdit = false;
-		S.sel = S.sel.filter(function(n) { return !isHidden(n); });
-		callHide(JSON.stringify({ hidden: srvData.hidden.join('\n') })).then(function(r) {
-			if (r.error) { zm.toast(r.error, 'error'); return; }
-			zm.toast(srvData.hidden.length ? ('Скрыто серверов: ' + srvData.hidden.length) : 'Скрытых серверов нет', 'ok');
-			paintGrid(); paintMode(); paintState();
-			saveAll('Скрытие сохранено');
-		}, function() { zm.toast('Роутер не ответил', 'error'); });
-	}
-	function unhideAll() {
-		srvData.hidden = [];
-		pingS.hideEdit = false;
-		callHide(JSON.stringify({ hidden: '' })).then(function(r) {
-			if (r.error) { zm.toast(r.error, 'error'); return; }
-			paintGrid(); paintMode(); paintState();
-			saveAll('Все серверы снова видны');
-		}, function() { zm.toast('Роутер не ответил', 'error'); });
 	}
 
 	// селектор правила podkop (podkop_tags.rules.<sec>.selector)
@@ -79735,7 +79716,7 @@ function mainCard(st, draw) {
 
 	srvPane.appendChild(card('Подписка', [ subCard ]));
 	srvPane.appendChild(card('Режим', [ modeBox, modeInfo ]));
-	srvPane.appendChild(card('Серверы', [ gridHead, gridBox, gridActs ]));
+	srvPane.appendChild(card('Серверы', [ gridHead, gridBox ]));
 	srvPane.appendChild(card('Обновлять подписку', [
 		hint('Как часто podkop скачивает список серверов заново. «Авто» — как просит провайдер, иначе раз в сутки.'),
 		intBox,
@@ -79901,15 +79882,9 @@ function mainCard(st, draw) {
 	panes = { sub: subPane, srv: srvPane, svc: svcPane, ctl: ctlPane };
 	body = E('div', {}, [ subPane, srvPane, svcPane, ctlPane ]);
 
-	var saveBar = E('div', { 'class': 'zm-actions' }, [
-		btn('Применить', 'cbi-button-positive', function() { saveAll(); }),
-		btn('Перечитать из роутера', 'cbi-button', refresh)
-	]);
-
 	var root = E('div', {});
 	root.appendChild(tabBar);
 	root.appendChild(body);
-	root.appendChild(saveBar);
 	paintTabs();
 	paintPanes();
 
