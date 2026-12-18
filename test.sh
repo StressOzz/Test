@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.132
+# Version: 5.133
 ZM_VERSION_EOF
 set -e
 
@@ -79224,7 +79224,7 @@ function mainCard(st, draw) {
 			if (r.error) { zm.toast(r.error, 'error'); fin(false); return; }
 			if (r.reload && r.reload !== 'ok') zm.toast('podkop вернул ошибку: ' + (r.message || r.reload), 'warn', 8000);
 			else zm.toast(okText || ('Применено: ' + r.count + ' сервер(ов), режим ' + modeOf(S.mode).t.toLowerCase()), 'ok', 5000);
-			pingS.res = {}; pingS.tcp = {}; pingS.why = {}; pingS.skip = 0; pingS.via = '';
+			pingS.res = {}; pingS.tcp = {}; pingS.why = {}; pingS.skip = 0; pingS.viaOf = {};
 			paintGrid(); paintState();
 			fin(true);
 		}, function() { zm.toast('Роутер не ответил', 'error'); fin(false); });
@@ -79292,7 +79292,7 @@ function mainCard(st, draw) {
 	// что знаем о подписке и серверах (всё приходит из pl_srv / pl_prx)
 	var srvData = { subs: null, subraw: null, proxies: null, hidden: [], interval: 'auto', running: 0, loaded: false, sec: '' };
 	// состояние проверки задержки, сортировки и режима скрытия
-	var pingS = { sort: false, busy: false, done: 0, total: 0, skip: 0, res: {}, tcp: {}, why: {}, via: '', hideEdit: false, hideOrig: [] };
+	var pingS = { sort: false, busy: false, done: 0, total: 0, skip: 0, res: {}, tcp: {}, why: {}, viaOf: {}, hideEdit: false, hideOrig: [] };
 	var INTS = [ [ 'auto', 'Авто (как у провайдера)' ], [ '3h', 'Каждые 3 часа' ], [ '6h', 'Каждые 6 часов' ], [ '12h', 'Каждые 12 часов' ], [ '1d', 'Раз в сутки' ] ];
 
 	function jparse(s) {
@@ -79431,7 +79431,7 @@ function mainCard(st, draw) {
 		]));
 		subCard.appendChild(hint('Быстрые — первыми, неотвечающие — в конце.'));
 		subCard.appendChild(hint('Задержка — это не ICMP-пинг: sing-box меряет URL-тест — время от начала соединения через сервер до ответа на HEAD-запрос по check-URL из настроек podkop (https, /generate_204).'));
-		subCard.appendChild(hint('Серверы в конфигурации podkop (входят в правило): кнопка «Проверить задержку» делает один раунд URL-теста правила (podkop clash_api get_group_latency) — как кнопка проверки в podkop. sing-box берёт URL из списка URL-теста по кругу (при неудаче — следующий); на карточке — медиана последних раундов (столько, сколько URL проверки): по ней группа и выбирает сервер. Раунд длится 12 с, а тестов разом в sing-box всего 4 — кто не успел или не ответил, будет «нет ответа в раунде». Если раунд уже идёт (в ответе {}), серверы проверяются по одному (get_proxy_latency: один URL, при неудаче второй, до 5 с на URL); такой одиночный замер на выбор группы не влияет.'));
+		subCard.appendChild(hint('Серверы в конфигурации podkop (входят в правило): кнопка «Проверить задержку» делает один раунд URL-теста правила (podkop clash_api get_group_latency) — как кнопка проверки в podkop. sing-box берёт URL из списка URL-теста по кругу (при неудаче — следующий); на карточке — медиана последних раундов (столько, сколько URL проверки): по ней группа и выбирает сервер. Раунд длится 12 с, а тестов разом в sing-box всего 4 (probeSlots) — на длинном списке он успевает проверить не всех. Кого раунд не успел, страница спрашивает по одному (get_proxy_latency: один URL, при неудаче второй, до 5 с на URL) — эти замеры идут мимо probeSlots; такой одиночный замер на выбор группы не влияет (у сервера со сглаженной медианой его история не перезаписывается). «Нет ответа» остаётся только у тех, кто не ответил и в раунде, и по одному. Если раунд уже идёт (в ответе {}), так же по одному проверяются все.'));
 		subCard.appendChild(hint('Серверы не из конфигурации podkop: TCP-соединение с адресом сервера с роутера (curl time_connect — только рукопожатие, без TLS/HTTP и не через узел), на карточке «мс TCP». Число без пометки «мс TCP», показанное до проверки, — последний замер из истории sing-box (get_proxies → history), не сейчас.'));
 	}
 
@@ -79494,10 +79494,10 @@ function mainCard(st, draw) {
 	function latNote(n) {
 		if (typeof pingS.res[n.name] === 'number') {
 			if (pingS.res[n.name] > 0) {
-				if (pingS.via === 'round') return 'раунд URL-теста правила (get_group_latency): задержка URL-теста через сервер; медиана последних раундов, по ней выбирает группа sing-box';
+				if (pingS.viaOf[n.name] === 'round') return 'раунд URL-теста правила (get_group_latency): задержка URL-теста через сервер; медиана последних раундов, по ней выбирает группа sing-box';
 				return 'одиночный URL-тест через сервер (get_proxy_latency: один URL, при неудаче второй, до 5 с на URL)';
 			}
-			return pingS.via === 'round' ? 'раунд URL-теста правила (get_group_latency)' : 'одиночный замер через сервер (get_proxy_latency)';
+			return pingS.viaOf[n.name] === 'round' ? 'раунд URL-теста правила (get_group_latency)' : 'одиночный замер через сервер (get_proxy_latency)';
 		}
 		if (typeof pingS.tcp[n.name] === 'number') return pingS.tcp[n.name] > 0 ? 'TCP-соединение с адресом сервера с роутера (curl time_connect): без TLS/HTTP и не через узел' : 'TCP до адреса сервера с роутера (curl time_connect): ответа нет';
 		if (typeof n.delay === 'number' && n.delay > 0) return 'последний замер из истории sing-box (get_proxies → history), не сейчас';
@@ -79606,7 +79606,7 @@ function mainCard(st, draw) {
 		if (pingS.busy) return;
 		var vis = visAll().filter(function(n) { return !n.reason; });
 		if (!vis.length) { zm.toast('Нет серверов для проверки', 'warn'); return; }
-		pingS.busy = true; pingS.done = 0; pingS.total = 0; pingS.skip = 0; pingS.res = {}; pingS.tcp = {}; pingS.why = {}; pingS.via = '';
+		pingS.busy = true; pingS.done = 0; pingS.total = 0; pingS.skip = 0; pingS.res = {}; pingS.tcp = {}; pingS.why = {}; pingS.viaOf = {};
 		paintState(); paintGrid();
 		var q = [], tq = [];
 		vis.forEach(function(n) {
@@ -79639,45 +79639,57 @@ function mainCard(st, draw) {
 			if (pingS.done >= pingS.total) { probeDone(); return; }
 			paintGrid(); paintState();
 		}
-		function each() {
-			pingS.via = 'single';
+		// По одному: podkop clash_api get_proxy_latency. Clash API зовёт URL-тест напрямую
+		// (urltest.URLTest), мимо probeSlots sing-box — тех четырёх мест на весь процесс, из-за которых
+		// раунд группы за 12 с успевает проверить не всех. Этим добираем серверы, которых раунд не спросил:
+		// их отсутствие в ответе раунда — не «не отвечает».
+		function each(list) {
 			var next = 0, active = 0, PAR = 6;
 			function worker() {
-				while (active < PAR && next < q.length) {
+				while (active < PAR && next < list.length) {
 					(function(x) {
 						active++;
 						callPing(JSON.stringify({ tags: [ x.tag ], timeout: 5000 })).then(function(r) {
+							pingS.viaOf[x.name] = 'single';
 							if (r && r.error) { if (!said) { said = 1; zm.toast(r.error, 'error'); } pingS.res[x.name] = 0; return; }
 							var res = (r && r.res) || {}, why = (r && r.why) || {};
 							var d = res[x.tag];
 							pingS.res[x.name] = (typeof d === 'number' && d > 0) ? d : 0;
-							if (why[x.tag]) pingS.why[x.name] = String(why[x.tag]);
-						}, function() { pingS.res[x.name] = 0; pingS.why[x.name] = 'роутер не ответил'; }).then(function() {
+							if (typeof d === 'number' && d > 0) delete pingS.why[x.name];
+							else if (why[x.tag]) pingS.why[x.name] = String(why[x.tag]);
+							else pingS.why[x.name] = 'одиночный замер: ответа не было';
+						}, function() { pingS.viaOf[x.name] = 'single'; pingS.res[x.name] = 0; pingS.why[x.name] = 'роутер не ответил'; }).then(function() {
 							active--; pingS.done++;
 							finish();
 							worker();
 						});
-					})(q[next++]);
+					})(list[next++]);
 				}
 			}
 			worker();
 		}
 		var sel = ruleSelector();
-		if (!sel) { each(); return; }
+		if (!sel) { each(q); return; }
 		callPing(JSON.stringify({ group: sel, timeout: 12000 })).then(function(r) {
 			if (r && r.error) { if (!said) { said = 1; zm.toast(r.error, 'error'); } }
 			var res = (r && r.res) || {}, any = false;
 			Object.keys(res).forEach(function(k) { if (typeof res[k] === 'number' && res[k] > 0) any = true; });
-			if (!any) { each(); return; }
-			pingS.via = 'round';
+			if (!any) { each(q); return; }
+			var missing = [];
 			q.forEach(function(x) {
 				var d = res[x.tag];
-				pingS.res[x.name] = (typeof d === 'number' && d > 0) ? d : 0;
-				if (!(typeof d === 'number' && d > 0)) pingS.why[x.name] = 'в раунде URL-теста ответа не было: сервер не ответил или не успел провериться (12 с на раунд, в sing-box 4 теста разом)';
-				pingS.done++;
+				if (typeof d === 'number' && d > 0) {
+					pingS.res[x.name] = d; pingS.viaOf[x.name] = 'round'; pingS.done++;
+				} else {
+					// раунд ограничен 12 с и четырьмя тестами разом (probeSlots): сервер мог просто не успеть —
+					// спрашиваем его отдельно, а не показываем «нет ответа»
+					missing.push(x);
+					pingS.why[x.name] = 'раунд URL-теста не успел его проверить (12 с, 4 теста разом в sing-box) — проверяется по одному';
+				}
 			});
 			finish();
-		}, function() { each(); });
+			if (missing.length) each(missing);
+		}, function() { each(q); });
 	}
 
 	// Серверы не из конфигурации podkop: TCP до их адреса с роутера.
