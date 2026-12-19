@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.143
+# Version: 5.144
 ZM_VERSION_EOF
 set -e
 
@@ -79362,11 +79362,17 @@ function mainCard(st, draw) {
 			box.appendChild(E('div', { 'class': 'zm-tile' + (on ? ' zm-active' : ''), 'style': 'flex:1 1 120px', 'click': function() { if (on) return; onPick(it[0]); } }, it[1]));
 		});
 	}
-	// что выбрано и что закреплено — строка в карточке «Подписка»
-	function modeSummary() {
-		if (S.mode === 'manual') return S.sel.length ? ('Закреплён: ' + S.sel[0] + '.') : 'Нажмите на сервер в списке, чтобы закрепить его.';
-		if (S.sel.length) return 'Выбрано: ' + orderedSel().length + ' из ' + visAll().length + ' — режим работает с отмеченными.';
-		return 'Ничего не отмечено — берутся все серверы (' + visAll().length + ').';
+	// что отмечено дополнительно (кроме сервера, который работает сейчас) — строка под «Сейчас работает»
+	function modeSummary(pin) {
+		if (!S.sel.length) {
+			if (S.mode === 'manual') return 'Нажмите на сервер в списке, чтобы закрепить его.';
+			return 'Ничего не отмечено — берутся все серверы (' + visAll().length + ').';
+		}
+		var rest = orderedSel().filter(function(n) { return n !== pin; });
+		if (!rest.length) return '';
+		var SHOW = 12;
+		if (rest.length > SHOW && rest.length >= visAll().filter(function(n) { return n.name !== pin; }).length) return 'Дополнительно выбраны: все остальные (' + rest.length + ').';
+		return 'Дополнительно выбраны: ' + rest.slice(0, SHOW).join(', ') + (rest.length > SHOW ? ' и ещё ' + (rest.length - SHOW) : '');
 	}
 
 	function refresh() { return callStatus().then(function(s) { draw(s || {}); }); }
@@ -79518,18 +79524,22 @@ function mainCard(st, draw) {
 		return out;
 	}
 
-	// Закреплённый сервер («Вручную») — это выбор селектора правила podkop
-	// (podkop clash_api get_proxies: proxies[selector].now); в конфигурации podkop теперь все серверы,
-	// поэтому закреплённый берётся оттуда, а не из списка include
+	// Сервер, через который идёт трафик сейчас: выбор селектора правила podkop
+	// (podkop clash_api get_proxies: proxies[selector].now). «Вручную» — селектор указывает прямо
+	// на сервер; «По пингу» — на группу URL-теста, у которой свой now — уже сервер.
 	function pinnedSel() {
 		var pr = srvData.proxies || {}, tg = pr.podkop_tags || {}, rl = tg.rules || {};
-		var sec = srvData.sec || 'main', r = rl[sec] || null, sel = '', k;
+		var sec = srvData.sec || 'main', r = rl[sec] || null, sel = '', k, px = pr.proxies || {};
 		if (r && r.selector) sel = r.selector;
 		if (!sel) for (k in rl) if (rl[k] && rl[k].selector) { sel = rl[k].selector; break; }
-		var g = sel ? ((pr.proxies || {})[sel] || null) : null;
+		var g = sel ? (px[sel] || null) : null;
 		var t = (g && g.now) ? String(g.now) : '';
-		if (!t || t === sel) return '';
-		for (var i = 0; i < S.all.length; i++) if (S.all[i].tag === t) return S.all[i].name;
+		for (var d = 0; d < 4 && t; d++) {
+			for (var i = 0; i < S.all.length; i++) if (S.all[i].tag === t) return S.all[i].name;
+			var nxt = (px[t] && px[t].now) ? String(px[t].now) : '';
+			if (!nxt || nxt === t) break;
+			t = nxt;
+		}
 		return '';
 	}
 
@@ -79607,14 +79617,12 @@ function mainCard(st, draw) {
 		// активный сервер — крупной строкой: сразу видно, какой сервер сейчас работает.
 		// «Вручную» — закреплённый, в остальных режимах — тот, что выбрал селектор правила (sing-box: proxies[selector].now)
 		var pin = (S.mode === 'manual' && S.sel.length) ? String(S.sel[0]) : pinnedSel();
-		if (pin) subCard.appendChild(E('div', { 'class': 'zm-pin-now' }, [
+		subCard.appendChild(E('div', { 'class': 'zm-pin-now' }, [
 			E('span', { 'class': 'zm-pin-now-l' }, 'Сейчас работает'),
-			E('span', { 'class': 'zm-pin-now-v' }, pin)
+			E('span', { 'class': 'zm-pin-now-v' }, pin || '—')
 		]));
-		else {
-			var sum = modeSummary();
-			if (sum) subCard.appendChild(E('div', { 'class': 'zm-mode-info', 'style': 'margin:0 0 8px' }, sum));
-		}
+		var sum = modeSummary(pin);
+		if (sum) subCard.appendChild(E('div', { 'class': 'zm-mode-info', 'style': 'margin:0 0 8px' }, sum));
 		if (s.error) subCard.appendChild(hint('Последняя попытка: ' + s.error));
 		if (s.busy) subCard.appendChild(hint('Список скачивается…'));
 		subCard.appendChild(E('div', { 'class': 'zm-actions' }, [
