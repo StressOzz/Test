@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.145
+# Version: 5.121
 ZM_VERSION_EOF
 set -e
 
@@ -25312,13 +25312,19 @@ FS2_OVRG="${FS2_OVRG:-}"
 FS2_OVRD="${FS2_OVRD:-}"
 
 FS2_LUAMAP="quic_upgrade|quic-upgrade.lua
-wssize_compensate|wssize-compensate.lua
 wssize_first_retry|wssize-retry.lua
 wssize_retry|wssize-retry.lua"
 
 FS2_YTWS_DEF="ws-disorder"
-FS2_YTWS_OPTS='--lua-init=@"..\lua\wssize-compensate.lua" --lua-init=@"..\lua\wssize-retry.lua"'
-FS2_YTWS_BASE='--name=GooglevideoWS --ipcache-hostname=1 --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello'
+# Профиль YouTube WS больше не зашит в скрипт: перед каждой конвертацией он берётся из
+# service.bat репозитория Flowseal (_fs2_ws_dyn), а это — запасной вариант, если
+# service.bat не скачался. Актуально на коммит 25e5ea9: wssize-compensate.lua удалён,
+# вместо него штатная wssize_fixer из zapret-antidpi.lua.
+FS2_YTWS_OPTS='--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"..\lua\wssize-retry.lua"'
+FS2_YTWS_BASE='--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 --payload=tls_client_hello'
+FS2_WS_OPTS="$FS2_YTWS_OPTS"
+FS2_WS_PROF="$FS2_YTWS_BASE"
+FS2_WS_DYN=0
 
 
 FS2_ROLES="user|list_hosts_user|zapret_hosts_user.txt
@@ -25792,7 +25798,83 @@ _fs2_enc() {
 	printf '%s' "$1" | sed 's/ /%20/g; s/(/%28/g; s/)/%29/g'
 }
 
+_fs2_ws_defaults() {
+	FS2_WS_OPTS="$FS2_YTWS_OPTS"
+	FS2_WS_PROF="$FS2_YTWS_BASE"
+}
+
+# Взять из service.bat Flowseal актуальные YoutubeWSOptions / YoutubeWSProfile и действия
+# режимов (call :youtube_ws_mode <режим> "<действия>" "<доп.аргументы>"). Вызывается перед
+# каждой конвертацией — изменения в репозитории подхватываются на лету.
+_fs2_ws_dyn() {
+	local f="$FS2_DIR/service.bat" tmp="$FS2_DIR/service.bat.zmdl" u
+	[ "${FS2_WS_DYN:-0}" = 1 ] && return 0
+	mkdir -p "$FS2_DIR" 2>/dev/null
+	for u in \
+		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/service.bat" \
+		"$GH_RAW/$FS2_REPO/refs/heads/$FS2_BRANCH/service.bat" \
+		"https://cdn.jsdelivr.net/gh/$FS2_REPO@$FS2_BRANCH/service.bat"; do
+		rm -f "$tmp" 2>/dev/null
+		if _zm_fetch "$u" "$tmp" 25 && grep -q 'YoutubeWSProfile=' "$tmp" 2>/dev/null; then
+			mv -f "$tmp" "$f" 2>/dev/null
+			break
+		fi
+	done
+	rm -f "$tmp" 2>/dev/null
+	if [ ! -s "$f" ]; then
+		_fs2_ws_defaults
+		FS2_WS_DYN=1
+		return 1
+	fi
+	tr -d '\r' < "$f" | awk -F'"' '
+		function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+		/^[ \t]*set[ \t]+"YoutubeWSOptions=/ {
+			v = $0; sub(/^[ \t]*set[ \t]+"YoutubeWSOptions=/, "", v); sub(/"[ \t]*$/, "", v)
+			if (v != "") print "OPTS\t" v; next
+		}
+		/^[ \t]*set[ \t]+"YoutubeWSProfile=/ {
+			v = $0; sub(/^[ \t]*set[ \t]+"YoutubeWSProfile=/, "", v); sub(/"[ \t]*$/, "", v)
+			if (v != "") print "PROF\t" v; next
+		}
+		/^[ \t]*call[ \t]+:youtube_ws_mode[ \t]/ {
+			nm = $0; sub(/^[ \t]*call[ \t]+:youtube_ws_mode[ \t]+/, "", nm)
+			if (index(nm, "\"") > 0) sub(/[ \t]*".*$/, "", nm)
+			nm = trim(nm)
+			if (nm == "") next
+			print "MODE\t" nm "\t" $2 "\t" $4; next
+		}' > "$FS2_DIR/ws.dyn" 2>/dev/null
+	FS2_WS_OPTS="$(awk -F'\t' '$1 == "OPTS" && $2 != "" { print $2; exit }' "$FS2_DIR/ws.dyn" 2>/dev/null)"
+	FS2_WS_PROF="$(awk -F'\t' '$1 == "PROF" && $2 != "" { print $2; exit }' "$FS2_DIR/ws.dyn" 2>/dev/null)"
+	awk -F'\t' '$1 == "MODE" { print $2 "\t" $3 "\t" $4 }' "$FS2_DIR/ws.dyn" 2>/dev/null > "$FS2_DIR/ws.modes"
+	if [ -z "$FS2_WS_PROF" ]; then
+		_fs2_ws_defaults
+		FS2_WS_DYN=1
+		return 1
+	fi
+	[ -n "$FS2_WS_OPTS" ] || FS2_WS_OPTS="$FS2_YTWS_OPTS"
+	FS2_WS_DYN=1
+	return 0
+}
+
+# Подставить в строку из service.bat действия выбранного режима и убрать прочие %Переменные%
+_fs2_ws_sub() {
+	FS2_WSS="$1" FS2_WSM="$2" FS2_WSA="$(_fs2_ytws_act "$2")" FS2_WSE="$(_fs2_ytws_extra "$2")" awk 'BEGIN {
+		s = ENVIRON["FS2_WSS"]
+		gsub(/%YoutubeWSActions%/, ENVIRON["FS2_WSA"], s)
+		gsub(/%YoutubeWSExtra%/, ENVIRON["FS2_WSE"], s)
+		gsub(/%[A-Za-z][A-Za-z0-9]*%/, "", s)
+		gsub(/[ \t][ \t]+/, " ", s)
+		sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s)
+		printf "%s", s
+	}'
+}
+
 _fs2_ytws_act() {
+	local a=""
+	if [ -s "$FS2_DIR/ws.modes" ]; then
+		a="$(awk -F'\t' -v M="$1" '$1 == M { print $2; exit }' "$FS2_DIR/ws.modes" 2>/dev/null)"
+	fi
+	if [ -n "$a" ]; then printf '%s' "$a"; return; fi
 	case "$1" in
 		ws-fake)
 			printf '%s' '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=rnd:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=rnd' ;;
@@ -25803,12 +25885,42 @@ _fs2_ytws_act() {
 	esac
 }
 
+_fs2_ytws_extra() {
+	local a=""
+	if [ -s "$FS2_DIR/ws.modes" ]; then
+		a="$(awk -F'\t' -v M="$1" '$1 == M { print $3; exit }' "$FS2_DIR/ws.modes" 2>/dev/null)"
+	fi
+	if [ -n "$a" ]; then printf '%s' "$a"; return; fi
+	case "$1" in
+		ws-fake) printf '%s' '--blob=gz:0x00000000' ;;
+	esac
+}
+
+# Глобальные аргументы профиля WS: как в service.bat — YoutubeWSOptions плюс YoutubeWSExtra
+_fs2_ws_opts_for() {
+	local raw="${FS2_WS_OPTS:-$FS2_YTWS_OPTS}" s e
+	s="$(_fs2_ws_sub "$raw" "$1")"
+	case "$raw" in
+		*%YoutubeWSExtra%*) ;;
+		*) e="$(_fs2_ytws_extra "$1")"; [ -n "$e" ] && s="$s $e" ;;
+	esac
+	printf '%s' "$s"
+}
+
+# Сам профиль GooglevideoWS из service.bat с подставленными действиями режима
+_fs2_ws_prof_for() {
+	_fs2_ws_sub "${FS2_WS_PROF:-$FS2_YTWS_BASE}" "$1"
+}
+
 _fs2_ytws_prep() {
-	local src="$1" dst="$ZM_STATE_DIR/fs2.pre.$$" opts="" prof=""
+	local src="$1" dst="$ZM_STATE_DIR/fs2.pre.$$" opts="" prof="" m
 	mkdir -p "$ZM_STATE_DIR" 2>/dev/null
 	if [ "${FS2_YTWS:-}" != "disabled" ]; then
-		opts="$FS2_YTWS_OPTS"
-		prof="$FS2_YTWS_BASE $(_fs2_ytws_act "${FS2_YTWS:-$FS2_YTWS_DEF}") --blob=gz:0x00000000 --new"
+		[ "${FS2_WS_DYN:-0}" = 1 ] || _fs2_ws_dyn
+		m="${FS2_YTWS:-$FS2_YTWS_DEF}"
+		opts="$(_fs2_ws_opts_for "$m")"
+		prof="$(_fs2_ws_prof_for "$m")"
+		case "$prof" in *--new) ;; *) prof="$prof --new" ;; esac
 	fi
 	YSOPTS="$opts" YSPROF="$prof" awk '
 		function rep(s, p, v,   i) {
@@ -25821,8 +25933,15 @@ _fs2_ytws_prep() {
 }
 
 _fs2_ytws_set() {
-	case "$1" in
-		disabled|ws-fake|ws-disorder|ws-disorder2) FS2_YTWS="$1" ;;
+	local m="$1"
+	case "$m" in
+		disabled) FS2_YTWS="$m"; return ;;
+	esac
+	if [ -s "$FS2_DIR/ws.modes" ] && awk -F'\t' -v M="$m" '$1 == M { f = 1 } END { exit(f ? 0 : 1) }' "$FS2_DIR/ws.modes" 2>/dev/null; then
+		FS2_YTWS="$m"; return
+	fi
+	case "$m" in
+		ws-fake|ws-disorder|ws-disorder2) FS2_YTWS="$m" ;;
 		*) FS2_YTWS="$FS2_YTWS_DEF" ;;
 	esac
 }
@@ -25947,9 +26066,32 @@ _ws_enabled() {
 # WS-профиль не включался, а 50-wssize.sh не устанавливался. Теперь секция
 # пишется самим патчем ровно в том виде, который подтверждён Flowseal.
 
+_ws_lua_names() {
+	local s n
+	s="$(printf '%s %s' "${FS2_WS_OPTS:-}" "${FS2_WS_PROF:-}")"
+	n="$(printf '%s\n' "$s" | grep -oE 'lua-init=@[^ "]+' | sed 's/.*[\\/]//' | awk 'NF && !seen[$0]++')"
+	[ -n "$n" ] || n="wssize-retry.lua"
+	printf '%s\n' "$n"
+}
+
+_ws_fixer_ok() {
+	local f
+	case "${FS2_WS_PROF:-} ${FS2_WS_OPTS:-}" in
+		*wssize_fixer*) ;;
+		*) return 0 ;;
+	esac
+	for f in /opt/zapret2/lua/zapret-antidpi.lua "${FS2_LUA:-}/zapret-antidpi.lua"; do
+		[ -s "$f" ] || continue
+		grep -q 'function wssize_fixer' "$f" 2>/dev/null && return 0
+	done
+	return 1
+}
+
 _ws_lua_ready() {
 	local n hit
-	for n in wssize-retry.lua wssize-compensate.lua; do
+	WS_LUA_LIST=""
+	_ws_fixer_ok || return 1
+	for n in $(_ws_lua_names); do
 		hit=""
 		if command -v _fs2_lua_fetch >/dev/null 2>&1 && _fs2_lua_fetch "$n"; then
 			hit="$FS2_LUA_HIT"
@@ -25959,58 +26101,33 @@ _ws_lua_ready() {
 			hit="$FS2_LUA/$n"
 		fi
 		[ -n "$hit" ] || return 1
-		case "$n" in
-			wssize-retry.lua) WS_LUA_RETRY="$hit" ;;
-			wssize-compensate.lua) WS_LUA_COMP="$hit" ;;
-		esac
+		WS_LUA_LIST="$WS_LUA_LIST$(_fs2_lua_sec "$n")$(printf '\t')$hit
+"
 	done
-	[ -n "$WS_LUA_RETRY" ] && [ -n "$WS_LUA_COMP" ]
+	[ -n "$WS_LUA_LIST" ]
 }
 
 _ws_script_lines() {
-	case "$1" in
-		ws-disorder2)
-			printf '%s\n' \
-				'--name=GooglevideoWS' \
-				'--ipcache-hostname=1' \
-				'--hostlist-domains=googlevideo.com' \
-				'--payload=all' \
-				'--in-range=-s1' \
-				'--lua-desync=wssize_first_retry' \
-				'--lua-desync=wssize_compensate' \
-				'--in-range=x' \
-				'--lua-desync=wssize:wsize=1:scale=1' \
-				'--payload=tls_client_hello' \
-				'--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=seq:ip_id_conn' ;;
-		ws-fake)
-			printf '%s\n' \
-				'--name=GooglevideoWS' \
-				'--ipcache-hostname=1' \
-				'--hostlist-domains=googlevideo.com' \
-				'--payload=all' \
-				'--in-range=-s1' \
-				'--lua-desync=wssize_first_retry' \
-				'--lua-desync=wssize_compensate' \
-				'--in-range=x' \
-				'--lua-desync=wssize:wsize=1:scale=1' \
-				'--payload=tls_client_hello' \
-				'--blob=gz:0x00000000' \
-				'--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=rnd:repeats=5' \
-				'--lua-desync=multidisorder:pos=1,midsld:ip_id=rnd' ;;
-		*)
-			printf '%s\n' \
-				'--name=GooglevideoWS' \
-				'--ipcache-hostname=1' \
-				'--hostlist-domains=googlevideo.com' \
-				'--payload=all' \
-				'--in-range=-s1' \
-				'--lua-desync=wssize_first_retry' \
-				'--lua-desync=wssize_compensate' \
-				'--in-range=x' \
-				'--lua-desync=wssize:wsize=1:scale=1' \
-				'--payload=tls_client_hello' \
-				'--lua-desync=multidisorder:pos=1,midsld-1:ip_id=seq:ip_id_conn' ;;
+	local m="${1:-$FS2_YTWS_DEF}" s e
+	[ "${FS2_WS_DYN:-0}" = 1 ] || _fs2_ws_dyn
+	s="$(_fs2_ws_prof_for "$m")"
+	e="$(_fs2_ytws_extra "$m")"
+	case "$s" in
+		*"$e"*) ;;
+		*) [ -n "$e" ] && s="$s $e" ;;
 	esac
+	[ -n "$s" ] || return 1
+	printf '%s\n' "$s" | awk '{
+		cur = ""; q = ""
+		for (i = 1; i <= length($0); i++) {
+			c = substr($0, i, 1)
+			if (q != "") { if (c == q) q = ""; else cur = cur c }
+			else if (c == "\"" || c == "\047") q = c
+			else if (c == " " || c == "\t") { if (cur != "") { print cur; cur = "" } }
+			else cur = cur c
+		}
+		if (cur != "") print cur
+	}' | grep -v '^--new$' | grep -v '^--lua-init='
 }
 
 # переписать секцию GooglevideoWS в каноническом виде (убрать старые блоки)
@@ -26020,7 +26137,7 @@ _ws_section_write() {
 	script="$(_ws_script_lines "$v")" || return 1
 	[ -n "$script" ] || return 1
 	tmp="$f.wsw.$$"
-	WSSEC="$script" WSLR="${WS_LUA_RETRY:-}" WSLC="${WS_LUA_COMP:-}" awk '
+	WSSEC="$script" WSLUA="$WS_LUA_LIST" awk '
 		function q(s) { gsub(/\047/, "", s); gsub(/"/, "", s); return s }
 		BEGIN {
 			n = split(ENVIRON["WSSEC"], L, "\n")
@@ -26033,16 +26150,22 @@ _ws_section_write() {
 			for (i = 1; i <= n; i++) sec = sec (i > 1 ? "\n" : "") L[i]
 			sec = sec "\047\n\n"
 			full = ""
-			if (ENVIRON["WSLR"] != "")
-				full = full "config luascript \047lua_wssize_retry\047\n\toption path \047" ENVIRON["WSLR"] "\047\n\toption enabled \0471\047\n\n"
-			if (ENVIRON["WSLC"] != "")
-				full = full "config luascript \047lua_wssize_compensate\047\n\toption path \047" ENVIRON["WSLC"] "\047\n\toption enabled \0471\047\n\n"
+			m = split(ENVIRON["WSLUA"], LA, "\n")
+			for (i = 1; i <= m; i++) {
+				if (LA[i] == "") continue
+				split(LA[i], pp, "\t")
+				if (pp[1] == "" || pp[2] == "") continue
+				KILL[pp[1]] = 1
+				full = full "config luascript \047" pp[1] "\047\n\toption path \047" pp[2] "\047\n\toption enabled \0471\047\n\n"
+			}
+			KILL["lua_wssize_retry"] = 1
+			KILL["lua_wssize_compensate"] = 1
 			full = full sec
 		}
 		/^config / {
 			kill = 0; nm = q($0)
 			if ($0 ~ /^config strategy /) { sub(/^config strategy /, "", nm); if (nm == "GooglevideoWS") kill = 1 }
-			else if ($0 ~ /^config luascript /) { sub(/^config luascript /, "", nm); if (nm == "lua_wssize_retry" || nm == "lua_wssize_compensate") kill = 1 }
+			else if ($0 ~ /^config luascript /) { sub(/^config luascript /, "", nm); if (nm in KILL) kill = 1 }
 			skip = kill
 			if (skip) next
 		}
@@ -26057,10 +26180,16 @@ _ws_section_write() {
 }
 
 _ws_section_ensure() {
-	local f="$1" v="$2"
+	local f="$1" v="$2" n
 	[ -f "$f" ] || return 1
+	[ "${FS2_WS_DYN:-0}" = 1 ] || _fs2_ws_dyn
 	if ! _ws_lua_ready; then
-		echo "   · WS-профиль пропущен: не удалось получить wssize-retry.lua / wssize-compensate.lua" >&2
+		n="$(printf '%s ' $(_ws_lua_names))"
+		if ! _ws_fixer_ok; then
+			echo "   · WS-профиль пропущен: в zapret-antidpi.lua нет wssize_fixer — нужен свежий zapret2" >&2
+		else
+			echo "   · WS-профиль пропущен: не удалось получить $n" >&2
+		fi
 		return 0
 	fi
 	_ws_section_write "$f" "$v"
@@ -26070,12 +26199,22 @@ _ws_section_drop() {
 	local f="$1" tmp
 	[ -f "$f" ] || return 0
 	tmp="$f.wsd.$$"
-	WSLR="${WS_LUA_RETRY:-}" WSLC="${WS_LUA_COMP:-}" awk '
+	WSLUA="$WS_LUA_LIST" awk '
 		function q(s) { gsub(/\047/, "", s); gsub(/"/, "", s); return s }
+		BEGIN {
+			KILL["lua_wssize_retry"] = 1
+			KILL["lua_wssize_compensate"] = 1
+			m = split(ENVIRON["WSLUA"], LA, "\n")
+			for (i = 1; i <= m; i++) {
+				if (LA[i] == "") continue
+				split(LA[i], pp, "\t")
+				if (pp[1] != "") KILL[pp[1]] = 1
+			}
+		}
 		/^config / {
 			kill = 0; nm = q($0)
 			if ($0 ~ /^config strategy /) { sub(/^config strategy /, "", nm); if (nm == "GooglevideoWS") kill = 1 }
-			else if ($0 ~ /^config luascript /) { sub(/^config luascript /, "", nm); if (nm == "lua_wssize_retry" || nm == "lua_wssize_compensate") kill = 1 }
+			else if ($0 ~ /^config luascript /) { sub(/^config luascript /, "", nm); if (nm in KILL) kill = 1 }
 			skip = kill
 			if (skip) next
 		}
@@ -27273,6 +27412,7 @@ fs2_preview() {
 	_fs2_ports_ok "$4" && FS2_GF_UDP="$4" || FS2_GF_UDP="$FS2_GF_PORTS"
 	case "$5" in ''|*[!A-Za-z0-9._-]*) FS2_OVRG="$FS2_FAKE_GAME_DEF" ;; *) FS2_OVRG="$5" ;; esac
 	case "$6" in ''|*[!A-Za-z0-9._-]*) FS2_OVRD="$FS2_FAKE_DISC_DEF" ;; *) FS2_OVRD="$6" ;; esac
+	FS2_WS_DYN=0; _fs2_ws_dyn >/dev/null 2>&1
 	_fs2_ytws_set "$7"
 	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
 	f="$(_fs2_get "$1")" || { printf '{"error":"%s"}\n' "$(esc "файл не скачался: $FS2_ERR")"; return 1; }
@@ -27438,6 +27578,7 @@ do_fs2_replace() {
 	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
 	case "$path" in general*.bat) ;; *) _fs2_err "неверный файл Flowseal"; return 1 ;; esac
 	case "$gf" in disabled|tcp|udp|all) ;; *) gf="$FS2_GF_DEF" ;; esac
+	FS2_WS_DYN=0; _fs2_ws_dyn >/dev/null 2>&1
 	_fs2_ytws_set "$yt"
 	_fs2_ports_ok "$gft" || gft="$FS2_GF_PORTS"
 	_fs2_ports_ok "$gfu" || gfu="$FS2_GF_PORTS"
@@ -71079,8 +71220,8 @@ var CREDITS = [
 	{ g: 'vpn', product: 'NetShift / Forkozz', author: 'yandexru45', url: 'https://github.com/yandexru45/netshift' },
 	{ g: 'vpn', product: 'sing-box', author: 'SagerNet', url: 'https://github.com/SagerNet/sing-box' },
 	{ g: 'vpn', product: 'sing-box-extended-lite', author: 'yandexru45', url: 'https://github.com/yandexru45/sing-box-extended-lite' },
-	{ g: 'vpn', product: 'podkop-experimental (GPL-2.0)', author: 'podkop-net', url: 'https://github.com/podkop-net/podkop-experimental' },
-	{ g: 'vpn', product: 'podkop-engine (GPL-3.0)', author: 'podkop-net', url: 'https://github.com/podkop-net/podkop-engine' },
+	{ g: 'vpn', product: 'podkop-experimental', author: 'podkop-net', url: 'https://github.com/podkop-net/podkop-experimental' },
+	{ g: 'vpn', product: 'podkop-engine', author: 'podkop-net', url: 'https://github.com/podkop-net/podkop-engine' },
 	{ g: 'vpn', product: 'Mixomo, GeoHideDNS', author: 'Internet-Helper', url: 'https://github.com/Internet-Helper' },
 	{ g: 'vpn', product: 'mihomo, metacubexd, meta-rules-dat', author: 'MetaCubeX', url: 'https://github.com/MetaCubeX' },
 	{ g: 'vpn', product: 'zashboard', author: 'Zephyruso', url: 'https://github.com/Zephyruso/zashboard' },
@@ -82077,6 +82218,7 @@ var ICONS = {
 	alert: '<path d="M12 3.5l9.5 16.5h-19L12 3.5z"/><path d="M12 10v4.5M12 17.3v.2"/>',
 	fork: '<path d="M4.2 3.6 8.6 7.6Q12 6.6 15.4 7.6L19.8 3.6Q20.9 8.4 19.1 11.8L20.4 13.1Q16.6 14.6 14.5 18.6Q12 21.4 9.5 18.6Q7.4 14.6 3.6 13.1L4.9 11.8Q3.1 8.4 4.2 3.6Z" stroke-linejoin="round"/><path d="M8.3 11.9 10.1 12.8M15.7 11.9 13.9 12.8"/><circle cx="12" cy="17.3" r=".9" fill="currentColor" stroke="none"/>',
 	route: '<circle cx="6" cy="18.5" r="2.2"/><circle cx="18" cy="5.5" r="2.2"/><path d="M8.2 18.5h7.3a3.3 3.3 0 0 0 0-6.6h-7a3.3 3.3 0 0 1 0-6.6h7.3"/>',
+	shovel: '<path d="M8.2 2.6H15.8"/><path d="M12 2.6V13.4"/><path d="M7.9 13.4h8.2v3.8c0 2.2-2 3.8-4.1 4.6-2.1-.8-4.1-2.4-4.1-4.6z"/>',
 	tunnel: '<path d="M3 20V11a9 9 0 0 1 18 0v9"/><path d="M7 20v-8a5 5 0 0 1 10 0v8"/><path d="M3 20h18"/>',
 	terminal: '<rect x="3" y="4.5" width="18" height="15" rx="2.2"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15h4.5"/>',
 	phone: '<rect x="6.5" y="2.5" width="11" height="19" rx="2.6"/><path d="M10.5 18.5h3"/><path d="M9.6 9.4a3.4 3.4 0 0 1 4.8 0M8.2 7.6a5.4 5.4 0 0 1 7.6 0"/><circle cx="12" cy="11.8" r=".9" fill="currentColor"/>',
@@ -84395,7 +84537,7 @@ var ROUTES = [
 	{ id: 'forkozz', title: 'Forkozz', sub: 'Сервисы через ваш VPN-сервер', icon: 'fork', group: 'Обход блокировок', dot: 'forkop' },
 	{ id: 'bytetube', title: 'ByeTube', sub: 'YouTube через ByeDPI', icon: 'play', group: 'Обход блокировок', dot: 'bytetube' },
 	{ id: 'tgproxy', title: 'TG WS Proxy', sub: 'Прокси для Telegram', icon: 'send', group: 'Обход блокировок', dot: 'tg' },
-	{ id: 'podkoplite', title: 'PodkopLite', sub: 'Podkop через VPN-подписку', icon: 'route', group: 'Обход блокировок', dot: 'podkop' },
+	{ id: 'podkoplite', title: 'PodkopLite', sub: 'Podkop через VPN-подписку', icon: 'shovel', group: 'Обход блокировок', dot: 'podkop' },
 	{ id: 'mixomo', title: 'Mixomo', sub: 'Mihomo, MagiTrickle и WARP', icon: 'layers', group: 'Обход блокировок', dot: 'mixomo' },
 	{ id: 'hosts', title: 'Hosts', sub: 'Свои IP-адреса для сайтов', icon: 'list', group: 'Сеть', dot: 'hosts' },
 	{ id: 'adblock', title: 'Блокировка рекламы', sub: 'Реклама и трекеры для всей сети', icon: 'adblock', group: 'Сеть', dot: 'adblock' },
