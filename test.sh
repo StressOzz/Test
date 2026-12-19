@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.139
+# Version: 5.143
 ZM_VERSION_EOF
 set -e
 
@@ -79094,6 +79094,13 @@ var ACT_DONE = {
 };
 function actDone(a) { return ACT_DONE[a] || 'Готово'; }
 
+// статус с повторами: после установки/удаления rpcd перезапускается и пару секунд может не отвечать
+function callStatusRetry(n, fn) {
+	callStatus().then(fn, function() {
+		if (n > 0) setTimeout(function() { callStatusRetry(n - 1, fn); }, 1000);
+	});
+}
+
 function linkParts(link) {
 	var m = /^([a-z0-9+.-]+):\/\/([^#]*)/i.exec(String(link || ''));
 	if (!m) return {};
@@ -79210,9 +79217,7 @@ function headCard(st, draw) {
 	var rows = [
 		row('Состояние', badge),
 		row('Автозапуск', st.installed ? (st.enabled ? 'включён' : 'выключен') : '—'),
-		row('Podkop', st.installed ? (shortVer(st.version) || 'установлен') : 'не установлен'),
-		row('Пакеты', st.fmt === 'apk' ? 'apk — OpenWrt 25 и новее' : 'opkg — OpenWrt 24 и старше'),
-		row('Архитектура', String(st.arch || '—'))
+		row('Podkop', st.installed ? (shortVer(st.version) || 'установлен') : 'не установлен')
 	];
 	if (st.installed && st.latest && shortVer(st.latest) !== shortVer(st.version))
 		rows.push(row('Обновление', E('span', { 'class': 'zm-badge zm-warn' }, [ E('span', { 'class': 'zm-dot' }), 'доступна ' + shortVer(st.latest) ])));
@@ -79223,13 +79228,57 @@ function headCard(st, draw) {
 		btn(st.running ? 'Перезапустить' : 'Запустить', 'cbi-button-positive', function() { headAct(st.running ? 'restart' : 'start', draw); }),
 		btn('Остановить', 'cbi-button', function() { headAct('stop', draw); }, !st.running),
 		btn(st.enabled ? 'Убрать из автозапуска' : 'В автозапуск', 'cbi-button', function() { headAct(st.enabled ? 'disable' : 'enable', draw); }),
-		btn('Обновить списки', 'cbi-button', function() { headAct('update_lists', draw); }),
-		btn('Скачать подписку заново', 'cbi-button', function() { headAct('sub_update', draw); })
+		btn('Удалить PodkopLite', 'cbi-button-negative', function() { removeAll(draw); }),
+		E('a', { 'class': 'cbi-button cbi-button-action', 'href': luciUrl('admin/services/podkop'),
+			'title': 'Настройки podkop-exp в LuCI: серверы, правила, службы, диагностика' }, 'Настройки в LuCI')
 	]));
 
-	var tail = [ hint('Управление podkop-experimental (podkop-exp) прямо с панели: установка с GitHub под вашу архитектуру, подписка, выбор серверов и сервисов.') ];
-	if (st.installed) tail.push(hint('Кнопки работают с init-скриптом podkop. Если меняли настройки в самой панели podkop, здесь достаточно «Перезапустить».'));
-	return card('PodkopLite', rows.concat(tail));
+	return card('PodkopLite', rows);
+}
+
+// ссылка на страницу podkop-exp в LuCI (Services → Podkop); в отдельной веб-панели — полный адрес
+function luciUrl(p) {
+	var web = false;
+	try { web = document.body.classList.contains('zmw-body'); } catch (e) {}
+	return web ? (location.protocol + '//' + location.hostname + '/cgi-bin/luci/' + p) : ('/cgi-bin/luci/' + p);
+}
+
+function removeAll(draw) {
+	zm.dialog({
+		title: 'Удалить PodkopLite?',
+		danger: true,
+		okText: 'Удалить всё',
+		blocks: [
+			{ type: 'note', kind: 'warn', text: 'Снимутся podkop-exp, luci-app-podkop-exp и русский перевод. Вместе с ними удаляются подписка и настройки в /etc/config/podkop, списки серверов и кэш — после установки подписку нужно будет добавить заново.' }
+		]
+	}).then(function(v) {
+		if (!v) return;
+		var bt = zm.busyToast('Удаляем PodkopLite');
+		var tries = 0, fin = false;
+		function done(ok) {
+			if (fin) return;
+			fin = true;
+			bt.close();
+			zm.toast(ok ? 'Удалено' : 'Роутер не ответил — обновите страницу', ok ? 'ok' : 'error');
+		}
+		// после удаления rpcd перезапускается и пару секунд может не отвечать: не сдаёмся сразу,
+		// а спрашиваем состояние, пока PodkopLite не исчезнет, и перерисовываем страницу
+		function check() {
+			if (fin) return;
+			tries++;
+			callStatus().then(function(s) {
+				if (fin) return;
+				if (s && !s.installed) { done(true); draw(s || {}); return; }
+				if (tries < 12) setTimeout(check, 1500); else done(false);
+			}, function() {
+				if (tries < 12) setTimeout(check, 1500); else done(false);
+			});
+		}
+		callRemove().then(function(r) {
+			if (r && r.error) { bt.close(); zm.toast(r.error, 'error'); return; }
+			check();
+		}, check);
+	});
 }
 
 /* ------------------------------------------------------------- установка */
@@ -79245,7 +79294,7 @@ function installCard(st, draw) {
 		acts.appendChild(btn('Установка идёт…', 'cbi-button', null, true));
 		acts.appendChild(btn('Свернуть вывод', 'cbi-button', function() { log.classList.toggle('zm-log-collapsed'); }));
 		zm.renderLog(log, '==> Готовим установку…');
-		var bt = zm.busyToast('Ставим PodkopLite', 'пакет качается с GitHub, 1–3 минуты');
+		var bt = zm.busyToast('Ставим PodkopLite');
 		callInstall().then(function(r) {
 			if (r.error) { bt.close(); zm.toast(r.error, 'error'); running = false; return; }
 			var fin = false;
@@ -79260,7 +79309,7 @@ function installCard(st, draw) {
 						running = false;
 						if (j.ok) {
 							zm.toast('PodkopLite установлен', 'ok');
-							callStatus().then(function(s) { draw(s || {}); });
+							callStatusRetry(5, function(s) { draw(s || {}); });
 						} else {
 							zm.toast('Установка не удалась — смотрите вывод выше', 'error');
 							acts.innerHTML = '';
@@ -79275,20 +79324,14 @@ function installCard(st, draw) {
 	acts.appendChild(btn('Установить PodkopLite', 'cbi-button-positive', run));
 	var bt = blockerText(st);
 	if (bt) {
-		var blk = [ hint('Управление podkop-experimental (podkop-exp) прямо с панели: установка с GitHub под вашу архитектуру, подписка, выбор серверов и сервисов.') ];
+		var blk = [];
 		if (st.classic) blk.push(conflictBanner('Сначала снимите обычный podkop: ' + classicRemoveCmd(st)));
 		blk.push(conflictBanner(bt));
 		return card('PodkopLite', blk);
 	}
+	// не установлен: только состояние и кнопка — без строк про пакеты/архитектуру и пояснений
 	var kids = [
 		row('Состояние', zm.badge(false, '', 'не установлен')),
-		row('Автозапуск', '—'),
-		row('Podkop', 'не установлен'),
-		row('Пакеты', st.fmt === 'apk' ? 'apk — OpenWrt 25 и новее' : 'opkg — OpenWrt 24 и старше'),
-		row('Архитектура', String(st.arch || '—')),
-		row('OpenWrt', String(st.os || '—')),
-		hint('Управление podkop-experimental (podkop-exp) прямо с панели: установка с GitHub под вашу архитектуру, подписка, выбор серверов и сервисов.'),
-		hint('Пакет берётся из релизов podkop-net/podkop-experimental: для apk — podkop-exp-<версия>-r1-<архитектура>.apk, для opkg — .ipk. Вместе с ним ставятся luci-app-podkop-exp и русский перевод.'),
 		acts,
 		log
 	];
@@ -79299,7 +79342,7 @@ function installCard(st, draw) {
 /* --------------------------------------------------------------- основное */
 function mainCard(st, draw) {
 	var TABS = [ { id: 'sub', label: 'Подписка' }, { id: 'srv', label: 'Серверы' }, { id: 'svc', label: 'Сервисы' }, { id: 'ctl', label: 'Настройки' } ];
-	var S = { tab: 'sub', url: '', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '', bt: 'off', v6: 'bypass', quic: 0, setLoaded: false };
+	var S = { tab: 'sub', url: '', preset: 'happ', mode: 'fastest', enabled: 1, all: [], sel: [], svc: [], saved: false, loaded: false, svcLoaded: false, state: null, err: '', bt: 'off', v6: 'bypass', quic: 0, dns: '', allPick: false, setLoaded: false };
 	var panes = {}, tabBar = E('div', { 'class': 'zm-actions' }), body = E('div', {});
 
 	// порядок серверов — как в подписке: от него зависит, какой сервер первый
@@ -79334,10 +79377,11 @@ function mainCard(st, draw) {
 			if (g.error) return;
 			S.state = g.state || null;
 			S.svcLoaded = true;
+			S.allPick = !!g.all;
 			if (g.rule) S.enabled = g.rule.enabled ? 1 : 0;
 			if (g.settings) {
 				S.bt = g.settings.bt || 'off'; S.v6 = g.settings.v6 || 'bypass';
-				S.quic = g.settings.quic ? 1 : 0; S.setLoaded = true;
+				S.quic = g.settings.quic ? 1 : 0; S.dns = g.settings.dns || ''; S.setLoaded = true;
 				paintSet();
 			}
 			paintState();
@@ -79363,7 +79407,8 @@ function mainCard(st, draw) {
 		callSave(JSON.stringify({ url: S.url, label: 'Main', preset: S.preset, mode: S.mode, interval: srvData.interval,
 			enabled: S.enabled ? '1' : '0', svc: S.svcLoaded ? '1' : '0',
 			nodes: nodesForSave(), pin: S.mode === 'manual' ? (S.sel[0] || '') : '', services: S.svc.join(' '),
-			st: S.setLoaded ? '1' : '0', bt: S.bt, v6: S.v6, quic: S.quic ? '1' : '0' })).then(function(r) {
+			all: allPicked() ? '1' : '0',
+			st: S.setLoaded ? '1' : '0', bt: S.bt, v6: S.v6, quic: S.quic ? '1' : '0', dns: S.dns || '' })).then(function(r) {
 			if (r.error) { zm.toast(r.error, 'error'); fin(false); return; }
 			if (r.reload && r.reload !== 'ok') zm.toast('podkop вернул ошибку: ' + (r.message || r.reload), 'warn', 8000);
 			else zm.toast(okText || ('Применено: ' + r.count + ' ' + plural(r.count, 'сервер', 'сервера', 'серверов') + ', режим ' + modeOf(S.mode).t.toLowerCase()), 'ok', 5000);
@@ -79503,6 +79548,8 @@ function mainCard(st, draw) {
 			if (S.mode === 'manual') {
 				var pn = pinnedSel();
 				S.sel = pn ? [ pn ] : [];
+			} else if (S.allPick) {
+				S.sel = visAll().map(function(n) { return n.name; });
 			} else {
 				S.sel = S.sel.filter(function(n) { return S.all.some(function(x) { return x.name === n; }); });
 			}
@@ -79579,7 +79626,6 @@ function mainCard(st, draw) {
 			E('span', {}, 'Сортировать по задержке')
 		]));
 		subCard.appendChild(hint('Быстрые — первыми, неотвечающие — в конце.'));
-		subCard.appendChild(hint('Задержка — это не ICMP-пинг: sing-box меряет URL-тест — время от начала соединения через сервер до ответа на HEAD-запрос по check-URL из настроек podkop (https, /generate_204).'));
 	}
 
 	function subUpdate() {
@@ -79695,6 +79741,7 @@ function mainCard(st, draw) {
 			var i = S.sel.indexOf(n.name);
 			if (i >= 0) S.sel.splice(i, 1); else S.sel.push(n.name);
 		}
+		S.allPick = false;
 		paintGrid(); paintMode();
 		saveAll(S.mode === 'manual' ? ('Закреплён: ' + n.name) : ('Серверов выбрано: ' + S.sel.length));
 	}
@@ -79842,6 +79889,14 @@ function mainCard(st, draw) {
 		var pick = orderedSel().filter(function(n) { return vis.indexOf(n) >= 0; });
 		return pick.length ? pick.join('\n') : vis.join('\n');
 	}
+	// отмечены все серверы (или «Вручную»): в конфиг include не пишем — podkop берёт все серверы
+	// источника, и новые из обновлённой подписки попадают в правило сами
+	function allPicked() {
+		if (S.mode === 'manual') return visAll().length > 0;
+		var vis = visAll().filter(function(n) { return !n.reason; });
+		if (!vis.length) return false;
+		return vis.every(function(n) { return S.sel.indexOf(n.name) >= 0; });
+	}
 
 	srvPane.appendChild(card('Подписка', [ subCard ]));
 	srvPane.appendChild(card('Режим', [ modeBox, modeInfo ]));
@@ -79956,32 +80011,16 @@ function mainCard(st, draw) {
 	var btBox = E('div', { 'class': 'zm-grid' });
 	var v6Box = E('div', { 'class': 'zm-grid' });
 	var quicBox = E('div', { 'class': 'zm-grid' });
+	var dnsBox = E('div', { 'class': 'zm-grid' });
 	var BT_MODES = [ [ 'off', 'Как обычный трафик' ], [ 'bypass', 'Мимо podkop' ], [ 'block', 'Блокировать' ], [ 'section', 'Через серверы' ] ];
 	var V6_MODES = [ [ 'bypass', 'Мимо podkop' ], [ 'podkop', 'Через podkop' ] ];
 	var QUIC_MODES = [ [ 0, 'Не отключать' ], [ 1, 'Отключить' ] ];
+	var DNS_MODES = [ [ 'quad9', 'DoH Quad9' ], [ 'provider', 'DNS провайдера' ], [ 'yandex', 'UDP Яндекс' ] ];
 	function paintSet() {
 		fillTiles(btBox, BT_MODES, S.bt, function(v) { S.bt = v; paintSet(); saveAll('BitTorrent: ' + tileText(BT_MODES, v).toLowerCase()); });
 		fillTiles(v6Box, V6_MODES, S.v6, function(v) { S.v6 = v; paintSet(); saveAll('IPv6: ' + tileText(V6_MODES, v).toLowerCase()); });
 		fillTiles(quicBox, QUIC_MODES, S.quic, function(v) { S.quic = v; paintSet(); saveAll('QUIC: ' + tileText(QUIC_MODES, v).toLowerCase()); });
-	}
-
-	function removeAll() {
-		zm.dialog({
-			title: 'Удалить PodkopLite?',
-			danger: true,
-			okText: 'Удалить всё',
-			blocks: [
-				{ type: 'note', kind: 'warn', text: 'Снимутся podkop-exp, luci-app-podkop-exp и русский перевод. Вместе с ними удалятся подписка и настройки в /etc/config/podkop, списки серверов и кэш — после установки подписку нужно будет добавить заново.' }
-			]
-		}).then(function(v) {
-			if (!v) return;
-			var bt = zm.busyToast('Удаляем PodkopLite');
-			callRemove().then(function(r) {
-				bt.close();
-				zm.toast(r.error || 'Удалено', r.error ? 'error' : 'ok');
-				setTimeout(refresh, 900);
-			}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
-		});
+		fillTiles(dnsBox, DNS_MODES, S.dns, function(v) { S.dns = v; paintSet(); saveAll('DNS: ' + tileText(DNS_MODES, v)); });
 	}
 
 	ctlPane.appendChild(card('Обновлять подписку', [
@@ -80000,9 +80039,9 @@ function mainCard(st, draw) {
 		hint('Отключает QUIC (HTTP/3) для сайтов из списков — помогает, если видео или сайты тормозят или не открываются.'),
 		quicBox
 	]));
-	ctlPane.appendChild(card('Удаление', [
-		hint('Убирает podkop-exp с роутера вместе с подпиской и настройками: подписка, выбранные серверы и службы, списки и кэш. Сама страница PodkopLite останется — убрать её можно в «Система → Компоненты панели».'),
-		E('div', { 'class': 'zm-actions' }, [ btn('Удалить PodkopLite', 'cbi-button-negative', removeAll) ])
+	ctlPane.appendChild(card('DNS', [
+		hint('DNS-сервер, через который podkop разрешает домены. При смене Podkop перезапускается.'),
+		dnsBox
 	]));
 
 	/* --- сборка --------------------------------------------------------- */
@@ -80026,11 +80065,12 @@ function mainCard(st, draw) {
 		S.svcLoaded = true;
 		S.state = g.state || null;
 		S.sel = (g.nodes || []).slice();
+		S.allPick = !!g.all;
 		if (S.mode === 'manual' && !srvData.loaded) S.sel = [];
 		S.svc = (g.services || []).slice();
 		if (g.settings) {
 			S.bt = g.settings.bt || 'off'; S.v6 = g.settings.v6 || 'bypass';
-			S.quic = g.settings.quic ? 1 : 0; S.setLoaded = true;
+			S.quic = g.settings.quic ? 1 : 0; S.dns = g.settings.dns || ''; S.setLoaded = true;
 		}
 		urlIn.value = S.url;
 		for (var i = 0; i < preSel.options.length; i++) if (preSel.options[i].value === S.preset) preSel.selectedIndex = i;
@@ -80681,8 +80721,44 @@ pl_services() {
 	printf ']}\n'
 }
 
+# DNS-сервер podkop: какой из трёх выбран (yandex|quad9|provider), пусто — в конфиге что-то другое.
+# Блоков config dns_server нет — podkop берёт dns_type/dns_server из settings (по умолчанию udp 77.88.8.8, UDP Яндекс).
+_dns_cur() {
+	local t s
+	t=$(uci -q get 'podkop.@dns_server[0].type' 2>/dev/null)
+	s=$(uci -q get 'podkop.@dns_server[0].server' 2>/dev/null)
+	if [ -z "$t" ]; then t=$(_opt settings dns_type); s=$(_opt settings dns_server); fi
+	case "$t" in
+		provider) printf 'provider' ;;
+		doh) [ "$s" = "9.9.9.9" ] && printf 'quad9' ;;
+		udp) [ "$s" = "77.88.8.8" ] && printf 'yandex' ;;
+	esac
+}
+
+# записать в /etc/config/podkop один блок config dns_server вместо прежних
+_dns_set() { # yandex|quad9|provider
+	local i=0 s t srv
+	while [ $i -lt 16 ]; do
+		s=$(uci -q show podkop 2>/dev/null | sed -n 's/^podkop\.\([^.]*\)= *dns_server *$/\1/p' | head -n1)
+		[ -n "$s" ] || break
+		uci -q delete "podkop.$s"
+		i=$((i + 1))
+	done
+	case "$1" in
+		quad9)    t=doh; srv=9.9.9.9 ;;
+		provider) t=provider; srv="" ;;
+		*)        t=udp; srv=77.88.8.8 ;;
+	esac
+	s=$(uci add podkop dns_server 2>/dev/null | tr -d ' \r\n')
+	[ -n "$s" ] || s=pl_dns
+	uci -q set "podkop.$s=dns_server"
+	uci -q set "podkop.$s.type=$t"
+	[ -n "$srv" ] && uci -q set "podkop.$s.server=$srv"
+	return 0
+}
+
 pl_get() {
-	local src sec url label preset mode en rl n svc fb=0 first=1 st run=0 interval bt v6 quic
+	local src sec url label preset mode en rl n svc fb=0 first=1 st run=0 interval bt v6 quic all=0 dns
 	src=$(_sub_src)
 	sec=$(_rule_for "$src"); [ -z "$sec" ] && sec=$(_first section)
 	url=$(_opt "$src" url); label="Main"; preset=$(_opt "$src" user_agent_preset)
@@ -80701,17 +80777,23 @@ pl_get() {
 	bt=$(_opt settings bittorrent); [ -z "$bt" ] && bt=off
 	v6=$(_opt settings ipv6_routing); [ -z "$v6" ] && v6=bypass
 	quic=$(_opt settings disable_quic); [ "$quic" = 1 ] || quic=0
+	dns=$(_dns_cur)
 
-	printf '{"sub":{"name":%s,"url":%s,"label":%s,"preset":%s},"rule":{"name":%s,"label":%s,"enabled":%s},"mode":%s,"state":%s,"nodes":[' \
-		"$(jstr "$src")" "$(jstr "$url")" "$(jstr "$label")" "$(jstr "$preset")" \
-		"$(jstr "$sec")" "$(jstr "$rl")" "$(jb $([ "$en" = 1 ] && echo 1 || echo 0))" "$(jstr "$mode")" "$st"
+	# что выбрано в правиле: list include его членов; include нет — podkop берёт все серверы источника
 	uci_list podkop.p_srv.include > "$STATE/n.list"
 	uci_list podkop.p_fb.include >> "$STATE/n.list"
-	if [ ! -s "$STATE/n.list" ]; then
+	if [ ! -s "$STATE/n.list" ] && ! uci -q get podkop.p_srv >/dev/null 2>&1; then
 		local any
 		any=$(uci -q show podkop 2>/dev/null | sed -n 's/^podkop\.\([^.]*\)\.include=.*/\1/p' | head -n1)
 		[ -n "$any" ] && uci_list "podkop.$any.include" > "$STATE/n.list"
 	fi
+	[ -s "$STATE/n.list" ] || all=1
+	# «Если упадёт» со всеми серверами: запасные без include — в запасе тоже все серверы
+	if [ "$all" = 0 ] && uci -q get podkop.p_fb >/dev/null 2>&1 && [ -z "$(uci_list podkop.p_fb.include)" ]; then all=1; fi
+
+	printf '{"sub":{"name":%s,"url":%s,"label":%s,"preset":%s},"rule":{"name":%s,"label":%s,"enabled":%s},"mode":%s,"state":%s,"all":%s,"nodes":[' \
+		"$(jstr "$src")" "$(jstr "$url")" "$(jstr "$label")" "$(jstr "$preset")" \
+		"$(jstr "$sec")" "$(jstr "$rl")" "$(jb $([ "$en" = 1 ] && echo 1 || echo 0))" "$(jstr "$mode")" "$st" "$(jb $all)"
 	while IFS= read -r n; do
 		[ -z "$n" ] && continue
 		[ $first = 0 ] && printf ','
@@ -80725,8 +80807,8 @@ pl_get() {
 		[ $first = 0 ] && printf ','
 		printf '%s' "$(jstr "$svc")"; first=0
 	done < "$STATE/s.list"
-	printf '],"running":%s,"interval":%s,"settings":{"bt":%s,"v6":%s,"quic":%s}}\n' \
-		"$(jb $run)" "$(jstr "$interval")" "$(jstr "$bt")" "$(jstr "$v6")" "$(jb $quic)"
+	printf '],"running":%s,"interval":%s,"settings":{"bt":%s,"v6":%s,"quic":%s,"dns":%s}}\n' \
+		"$(jb $run)" "$(jstr "$interval")" "$(jstr "$bt")" "$(jstr "$v6")" "$(jb $quic)" "$(jstr "$dns")"
 }
 
 _jget() {
@@ -80834,7 +80916,7 @@ _px_select() { # sec src mode pin
 
 pl_save() {
 	local data url label preset mode enabled nodes svcs src sec i j n found rl svcok msg out rc want oldurl interval pin
-	local setok bt v6 quic
+	local setok bt v6 quic dns all dnschg=0
 	data=$(_in)
 	url=$(_pget url "$data")
 	# название подписки в PodkopLite всегда Main — поле со страницы убрано
@@ -80851,6 +80933,8 @@ pl_save() {
 	bt=$(_pget bt "$data")
 	v6=$(_pget v6 "$data")
 	quic=$(_pget quic "$data")
+	dns=$(_pget dns "$data")
+	all=$(_pget all "$data")
 	[ -z "$mode" ] && mode=fastest
 	case "$mode" in fastest|failover|manual|balance) ;; *) mode=fastest ;; esac
 	interval=$(_pget interval "$data")
@@ -80913,7 +80997,7 @@ pl_save() {
 	uci -q delete podkop.p_srv; uci -q delete podkop.p_fb
 
 	printf '%s\n' "$nodes" | sed 's/\r$//' | grep -v '^[[:space:]]*$' > "$STATE/sel.nodes"
-	_apply_members "$sec" "$src" "$mode"
+	_apply_members "$sec" "$src" "$mode" "$all"
 
 	if [ "$mode" = balance ]; then uci -q set "podkop.$sec.server_choice=balance"
 	else uci -q set "podkop.$sec.server_choice=fastest"; fi
@@ -80926,13 +81010,37 @@ pl_save() {
 	# настройки podkop: BitTorrent, IPv6, QUIC (пришли только со страницы, которая их знает)
 	if [ "$setok" = "1" ]; then
 		uci -q get podkop.settings >/dev/null 2>&1 || uci -q set podkop.settings=settings
+		# BitTorrent — как оригинальная страница Podkop: у block и section есть область
+		# (bittorrent_block_scope / bittorrent_section_scope, по умолчанию 'podkop' — «только то, что забирает podkop»),
+		# у off и bypass их нет; старые ключи убираем. Область 'lan' (выбрана в оригинальном Podkop) сохраняем.
 		case "$bt" in
-			off|bypass|block|section)
+			off|bypass)
 				uci -q set "podkop.settings.bittorrent=$bt"
-				[ "$bt" = section ] && uci -q set "podkop.settings.bittorrent_section=$sec" ;;
+				uci -q delete podkop.settings.bittorrent_block_scope
+				uci -q delete podkop.settings.bittorrent_section
+				uci -q delete podkop.settings.bittorrent_section_scope ;;
+			block)
+				uci -q set "podkop.settings.bittorrent=$bt"
+				[ -n "$(_opt settings bittorrent_block_scope)" ] || uci -q set podkop.settings.bittorrent_block_scope=podkop
+				uci -q delete podkop.settings.bittorrent_section
+				uci -q delete podkop.settings.bittorrent_section_scope ;;
+			section)
+				uci -q set "podkop.settings.bittorrent=$bt"
+				uci -q set "podkop.settings.bittorrent_section=$sec"
+				[ -n "$(_opt settings bittorrent_section_scope)" ] || uci -q set podkop.settings.bittorrent_section_scope=podkop
+				uci -q delete podkop.settings.bittorrent_block_scope ;;
 		esac
+		# «Искать клиентов, которые прячутся» (bittorrent_lan_suspect) — только для области «вся LAN»
+		if [ "$(_opt settings bittorrent_block_scope)" != lan ] && [ "$(_opt settings bittorrent_section_scope)" != lan ]; then
+			uci -q delete podkop.settings.bittorrent_lan_suspect
+		fi
 		case "$v6" in bypass|podkop) uci -q set "podkop.settings.ipv6_routing=$v6" ;; esac
 		case "$quic" in 0|1) uci -q set "podkop.settings.disable_quic=$quic" ;; esac
+		# DNS: один блок config dns_server (DoH Quad9 / DNS провайдера / UDP Яндекс)
+		case "$dns" in
+			quad9|provider|yandex)
+				if [ "$dns" != "$(_dns_cur)" ]; then _dns_set "$dns"; dnschg=1; fi ;;
+		esac
 	fi
 
 	# AmneziaWG-интерфейс как сервер правила больше не используется: подчищаем то, что могла оставить прежняя версия страницы
@@ -80943,7 +81051,14 @@ pl_save() {
 
 	rl="ok"; msg=""
 	[ -x /etc/init.d/podkop ] && /etc/init.d/podkop enable >/dev/null 2>&1
-	if [ -x /usr/bin/podkop ]; then
+	if [ "$dnschg" = 1 ] && [ -x /etc/init.d/podkop ]; then
+		# DNS сменили — перезапуск podkop целиком, как кнопкой «Перезапустить»
+		msg=$(/etc/init.d/podkop restart 2>&1); rc=$?
+		if [ "$rc" -ne 0 ]; then
+			rl="failed"
+			[ -z "$msg" ] && msg="podkop restart не выполнился"
+		fi
+	elif [ -x /usr/bin/podkop ]; then
 		msg=$(/usr/bin/podkop reload 2>&1); rc=$?
 		if [ "$rc" -ne 0 ]; then
 			rl="failed"
@@ -80961,14 +81076,28 @@ pl_save() {
 		"$(jstr "$rl")" "$(jstr "$msg")" "$(jstr "$mode")" "$(wc -l < "$STATE/sel.nodes" | tr -d ' ')"
 }
 
-_apply_members() {
-	local sec=$1 src=$2 mode=$3 n cnt first="" fb=0
+_apply_members() { # sec src mode all
+	local sec=$1 src=$2 mode=$3 all=$4 n cnt first="" fb=0
 	# строка серверов есть всегда: без include она берёт все сервера источника
 	uci -q set podkop.p_srv=member
 	uci -q set "podkop.p_srv.section=$sec"
 	uci -q set podkop.p_srv.role=server
 	uci -q set "podkop.p_srv.source=$src"
 	cnt=$(grep -c . "$STATE/sel.nodes" 2>/dev/null); [ -n "$cnt" ] || cnt=0
+	# выбраны все серверы (all=1): include не пишем — podkop берёт все серверы источника,
+	# и новые из обновлённой подписки попадают в правило сами
+	if [ "$all" = "1" ]; then
+		if [ "$mode" = failover ] && [ "$cnt" -gt 1 ]; then
+			# «Если упадёт»: первый — основной, в запасе все остальные (без include)
+			first=$(head -n1 "$STATE/sel.nodes" 2>/dev/null)
+			[ -n "$first" ] && uci -q add_list "podkop.p_srv.include=$first"
+			uci -q set podkop.p_fb=member
+			uci -q set "podkop.p_fb.section=$sec"
+			uci -q set podkop.p_fb.role=fallback
+			uci -q set "podkop.p_fb.source=$src"
+		fi
+		return 0
+	fi
 	[ "$cnt" -gt 0 ] || return 0
 	if [ "$mode" = failover ] && [ "$cnt" -gt 1 ]; then
 		uci -q set podkop.p_fb=member
@@ -81062,8 +81191,10 @@ pl_remove() {
 		case "${f##*/}" in latest|latest.at) ;; *) rm -rf "$f" 2>/dev/null ;; esac
 	done
 	rm -f /tmp/luci-indexcache* 2>/dev/null
-	/etc/init.d/rpcd reload >/dev/null 2>&1
 	printf '{"ok":true,"note":%s}\n' "$(jstr "удалены пакеты, подписка и настройки PodkopLite")"
+	# reload rpcd шлёт SIGHUP и роняет вызов, который сейчас выполняется: страница получала
+	# «Роутер не ответил» и висела со старым состоянием. Перезапускаем rpcd после ответа.
+	( sleep 1; /etc/init.d/rpcd reload >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 &
 }
 
 pl_job() {
@@ -81168,11 +81299,12 @@ do_install() {
 	echo "==> Чистим кэш LuCI и перезапускаем rpcd"
 	rm -f /tmp/luci-indexcache* 2>/dev/null
 	rm -rf /tmp/luci-modulecache/* 2>/dev/null
-	/etc/init.d/rpcd reload >/dev/null 2>&1
 	rm -f "$STATE/$MAIN" "$STATE/$LUCI" "$STATE/$I18N" 2>/dev/null
 	printf 'ok' > "$JOB"
 	echo "✓ готово"
 	echo "⇒ PodkopLite ${VN} установлен — обновите страницу и добавьте подписку"
+	# reload rpcd — после ответа: его SIGHUP обрывает опрос задания (pl_job)
+	( sleep 1; /etc/init.d/rpcd reload >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 &
 }
 
 case "$1" in
