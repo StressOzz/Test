@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.121
+# Version: 5.120
 ZM_VERSION_EOF
 set -e
 
@@ -26225,7 +26225,6 @@ _ws_section_drop() {
 	rm -f "$tmp" 2>/dev/null
 	return 0
 }
-
 _ws_nft_sync() {
 	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
 	if [ -f "$f" ] && _ws_present "$f" && _ws_enabled "$f"; then
@@ -67761,6 +67760,9 @@ html.zm-theme-dark .zm-tg-chip-ok { color: #3fb950; } html.zm-theme-dark .zm-tg-
 .zm-cards.zm-cards-2 > .zm-card.zm-tg-wide { grid-column: 1 / -1; }
 .zm-cards.zm-cards-2 > .zm-card > .zm-tg-x { margin-top: auto; }
 .zm-tg-board { display: flex; flex-direction: column; gap: 14px; }
+.zm-tg-board > .zm-card.zm-tg-inst { width: 100%; }
+.zm-tg-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.zm-tg-group-t { font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; opacity: .55; padding: 0 2px; }
 .zm-tg-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: start; }
 .zm-tg-col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .zm-tg-board .zm-card { display: flex; flex-direction: column; }
@@ -74165,7 +74167,7 @@ return view.extend({
 						'click': function() { doAction(v.id, 'install'); }
 					}, 'Установить'));
 				}
-				cards.appendChild(E('div', { 'class': 'zm-card' + (extOpen[v.id] && v.kind === 'proto' && st.installed ? ' zm-tg-wide' : '') + (st.installed && st.edit && editOpen[v.id] ? ' zm-tg-open' : ''), 'data-k': v.id }, [
+				cards.appendChild(E('div', { 'class': 'zm-card' + (st.installed ? ' zm-tg-inst' : ' zm-tg-free') + (extOpen[v.id] && v.kind === 'proto' && st.installed ? ' zm-tg-wide' : '') + (st.installed && st.edit && editOpen[v.id] ? ' zm-tg-open' : ''), 'data-k': v.id }, [
 					E('h3', {}, v.id === 'rust' && st.socks && st.socks.ok && st.socks.on ? 'Rust (MTProto + SOCKS5)' : v.title),
 					E('div', { 'class': 'zm-row' }, [
 						E('span', { 'class': 'zm-label' }, 'Статус'),
@@ -74194,8 +74196,13 @@ return view.extend({
 		}
 
 		function layoutCards() {
-			var els = [], block = null, col = 0, n = 0;
+			var els = [], on = [], off = [], n = 0;
 			Array.prototype.forEach.call(cards.children, function(ch) {
+				if (ch.classList.contains('zm-tg-group')) {
+					var gc = ch.querySelector('.zm-tg-cols');
+					if (!gc) { els.push(ch); return; }
+					ch = gc;
+				}
 				if (!ch.classList.contains('zm-tg-cols')) { els.push(ch); return; }
 				var L = ch.children[0].children, R = ch.children[1].children, i;
 				for (i = 0; i < Math.max(L.length, R.length); i++) { if (L[i]) els.push(L[i]); if (R[i]) els.push(R[i]); }
@@ -74206,12 +74213,22 @@ return view.extend({
 				el.classList.add('zm-tg-n' + (n % 4 + 1));
 				el.style.order = ''; el.style.minHeight = '';
 				n++;
-				if (el.classList.contains('zm-tg-wide')) { cards.appendChild(el); block = null; return; }
-				if (!block) { block = E('div', { 'class': 'zm-tg-cols' }, [ E('div', { 'class': 'zm-tg-col' }), E('div', { 'class': 'zm-tg-col' }) ]); cards.appendChild(block); col = 0; }
-				el.style.order = String(col);
-				block.children[col % 2].appendChild(el);
-				col++;
+				if (el.classList.contains('zm-tg-wide') || el.classList.contains('zm-tg-inst')) on.push(el);
+				else off.push(el);
 			});
+			// установленные — каждая плитка на всю ширину, отдельной строкой
+			on.forEach(function(el) { cards.appendChild(el); });
+			if (!off.length) return;
+			// не установленные — одной аккуратной группой в две колонки
+			var block = E('div', { 'class': 'zm-tg-cols' }, [ E('div', { 'class': 'zm-tg-col' }), E('div', { 'class': 'zm-tg-col' }) ]);
+			off.forEach(function(el, i) {
+				el.style.order = String(i);
+				block.children[i % 2].appendChild(el);
+			});
+			cards.appendChild(E('div', { 'class': 'zm-tg-group' }, [
+				E('div', { 'class': 'zm-tg-group-t' }, '\u041d\u0435 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u044b'),
+				block
+			]));
 		}
 
 		function doAction(variantId, action) {
@@ -74288,6 +74305,8 @@ return view.extend({
 					'click': function() { doTgwsAction('install'); }
 				}, 'Установить'));
 			}
+			tgwsCard.classList.toggle('zm-tg-inst', installed);
+			tgwsCard.classList.toggle('zm-tg-free', !installed);
 			tgwsCard.innerHTML = '';
 			tgwsCard.appendChild(E('h3', {}, 'sTGWS'));
 			tgwsCard.appendChild(E('div', { 'class': 'zm-row' }, [
@@ -86985,6 +87004,7 @@ html[data-theme="light"] .zmw-orbs i { opacity: .28; }
 #zmw-view .zm-cards { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; }
 #zmw-view .zm-cards.zm-cards-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 #zmw-view .zm-tg-board, #zmw-view .zm-tg-cols, #zmw-view .zm-tg-col { gap: 18px; }
+#zmw-view .zm-tg-group { gap: 12px; }
 #zmw-view .zm-tg-board .zm-card { margin-top: 0; margin-bottom: 0 !important; }
 @media (max-width: 720px) { #zmw-view .zm-cards.zm-cards-2 { grid-template-columns: minmax(0, 1fr); } }
 
