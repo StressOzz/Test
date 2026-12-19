@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.144
+# Version: 5.145
 ZM_VERSION_EOF
 set -e
 
@@ -4148,7 +4148,7 @@ _zm_ghp_warn() {
 	[ $(( $(date +%s) - f )) -lt 1800 ]
 }
 
-PG_ORDER="steer forkozz mixomo awg bytetube zapret zapret2 tgproxy stgws tailscale terminal htop adblock doh dnsnet hosts panel"
+PG_ORDER="steer forkozz mixomo awg bytetube zapret zapret2 tgproxy stgws tailscale podkoplite terminal htop adblock doh dnsnet hosts panel"
 
 BK_DIR="/opt/zapret-manager-luci/backups"
 BK_KEEPD="/lib/upgrade/keep.d/zapret-manager"
@@ -5501,6 +5501,7 @@ _zm_busy_job() {
 		case "$j" in versions|sysinfo|*_download|fk-guard|"$ZM_CLEAN_SELF") continue ;; esac
 		_job_running "$j" && { _zm_job_label "$j"; return 0; }
 	done
+	[ "$(cat /tmp/podkoplite/job.state 2>/dev/null)" = running ] && pgrep -f 'podkoplite/core.sh --install' >/dev/null 2>&1 && { echo "PodkopLite"; return 0; }
 	return 1
 }
 
@@ -11860,7 +11861,7 @@ _zm_junk_raw() {
 	foreign="$(_st_blocker 2>/dev/null)"
 	_zm_busy_job >/dev/null 2>&1 && busy=1
 	for f in /tmp/zm-run.* /tmp/zm-wait.* /tmp/zm-quiet.* /tmp/zm-pkg.* /tmp/ytb-ct.* /tmp/ytb-diag.* /tmp/ytb-ins.* /tmp/ytb-dl /tmp/zm-zash /tmp/netshift-sbext.* /tmp/netshift-sblite.* \
-		/tmp/mihomo.gz /tmp/zashboard.zip /tmp/zashboard /tmp/metacubexd.tgz /tmp/metacubexd /tmp/tg-ws-proxy.ipk /tmp/tg-ws-proxy.apk /tmp/zm_uninstall_panel.sh /tmp/zm-backup-*.tar.gz \
+		/tmp/mihomo.gz /tmp/zashboard.zip /tmp/zashboard /tmp/metacubexd.tgz /tmp/metacubexd /tmp/tg-ws-proxy.ipk /tmp/tg-ws-proxy.apk /tmp/zm_uninstall_panel.sh /tmp/zm-backup-*.tar.gz /tmp/podkoplite \
 		"$JOBS_DIR"/install_tmp "$JOBS_DIR"/install_z2_tmp "$JOBS_DIR"/flowseal.zip "$JOBS_DIR"/flowseal_src "$JOBS_DIR"/tg-ws-proxy-rs.tar.gz \
 		"$JOBS_DIR"/netshift-src "$JOBS_DIR"/zm_head.* "$JOBS_DIR"/steer-list.* "$JOBS_DIR"/tgws_install.* \
 		"$JOBS_DIR"/geohide_hosts.tmp "$JOBS_DIR"/cleanup.* "$ST_RUN"/*.src "$ST_RUN"/cat.flat "$BK_DIR"/.*.part "$BK_DIR"/.mk.* "$JOBS_DIR"/bk.upload* \
@@ -12215,7 +12216,7 @@ zm_cleanup() {
 	while IFS= read -r f; do
 		case "$f" in
 			/tmp/zm_update_install.sh) continue ;;
-			/tmp/zm[-_]*|/tmp/ytb-*|/tmp/bytetube-test/?*|/tmp/netshift-sbext.*|/tmp/netshift-sblite.*|/tmp/mihomo.gz|/tmp/zashboard|/tmp/zashboard.zip|/tmp/metacubexd|/tmp/metacubexd.tgz|/tmp/tg-ws-proxy.ipk|/tmp/tg-ws-proxy.apk) ;;
+			/tmp/zm[-_]*|/tmp/ytb-*|/tmp/bytetube-test/?*|/tmp/netshift-sbext.*|/tmp/netshift-sblite.*|/tmp/mihomo.gz|/tmp/zashboard|/tmp/zashboard.zip|/tmp/metacubexd|/tmp/metacubexd.tgz|/tmp/tg-ws-proxy.ipk|/tmp/tg-ws-proxy.apk|/tmp/podkoplite) ;;
 			/tmp/zapret-manager-luci/?*|/opt/zapret-manager-luci/?*|/etc/zm-steer/?*|/etc/hosts.zmtmp|/etc/hosts.zmdrop) ;;
 			/www/luci-static/resources/zapret-manager/?*|/www/luci-static/resources/view/zapret-manager/?*) ;;
 			"$TG_BIN_RS"|"$TG_BIN_GO") ;;
@@ -12530,7 +12531,7 @@ _pg_title() {
 		zapret) echo "Zapret" ;; zapret2) echo "Zapret2" ;; bytetube) echo "ByeTube (ByeDPI, hev-socks5-tunnel)" ;;
 		steer) echo "Steer (ядро steer, WARP, подписки)" ;; forkozz) echo "Forkozz (netshift, sing-box)" ;;
 		mixomo) echo "Mixomo (Mihomo, MagiTrickle)" ;; awg) echo "AmneziaWG" ;;
-		tgproxy) echo "TG WS Proxy (MTProto, SOCKS5, Rust)" ;; stgws) echo "sTGWS" ;; tailscale) echo "Tailscale (телефон через роутер)" ;; terminal) echo "Терминал (ttyd)" ;; htop) echo "htop (Монитор ресурсов)" ;;
+		tgproxy) echo "TG WS Proxy (MTProto, SOCKS5, Rust)" ;; stgws) echo "sTGWS" ;; tailscale) echo "Tailscale (телефон через роутер)" ;; podkoplite) echo "PodkopLite (обход блокировок, VPN-подписка)" ;; terminal) echo "Терминал (ttyd)" ;; htop) echo "htop (Монитор ресурсов)" ;;
 		adblock) echo "Блокировка рекламы" ;; doh) echo "DNS over HTTPS (https-dns-proxy)" ;;
 		dnsnet) echo "Браузеры и российские сайты (записи DNS)" ;; hosts) echo "Записи панели в hosts" ;;
 		panel) echo "Zapret Manager (LuCI, Web UI, настройки, zms и zmw)" ;;
@@ -12539,7 +12540,7 @@ _pg_title() {
 
 _pg_group() {
 	case "$1" in
-		zapret|zapret2|bytetube) echo block ;; steer|forkozz|mixomo|awg|tgproxy|stgws|tailscale) echo vpn ;;
+		zapret|zapret2|bytetube) echo block ;; steer|forkozz|mixomo|awg|tgproxy|stgws|tailscale|podkoplite) echo vpn ;;
 		adblock|doh|dnsnet|hosts) echo dns ;; terminal|htop) echo tools ;; panel) echo panel ;;
 	esac
 }
@@ -12556,6 +12557,7 @@ _pg_inst() {
 		tgproxy) [ -x /etc/init.d/tg-ws-proxy ] || [ -x "$TG_BIN_GO" ] || [ -x "$TG_BIN_RS" ] ;;
 		stgws) [ -x /etc/init.d/tgws ] || _pg_pkg tgws ;;
 		tailscale) _tsc_installed || _pg_pkg tailscale ;;
+		podkoplite) _pkg_is_installed podkop-exp || [ -x /usr/bin/podkop ] ;;
 		terminal) _term_installed ;;
 		htop) [ -x /usr/bin/htop ] || _pg_pkg htop ;;
 		adblock) _ab_on ;;
@@ -12589,6 +12591,7 @@ _pg_trace() {
 		tgproxy) echo "pkg:tg-ws-proxy /usr/bin/tg-ws-proxy /etc/init.d/tg-ws-proxy /etc/tg-ws-proxy /etc/tg-ws-proxy.conf /etc/config/tg-ws-proxy $TG_BIN_GO $TG_BIN_GO.new $TG_INIT_GO $TG_BIN_RS $TG_INIT_RS $TG_SECRET_RS_FILE $TG_VER_GO_FILE $TG_VER_RS_FILE /etc/config/tg-ws-proxy-rs $TG_WATCH_FLAG $TG_EXT_FILE uci:firewall.zm_tg_mtproto uci:firewall.zm_tg_rust /tmp/tg-ws-proxy.ipk /tmp/tg-ws-proxy.apk /etc/rc.d/*tg-ws-proxy* cron:zm-tg-auto cronrx:tg-ws-proxy" ;;
 		stgws) echo "pkg:tgws /etc/init.d/tgws /usr/sbin/tgws /usr/sbin/stgws /etc/config/tgws /etc/rc.d/*tgws* /var/lib/tgws /var/lib/stgws nft:tgws nft:stgws cronrx:tgws" ;;
 		tailscale) echo "cron:zm-tailscale $ZM_STATE_DIR/latest.tsc pkg:luci-i18n-tailscale-community-ru pkg:luci-app-tailscale-community /etc/init.d/tailscale-settings /etc/rc.d/*tailscale-settings /www/luci-static/resources/view/tailscale.js /usr/share/luci/menu.d/luci-app-tailscale-community.json /usr/share/rpcd/acl.d/luci-app-tailscale-community.json /usr/share/rpcd/ucode/tailscale.uc pkg:tailscale /usr/sbin/tailscale /usr/sbin/tailscaled /etc/init.d/tailscale /etc/rc.d/*tailscale /etc/config/tailscale /etc/config/tailscale-opkg /etc/config/tailscale.apk-new /etc/tailscale /var/lib/tailscale $TSC_NFT $TSC_HOOK $TSC_SYSCTL $TSC_DIR $TSC_UPLOG uci:network.$TSC_NET uci:firewall.$TSC_FW_RULE" ;;
+		podkoplite) echo "pkg:podkop-exp pkg:luci-app-podkop-exp pkg:luci-i18n-podkop-exp-ru /usr/bin/podkop /usr/share/podkop /usr/share/nftables.d/chain-pre/input/30-podkop.nft /etc/config/podkop /etc/config/podkop-opkg /etc/init.d/podkop /etc/init.d/podkop-early /etc/uci-defaults/99-podkop /etc/hotplug.d/iface/50-podkop /etc/hotplug.d/ntp/60-podkop /lib/upgrade/podkop.sh /lib/upgrade/keep.d/podkop-exp /etc/podkop /etc/podkop-time /var/run/podkop /var/run/podkop.lock /var/state/podkop-ntp /var/state/podkop-ntp-synced /etc/podkoplite /tmp/podkoplite /usr/libexec/podkoplite /usr/libexec/rpcd/podkoplite /www/luci-static/resources/view/zapret-manager/podkoplite.js" ;;
 		terminal) echo "pkg:luci-i18n-ttyd-ru pkg:luci-app-ttyd pkg:ttyd /usr/bin/ttyd /etc/config/ttyd /etc/config/ttyd-opkg /etc/config/ttyd.apk-new /etc/init.d/ttyd /etc/rc.d/*ttyd $(_zm_luci_files ttyd)" ;;
 		htop) echo "pkg:htop /usr/bin/htop /etc/htoprc /root/.config/htop $MON_TTYD_OWN" ;;
 		adblock) echo "$AB_DIR $AB_STATS_DIR $AB_STATS_LOG dnsconf:zm-adblock.conf dnsconf:zm-adblock-stats.conf nft:zm_adblock_free nft:zm_adblock_ip /var/run/zm-adblock-free.pid /var/etc/zm-adblock-free.conf /var/etc/zm-adblock-free.conf.macs cron:zm-adblock cron:zm-abstats" ;;
@@ -12670,6 +12673,16 @@ _pg_sweep() {
 	PG_SWEPT="$n"
 }
 
+# PodkopLite: удаление тем же путём, что и кнопка «Удалить» (core.sh pl_remove).
+# Одна правда: пакеты podkop-exp, /etc/config/podkop, /etc/podkoplite, /tmp/podkoplite.
+do_podkoplite_remove() {
+	local rc=0 out
+	[ -x /usr/libexec/podkoplite/core.sh ] || { echo "   · PodkopLite: ядро не найдено — пропускаем"; return 0; }
+	out=$(/usr/libexec/podkoplite/core.sh pl_remove 2>/dev/null)
+	case "$out" in *'"ok":true'*) echo "   ✓ PodkopLite: пакеты, подписка и настройки удалены" ;; *) rc=1; echo "   · PodkopLite: $out" ;; esac
+	return $rc
+}
+
 _pg_remove() {
 	_zm_after_remove() { :; }
 	_zm_rm_done() {
@@ -12688,6 +12701,7 @@ _pg_remove() {
 		tgproxy) do_tg_remove_mtproto; do_tg_remove_socks5; do_tg_remove_rust ;;
 		stgws) do_tgws_remove ;;
 		tailscale) do_tsc_remove ;;
+		podkoplite) do_podkoplite_remove ;;
 		terminal) do_term_remove ;;
 		htop) do_htop_remove ;;
 		adblock) adblock_action off >/dev/null 2>&1; rm -rf "$AB_DIR"; rm -f "$JOBS_DIR"/adblock.*; echo "   ✓ Блокировка рекламы выключена, списки, белый список и статистика удалены" ;;
@@ -14135,7 +14149,7 @@ _zm_job_label() {
 		zapret2_start) echo "запуск Zapret2" ;; zapret2_stop) echo "остановка Zapret2" ;; zapret2_restart) echo "перезапуск Zapret2" ;;
 		install_zapret|remove_zapret) echo "Zapret" ;;
 		strategy_test) echo "тест стратегий" ;; tg*) echo "TG WS Proxy" ;; doh*) echo "DNS over HTTPS" ;;
-		adblock) echo "блокировка рекламы" ;; mirror_set) echo "смена зеркала" ;; zm_update) echo "обновление панели" ;; pages) echo "страницы панели" ;; au_*) echo "автообновление" ;; zram) echo "ZRAM" ;; *) echo "$1" ;;
+		adblock) echo "блокировка рекламы" ;; mirror_set) echo "смена зеркала" ;; zm_update) echo "обновление панели" ;; pages) echo "страницы панели" ;; au_*) echo "автообновление" ;; zram) echo "ZRAM" ;; podkoplite) echo "PodkopLite" ;; *) echo "$1" ;;
 	esac
 }
 
@@ -29025,6 +29039,9 @@ do_versions_refresh() {
 		v="$(_awg_pkg_ver amneziawg-tools)"; add "$(_ver_item AmneziaWG "$v" "$v")"
 	fi
 	_tsc_installed && _zmL remote && add "$(_ver_item Tailscale "$(_tsc_ver)" "$(_vl _tsc_gh_latest)")"
+	if _pkg_is_installed podkop-exp || [ -x /usr/bin/podkop ]; then
+		add "$(_ver_item PodkopLite "$(_awg_pkg_ver podkop-exp)" "$(_vl _ver_gh_latest podkop-net/podkop-experimental)")"
+	fi
 	if _pkg_is_installed https-dns-proxy; then
 		add "$(_ver_item 'DNS over HTTPS (https-dns-proxy)' "$(_awg_pkg_ver https-dns-proxy)" "$(_vl _ver_feed_latest https-dns-proxy)")"
 	fi
@@ -29258,6 +29275,23 @@ _au_one() {
 	return 1
 }
 
+# PodkopLite: обновление пакетами поверх (core.sh pl_update). Конфиг, подписка, правила не трогаются.
+# _au_one ждёт «__DONE__ <rc>» в логе задания; ядро пишет результат в job.state — переводим здесь.
+_au_pl() {
+	local st="/tmp/podkoplite" lg="$JOBS_DIR/au_pl.log" rc=1 n=0
+	: > "$lg"
+	if [ ! -x /usr/libexec/podkoplite/core.sh ]; then
+		echo "PodkopLite: ядро не найдено" >> "$lg"; echo "__DONE__ 1" >> "$lg"; return 1
+	fi
+	/usr/libexec/podkoplite/core.sh pl_update >/dev/null 2>&1
+	sleep 3
+	while [ "$(cat "$st/job.state" 2>/dev/null)" = running ] && [ "$n" -lt 2400 ]; do sleep 5; n=$((n + 5)); done
+	[ "$(cat "$st/job.state" 2>/dev/null)" = ok ] && rc=0
+	tail -n 60 "$st/install.log" 2>/dev/null >> "$lg"
+	echo "__DONE__ $rc" >> "$lg"
+	return $rc
+}
+
 _au_pkg() {
 	echo "==> Обновляем $1"
 	$UPDATE >/dev/null 2>&1
@@ -29304,6 +29338,7 @@ _au_comp() {
 			v="$(_fk_sb_var)"
 			case "$v" in tiny|stable|lite) _au_one "$1" "$2" "$3" forkop forkop_action singbox_reinstall "$v" ;; esac ;;
 		ByeDPI) _au_one "$1" "$2" "$3" au_byedpi job_start au_byedpi _au_byedpi ;;
+		PodkopLite) _au_one "$1" "$2" "$3" au_pl _au_pl ;;
 		'DNS over HTTPS (https-dns-proxy)') _au_one "$1" "$2" "$3" au_pkg job_start au_pkg _au_pkg https-dns-proxy https-dns-proxy ;;
 	esac
 	return 0
@@ -49628,6 +49663,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"pl_save",
 					"pl_action",
 					"pl_install",
+					"pl_update",
 					"pl_remove",
 					"pl_hide"
 				]
@@ -53221,6 +53257,8 @@ return view.extend({
 				: tsSt === 2 ? zm.badge(false, '', 'не работает') : tsSt === 5 ? offBadge('выключен') : zm.badge(false, '', 'не установлен')));
 			var trSt = h && h.dots && typeof h.dots.term === 'number' ? h.dots.term : 0;
 			if (trSt !== 0) items.push(row('Терминал', trSt === 1 ? zm.badge(true, 'работает', '') : trSt === 2 ? zm.badge(false, '', 'не работает') : trSt === 4 ? offBadge('выключен') : zm.badge(false, '', 'не установлен')));
+			var plSt = h && h.dots && typeof h.dots.podkop === 'number' ? h.dots.podkop : 0;
+			if (plSt !== 0) items.push(row('PodkopLite', plSt === 1 ? zm.badge(true, 'работает', '') : offBadge('не запущен')));
 			if (h.htop) items.push(row('htop', zm.badge(true, 'установлен', '')));
 			if (hosts.geohide || hostsEnabled > 0) items.push(row('Домены в hosts', hosts.geohide
 				? zm.badge(true, hosts.geohide === 'malw' ? 'dns.malw.link' : 'GeoHide ' + hosts.geohide.toUpperCase(), '')
@@ -79008,6 +79046,7 @@ var callServices = rpc.declare({ object: 'podkoplite', method: 'pl_services', ex
 var callSave     = rpc.declare({ object: 'podkoplite', method: 'pl_save', params: [ 'data' ], expect: {} });
 var callAction   = rpc.declare({ object: 'podkoplite', method: 'pl_action', params: [ 'data' ], expect: {} });
 var callInstall  = rpc.declare({ object: 'podkoplite', method: 'pl_install', expect: {} });
+var callUpdate   = rpc.declare({ object: 'podkoplite', method: 'pl_update', expect: {} });
 var callRemove   = rpc.declare({ object: 'podkoplite', method: 'pl_remove', expect: {} });
 var callJob      = rpc.declare({ object: 'podkoplite', method: 'pl_job', expect: {} });
 var callSrv      = rpc.declare({ object: 'podkoplite', method: 'pl_srv', expect: {} });
@@ -79210,6 +79249,33 @@ function headAct(a, draw) {
 	}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
 }
 
+// обновление PodkopLite: ядро ставит новые пакеты поверх (pl_update); конфиг, подписка и
+// правила остаются как есть. Задание ведёт ядро (pl_job), после успеха перерисовываем шапку.
+function headUpdate(draw) {
+	var bt = zm.busyToast('Обновляем PodkopLite', 'ставим новые пакеты — настройки и подписка не меняются');
+	callUpdate().then(function(r) {
+		if (r && r.error) { bt.close(); zm.toast(r.error, 'error'); return; }
+		var fin = false;
+		var timer = poll.add(function() {
+			if (fin) return;
+			return callJob().then(function(j) {
+				if (j && j.done) {
+					fin = true;
+					poll.remove(timer);
+					bt.close();
+					if (j.ok) zm.toast('PodkopLite обновлён', 'ok');
+					else {
+						var why = String(j.log || '').split('\n').filter(function(l) { return /^\s*(✗|!|ОШИБКА)/.test(l); }).pop() || '';
+						why = why.replace(/^\s*(✗|!)\s*/, '').replace(/^ОШИБКА:\s*/, '');
+						zm.toast('Обновление не удалось' + (why ? ' — ' + why : ''), 'error');
+					}
+					callStatusRetry(5, function(s) { draw(s || {}); });
+				}
+			});
+		}, 2);
+	}, function() { bt.close(); zm.toast('Роутер не ответил', 'error'); });
+}
+
 function headCard(st, draw) {
 	var badge = st.installed
 		? zm.badge(!!st.running, st.running ? 'работает' : 'остановлен', st.running ? '' : 'не запущен')
@@ -79220,7 +79286,10 @@ function headCard(st, draw) {
 		row('Podkop', st.installed ? (shortVer(st.version) || 'установлен') : 'не установлен')
 	];
 	if (st.installed && st.latest && shortVer(st.latest) !== shortVer(st.version))
-		rows.push(row('Обновление', E('span', { 'class': 'zm-badge zm-warn' }, [ E('span', { 'class': 'zm-dot' }), 'доступна ' + shortVer(st.latest) ])));
+		rows.push(row('Обновление', E('span', { 'style': 'display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap' }, [
+			E('span', { 'class': 'zm-badge zm-warn' }, [ E('span', { 'class': 'zm-dot' }), 'доступна ' + shortVer(st.latest) ]),
+			blockerText(st) ? '' : btn('Обновить PodkopLite', 'cbi-button-positive', function() { headUpdate(draw); })
+		])));
 	if (st.classic) rows.push(conflictBanner('Стоит обычный podkop (itdoginfo) — он конфликтует с podkop-experimental. Снимите его.'));
 	var bt = blockerText(st);
 	if (bt) rows.push(conflictBanner(bt));
@@ -81170,6 +81239,26 @@ pl_install() {
 	printf '{"started":true}\n'
 }
 
+# обновление: поверх, без очистки. Конфиг, подписка и правила остаются как есть.
+pl_update() {
+	_env
+	pkg_inst podkop-exp || { err "PodkopLite не установлен — сначала установите его"; return; }
+	local blk
+	blk=$(_pl_conflict)
+	[ -n "$blk" ] && { err "$(_pl_conflict_text "$blk")"; return; }
+	[ "$(cat "$JOB" 2>/dev/null)" = "running" ] && { err "установка уже идёт"; return; }
+	: > "$LOG"; printf 'running' > "$JOB"
+	printf '==> Обновление PodkopLite: ставим новые пакеты, настройки и подписка не меняются\n' >> "$LOG"
+	PL_UPDATE=1; export PL_UPDATE
+	if command -v setsid >/dev/null 2>&1; then
+		setsid /usr/libexec/podkoplite/core.sh --install >/dev/null 2>&1 < /dev/null &
+	else
+		nohup /usr/libexec/podkoplite/core.sh --install >/dev/null 2>&1 < /dev/null &
+	fi
+	sleep 1
+	printf '{"started":true,"update":true}\n'
+}
+
 pl_remove() {
 	_env
 	pkill -f '/usr/bin/podkop' >/dev/null 2>&1
@@ -81219,7 +81308,8 @@ pl_job() {
 do_install() {
 	exec >> "$LOG" 2>&1
 	_env
-	local V VN BASE MAIN LUCI I18N
+	local V VN BASE MAIN LUCI I18N upd=0
+	[ "${PL_UPDATE:-}" = 1 ] && upd=1
 	put() {
 		local f=$1 url alt
 		url="$BASE/$f"
@@ -81310,7 +81400,11 @@ do_install() {
 	rm -f "$STATE/$MAIN" "$STATE/$LUCI" "$STATE/$I18N" 2>/dev/null
 	printf 'ok' > "$JOB"
 	echo "✓ готово"
-	echo "⇒ PodkopLite ${VN} установлен — обновите страницу и добавьте подписку"
+	if [ "$upd" = 1 ]; then
+		echo "⇒ PodkopLite ${VN} обновлён — новые пакеты поставлены, настройки, подписка и правила не менялись"
+	else
+		echo "⇒ PodkopLite ${VN} установлен — обновите страницу и добавьте подписку"
+	fi
 	# reload rpcd — после ответа: его SIGHUP обрывает опрос задания (pl_job)
 	( sleep 1; /etc/init.d/rpcd reload >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 &
 }
@@ -81318,7 +81412,7 @@ do_install() {
 case "$1" in
 	list)
 		cat <<'PL_METHODS'
-{"pl_status":{},"pl_get":{},"pl_services":{},"pl_nodes":{"data":"string"},"pl_save":{"data":"string"},"pl_action":{"data":"string"},"pl_install":{},"pl_remove":{},"pl_job":{},"pl_srv":{},"pl_prx":{},"pl_ping":{"data":"string"},"pl_hide":{"data":"string"}}
+{"pl_status":{},"pl_get":{},"pl_services":{},"pl_nodes":{"data":"string"},"pl_save":{"data":"string"},"pl_action":{"data":"string"},"pl_install":{},"pl_update":{},"pl_remove":{},"pl_job":{},"pl_srv":{},"pl_prx":{},"pl_ping":{"data":"string"},"pl_hide":{"data":"string"}}
 PL_METHODS
 		;;
 	pl_status)   pl_status ;;
@@ -81328,6 +81422,7 @@ PL_METHODS
 	pl_save)     pl_save ;;
 	pl_action)   pl_action ;;
 	pl_install)  pl_install ;;
+	pl_update)   pl_update ;;
 	pl_remove)   pl_remove ;;
 	pl_job)      pl_job ;;
 	pl_srv)      pl_srv ;;
