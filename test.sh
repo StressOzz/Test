@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.128
+# Version: 5.130
 ZM_VERSION_EOF
 set -e
 
@@ -6700,8 +6700,15 @@ STL_NET1_OK="$ST_DIR/net1.ok"
 STL_INPLACE_CORE="2.3.0"
 STL_FO_NATIVE="2.3.0"
 STL_LIB_MODS="net1"
+# Steer 2.8+: net1 — часть ядра (/usr/lib/libs2p-net.so.1, пакет steer-core). Отдельного плагина
+# net1 нет, и ставить его ядро отказывается (plugin.core_library) — считаем его установленным.
+STL_NET1_SO="${STL_NET1_SO:-/usr/lib/libs2p-net.so.1}"
+_stl_net1_in_core() { [ -e "$STL_NET1_SO" ]; }
 STL_LIB_VER="2.2.0"
 STL_MODS="vless hysteria2 proxy xsteer obfs tgws warpbox awg net1"
+# Плагины, которые ядро 2.8 больше не собирает и не выпускает (warpbox, obfs, tgws, recheck).
+# В STL_MODS они остаются: на ядрах 2.1–2.7 они ещё есть, и панель должна их видеть.
+STL_MODS_GONE="obfs tgws warpbox recheck"
 STL_REL_URLS="${STL_REL_URLS:-https://raw.githubusercontent.com/splify2/releases/main/version.json https://cdn.jsdelivr.net/gh/splify2/releases@main/version.json https://splify2.github.io/releases/version.json}"
 STL_PKG_URLS="${STL_PKG_URLS:-https://github.com/splify2/releases/releases/download/steer-v@V@ https://github.com/splify2/steer/releases/download/v@V@}"
 STL_WARP_OUT="zm_warp"
@@ -6754,6 +6761,7 @@ stl_version() { steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF
 stl_v2() { _stl_ver_ok "$(stl_version)"; }
 _stl_mod_x() {
 	local d="$STL_PLUG/$1" b
+	[ "$1" = "$STL_LIB_MODS" ] && _stl_net1_in_core && return 0
 	[ -x "$STL_SBIN/steer-$1" ] && return 0
 	[ -s "$d/plugin.json" ] && return 0
 	[ -e "$d/MANIFEST" ] && return 0
@@ -6796,6 +6804,7 @@ _stl_off_load() {
 
 _stl_mod_on() {
 	_stl_mod_x "$1" || return 1
+	[ "$1" = "$STL_LIB_MODS" ] && _stl_net1_in_core && return 0
 	_stl_off_load
 	case "$_STL_OFF" in *" $1 "*) return 1 ;; esac
 	return 0
@@ -6828,7 +6837,7 @@ stl_busy_by() {
 	for b in podkop; do [ -e "${i%/*}/$b" ] && by="${by:+$by, }$b"; done
 	echo "${by:-steer-box-connector}"
 }
-_stl_mods_present() { local m; for m in $STL_MODS; do _stl_mod_x "$m" && printf '%s ' "$m"; done; }
+_stl_mods_present() { local m; for m in $STL_MODS; do [ "$m" = "$STL_LIB_MODS" ] && _stl_net1_in_core && continue; _stl_mod_x "$m" && printf '%s ' "$m"; done; }
 
 _stl_rel() {
 	local f="$STL_TMP/version.json" u
@@ -14163,7 +14172,7 @@ _zm_stats_id() {
 	[ -s "$ZM_STATS_IDF" ] && id="$(head -c 80 "$ZM_STATS_IDF" | tr -cd '0-9a-f')"
 	if [ "${#id}" -lt 32 ]; then
 		id="$(head -c 16 /dev/urandom 2>/dev/null | hexdump -v -e '1/1 "%02x"' 2>/dev/null)"
-		[ "${#id}" -ge 32 ] || id="$(tr -cd '0-9a-f' < /proc/sys/kernel/random/uuid 2>/dev/null)"
+		[ "${#id}" -ge 32 ] || id="$({ tr -cd '0-9a-f' < /proc/sys/kernel/random/uuid; } 2>/dev/null)"
 		[ "${#id}" -ge 32 ] || return 1
 		printf '%s\n' "$id" > "$ZM_STATS_IDF" 2>/dev/null || return 1
 	fi
@@ -26444,7 +26453,7 @@ _ws_live() {
 	[ -n "$p" ] || return 1
 	for p in $p; do
 		[ -r "/proc/$p/cmdline" ] || continue
-		tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q -- "$WS_SEC" && return 0
+		{ tr '\0' ' ' < "/proc/$p/cmdline"; } 2>/dev/null | grep -q -- "$WS_SEC" && return 0
 	done
 	return 1
 }
@@ -33938,6 +33947,7 @@ _stl_plug_ver() {
 
 _stl_net1_need() {
 	local core="$1" cur min
+	_stl_net1_in_core && return 1
 	_stl_ver_ok "$core" || return 1
 	_st_ver_lt "$core" "$(_stl_net1_core)" && return 1
 	cur="$(_stl_plug_ver "$STL_LIB_MODS")"
@@ -33997,6 +34007,7 @@ _stl_inplace_ok() {
 _stl_net1_note() {
 	local v
 	_stl_mod_x "$STL_LIB_MODS" || return 0
+	_stl_net1_in_core && { printf '  %s: в ядре' "$STL_LIB_MODS"; return 0; }
 	v="$(_stl_plug_ver "$STL_LIB_MODS")"
 	printf '  %s: %s' "$STL_LIB_MODS" "${v:-версия неизвестна}"
 }
@@ -34013,6 +34024,10 @@ _stl_plug_add() {
 	set -- $extra "$@"
 	for m; do
 		if _stl_mod_x "$m"; then continue; fi
+		# ядро 2.8 такие плагины не выпускает — не пытаемся ставить, иначе установка падает
+		case " $STL_MODS_GONE " in
+			*" $m "*) _st_ver_lt "$(stl_version)" 2.8.0 || { _stl_say "Плагин $m ядром steer 2.8 больше не выпускается — пропускаем"; continue; } ;;
+		esac
 		_STL_PB_SAID=""
 		_stl_say "Ставим плагин ядра steer: $m"
 		rc=0
