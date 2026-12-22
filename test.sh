@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.135
+# Version: 5.136
 ZM_VERSION_EOF
 set -e
 
@@ -6720,7 +6720,7 @@ STL_MODS="vless hysteria2 proxy xsteer obfs tgws warpbox awg net1"
 # В STL_MODS они остаются: на ядрах 2.1–2.7 они ещё есть, и панель должна их видеть.
 STL_MODS_GONE="obfs tgws warpbox recheck"
 STL_REL_URLS="${STL_REL_URLS:-https://raw.githubusercontent.com/splify2/releases/main/version.json https://cdn.jsdelivr.net/gh/splify2/releases@main/version.json https://splify2.github.io/releases/version.json}"
-STL_PKG_URLS="${STL_PKG_URLS:-https://github.com/splify2/releases/releases/download/steer-v@V@ https://github.com/splify2/steer/releases/download/v@V@}"
+STL_PKG_URLS="${STL_PKG_URLS:-https://github.com/splify2/releases/releases/download/steer-v@V@ https://github.com/splify2/steer/releases/download/v@V@ https://gitlab.com/xyzmean/steer/-/raw/dist}"
 STL_WARP_OUT="zm_warp"
 STL_VPN_OUT="zm_vpn"
 STL_VPN_DEV="zm_vpn"
@@ -6755,6 +6755,38 @@ _stl_tq() {
 }
 _st_cttl() { local v; v="$(cat /etc/zm-steer/dns.ttlmin 2>/dev/null)"; case "$v" in 300|900|3600) echo "$v" ;; *) echo 0 ;; esac; }
 _stl_t() { _zm_tmo "$@"; }
+# steer ctl --socket <команда> — быстрый путь через сокет демона (как в SteerUI);
+# без сокета (или если ответ не разобрался) — обычный CLI.
+_stl_ctl() {
+	local t="$1"; shift
+	if [ -S "$STL_SOCK" ]; then _stl_t "$t" steer ctl --socket "$STL_SOCK" "$@"; return $?; fi
+	_stl_t "$t" steer "$@"
+}
+_stl_json_ok() {
+	# Ответ ctl --socket принимаем, только если в нём есть ожидаемые поля.
+	case "$1" in
+		status) case "$2" in *'"outputs"'*) return 0 ;; esac; return 1 ;;
+		diag) case "$2" in *'"checks"'*) return 0 ;; esac; return 1 ;;
+		*) return 0 ;;
+	esac
+}
+_stl_ctl_json() {
+	local t="$1" o; shift
+	o="$(_stl_ctl "$t" "$@" 2>/dev/null)"
+	case "$o" in '{'*) _stl_json_ok "$1" "$o" && { printf '%s' "$o"; return 0; } ;; esac
+	o="$(_stl_t "$t" steer "$@" 2>/dev/null)"
+	case "$o" in '{'*) printf '%s' "$o"; return 0 ;; esac
+	return 1
+}
+_stl_steer_explain() {
+	# explain через сокет: берём ответ, только если он похож на разбор (есть «-> »), иначе CLI.
+	local t="$1" o; shift
+	if [ -S "$STL_SOCK" ] && [ "$#" -eq 1 ]; then
+		o="$(_stl_t "$t" steer ctl --socket "$STL_SOCK" explain "$1" 2>&1)"
+		case "$o" in *' -> '*) printf '%s\n' "$o"; return 0 ;; esac
+	fi
+	_stl_t "$t" steer explain "$@"
+}
 _stl_out() { case "$1" in vpn) echo "$STL_VPN_OUT" ;; masque) echo "$STL_MASQUE_OUT" ;; iface) echo "zm_if${ST_SEC#s}" ;; *) echo "$STL_WARP_OUT" ;; esac; }
 _stl_ver_norm() {
 	printf '%s' "$1" | awk '{
@@ -6777,7 +6809,16 @@ _stl_ver_ok() {
 }
 
 stl_present() { local p; p="$(command -v steer 2>/dev/null)" && [ -x "$p" ]; }
-stl_version() { steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'; }
+stl_version() {
+	local o v=""
+	if [ -S "$STL_SOCK" ]; then
+		o="$(_stl_t 10 steer ctl --socket "$STL_SOCK" version 2>/dev/null)"
+		case "$o" in '{'*) v="$(printf '%s' "$o" | jsonfilter -e '@.core' 2>/dev/null)" ;; esac
+		[ -n "$v" ] || v="$(printf '%s\n' "$o" | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }')"
+		[ -n "$v" ] && { printf '%s\n' "$v"; return 0; }
+	fi
+	steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'
+}
 stl_v2() { _stl_ver_ok "$(stl_version)"; }
 _stl_mod_x() {
 	local d="$STL_PLUG/$1" b
@@ -6968,7 +7009,7 @@ stl_state() {
 	STL_UP=false; STL_FAILED=false; STL_DEV=""; STL_PSTATE=""; STL_PNODE=""; STL_PTOTAL=""; STL_NODE=""; STL_NWHY=""
 	STL_KIND=""; STL_SEL=""; STL_PROTO=""; STL_PIDX=""
 	stl_present || return 1
-	if [ -n "$ZM_STL_CACHE" ] && [ -n "$STL_ST_J" ]; then j="$STL_ST_J"; else j="$(_stl_t 10 steer status 2>/dev/null)"; fi
+	if [ -n "$ZM_STL_CACHE" ] && [ -n "$STL_ST_J" ]; then j="$STL_ST_J"; else j="$(_stl_ctl_json 10 status)"; fi
 	case "$j" in '{'*) ;; *) return 1 ;; esac
 	eval "$(printf '%s' "$j" | jsonfilter -e "STL_KIND=@.outputs.$o.kind" -e "STL_SEL=@.outputs.$o.group.selected" \
 		-e "STL_UP=@.outputs.$o.up" -e "STL_FAILED=@.outputs.$o.failed" -e "STL_DEV=@.outputs.$o.device" \
@@ -6999,7 +7040,7 @@ stl_state() {
 
 stl_diag() {
 	local d
-	d="$(_stl_t 30 steer diag 2>/dev/null | tr '\n' ' ')"
+	d="$(_stl_ctl_json 30 diag | tr '\n' ' ')"
 	case "$d" in '{'*'}'*) printf '%s' "$d" ;; *) echo null ;; esac
 }
 _stl_diag_tsv() {
@@ -7114,7 +7155,7 @@ _stl_explain_run() {
 		rm -f "$x"
 		case "$t" in *' -> '*) printf '%s\n' "$t"; return 0 ;; esac
 	fi
-	_stl_t 20 steer explain "$1" 2>&1
+	_stl_steer_explain 20 "$1"
 }
 
 stl_explain() {
@@ -7192,6 +7233,32 @@ stl_probe() {
 }
 
 _st_phase() { printf '%s\n' "$1" > "$ST_PHASE_FILE"; }
+_fw_commit() {
+	# Как steer-ui-fw-zone: чужие незакоммиченные правки firewall в свой коммит не забираем.
+	# Наши секции — с префиксом zm (zmwarp, zmsec_*, zmlan_*, zmvpn, zm_tg_*, zmawg_*) и анонимные,
+	# которые создаём сами (uci add); чужими считаем именованные секции не из zm.
+	local ch s foreign="" ours="" anon=""
+	ch="$(uci -q changes firewall 2>/dev/null)"
+	[ -n "$ch" ] || return 0
+	for s in $(printf '%s\n' "$ch" | sed -n 's/^firewall\.\([^.=+]*\)[.=+].*/\1/p' | sort -u); do
+		case "$s" in
+			zm*) ours="$ours $s" ;;
+			@*) anon="$anon $s" ;;
+			*) foreign="$foreign $s" ;;
+		esac
+	done
+	if [ -z "$foreign" ]; then
+		uci -q commit firewall
+		return 0
+	fi
+	for s in $ours; do uci -q commit "firewall.$s"; done
+	for s in $anon; do uci -q commit "firewall.$s" 2>/dev/null; done
+	if [ -z "${ZM_FW_FOREIGN:-}" ]; then
+		ZM_FW_FOREIGN=1
+		_rb_warn "В firewall есть чужие незакоммиченные правки (${foreign# }) — их не трогаем, сохранили только правила Zapret Manager"
+	fi
+	return 0
+}
 _st_own() { mkdir -p "$ST_DIR"; grep -qxF "$1" "$ST_OWNED" 2>/dev/null || echo "$1" >> "$ST_OWNED"; }
 _st_owns() { grep -qxF "$1" "$ST_OWNED" 2>/dev/null; }
 _st_running() { _job_alive steer; }
@@ -7263,9 +7330,20 @@ do_steer_devs() {
 
 [ -d "$ST_RUN" ] || mkdir -p "$ST_RUN" 2>/dev/null
 
+_st_steerui() {
+	# Панель SteerUI (luci-app-steer) — тоже менеджер ядра steer: её takeover.uc перехватывает
+	# управление у Zapret Manager (переносит наш spec.json в свой формат и сносит splify2).
+	[ -d /etc/steer-ui ] && return 0
+	[ -x /usr/libexec/steer-ui-fw-zone ] && return 0
+	_pkg_is_installed luci-app-steer && return 0
+	command -v ubus >/dev/null 2>&1 && ubus list 2>/dev/null | grep -qx 'steer-ui' && return 0
+	return 1
+}
+
 _st_blocker() {
 	local b
 	if _pkg_is_installed podkop-exp; then echo podkoplite; return; fi
+	if _st_steerui; then echo luci-app-steer; return; fi
 	if _st_splify2 && [ "$(stl_spec_whose)" != zm ]; then echo splify2; return; fi
 	if b="$(stl_busy_by)"; then echo "Ядро steer ведёт $b — Zapret Manager его не трогает."; return; fi
 	if _st_spec_foreign; then echo steer; return; fi
@@ -7482,7 +7560,7 @@ _st_warp_zone() {
 	if [ "$(uci -q get "firewall.$ST_WARP_ZONE")" = "zone" ] && [ "$(uci -q get "firewall.$ST_WARP_ZONE.network")" != "$want" ]; then
 		uci -q delete "firewall.$ST_WARP_ZONE.network"
 		for i in $want; do uci add_list "firewall.$ST_WARP_ZONE.network=$i"; done
-		uci commit firewall
+		_fw_commit
 		/etc/init.d/firewall reload >/dev/null 2>&1
 	fi
 	if [ "$(uci -q get "firewall.$ST_WARP_ZONE")" != "zone" ]; then
@@ -7497,7 +7575,7 @@ _st_warp_zone() {
 		uci set "firewall.${ST_WARP_ZONE}_fwd=forwarding"
 		uci set "firewall.${ST_WARP_ZONE}_fwd.src=$(_zm_lan_zone)"
 		uci set "firewall.${ST_WARP_ZONE}_fwd.dest=$ST_WARP_ZONE"
-		uci commit firewall
+		_fw_commit
 		_st_own "fw $ST_WARP_ZONE"
 		/etc/init.d/firewall reload >/dev/null 2>&1
 	fi
@@ -7540,7 +7618,7 @@ _st_secs_fw() {
 		sed -i "\\|^fw $r\$|d" "$ST_OWNED" 2>/dev/null
 		ch=1
 	done
-	[ "$ch" = 1 ] && { uci commit firewall; /etc/init.d/firewall reload >/dev/null 2>&1; }
+	[ "$ch" = 1 ] && { _fw_commit; /etc/init.d/firewall reload >/dev/null 2>&1; }
 	_st_fw_check $(_st_tun_ifaces)
 	if [ -n "$zl" ] || [ "$(uci -q get "firewall.$ST_WARP_ZONE")" = zone ]; then _st_warp_zone; fi
 	_st_lan_fw
@@ -7560,7 +7638,7 @@ _zm_fwd_fix() {
 	lz="$(_zm_lan_zone)"
 	[ "$(uci -q get "firewall.$1.src")" = "$lz" ] && return 0
 	uci set "firewall.$1.src=$lz"
-	uci commit firewall
+	_fw_commit
 	/etc/init.d/firewall reload >/dev/null 2>&1
 }
 
@@ -8326,7 +8404,7 @@ _st_vpn_node_probe() {
 	[ -n "$p" ] || return 1
 	m="$(_stl_mod_of "$p")"
 	_stl_mod_x "$m" || return 1
-	j="$(_stl_t 10 steer status 2>/dev/null)"
+	j="$(_stl_ctl_json 10 status)"
 	idx="$(printf '%s' "$j" | jsonfilter -e "@.outputs.$o.$m.active[0].index" 2>/dev/null)"
 	i2="$(printf '%s' "$j" | jsonfilter -e "@.outputs.$o.$m.active[1].index" 2>/dev/null)"
 	case "$idx" in ''|*[!0-9]*) idx=-1 ;; esac
@@ -9421,7 +9499,7 @@ _st_lan_fw_drop() {
 	for r in $(sed -n 's/^fw \(zmlan_[A-Za-z0-9_]*\)$/\1/p' "$ST_OWNED" 2>/dev/null); do
 		uci -q delete "firewall.$r"; sed -i "\\|^fw $r\$|d" "$ST_OWNED" 2>/dev/null; ch=1
 	done
-	[ "$ch" = 1 ] && { uci commit firewall; /etc/init.d/firewall reload >/dev/null 2>&1; }
+	[ "$ch" = 1 ] && { _fw_commit; /etc/init.d/firewall reload >/dev/null 2>&1; }
 	return 0
 }
 
@@ -11132,7 +11210,7 @@ _tg_fw_set() {
 		uci -q get "firewall.$s" >/dev/null || return 1
 		uci delete "firewall.$s"
 	fi
-	uci commit firewall
+	_fw_commit
 	/etc/init.d/firewall reload >/dev/null 2>&1
 	return 0
 }
@@ -11930,7 +12008,7 @@ _sys_quic_flip() {
 				uci -q delete "firewall.$idx" >/dev/null 2>&1 || break
 			done
 		done
-		uci commit firewall >/dev/null 2>&1
+		_fw_commit >/dev/null 2>&1
 		/etc/init.d/firewall restart >/dev/null 2>&1
 		printf '{"ok":true,"quic_blocked":false}\n'
 		return
@@ -11951,7 +12029,7 @@ _sys_quic_flip() {
 	uci set "firewall.@rule[-1].dest=$wz" >/dev/null 2>&1
 	uci set firewall.@rule[-1].dest_port='443' >/dev/null 2>&1
 	uci set firewall.@rule[-1].target='REJECT' >/dev/null 2>&1
-	uci commit firewall >/dev/null 2>&1
+	_fw_commit >/dev/null 2>&1
 	/etc/init.d/firewall restart >/dev/null 2>&1
 	printf '{"ok":true,"quic_blocked":true}\n'
 }
@@ -12734,7 +12812,7 @@ _pg_trace() {
 		bytetube)
 			echo "pkg:byedpi /usr/bin/ciadpi /etc/init.d/byedpi /etc/rc.d/*byedpi /etc/config/byedpi /etc/config/byedpi-opkg /usr/bin/bytetube /etc/config/bytetube /etc/init.d/bytetube /etc/rc.d/*bytetube /usr/libexec/bytetube /usr/share/bytetube /etc/bytetube /etc/hotplug.d/firewall/90-bytetube /usr/share/nftables.d/chain-pre/forward/50-bytetube.nft /var/etc/bytetube /var/run/bytetube.started /tmp/bytetube-test /lib/upgrade/keep.d/bytetube /tmp/dhcp.ytb.bak dnsconf:bytetube.conf cronrx:bytetube"
 			_mx_installed || echo "pkg:hev-socks5-tunnel /usr/bin/hev-socks5-tunnel /etc/config/hev-socks5-tunnel /etc/config/hev-socks5-tunnel-opkg /etc/init.d/hev-socks5-tunnel /etc/rc.d/*hev-socks5-tunnel /etc/hev-socks5-tunnel" ;;
-		steer) echo "$(_pg_st_dir) $ST_TGWS_WARP $ST_WARP_OWN_KEEP /etc/hotplug.d/iface/95-zm-steer cron:zm-steer cron:zm-wfix cron:zm-subupd cron:zm-subping cron:zm-stlists" ;;
+		steer) echo "$(_pg_st_dir) $ST_TGWS_WARP $ST_WARP_OWN_KEEP /etc/hotplug.d/iface/95-zm-steer /etc/hotplug.d/net/95-zm-steer-net cron:zm-steer cron:zm-wfix cron:zm-subupd cron:zm-subping cron:zm-stlists" ;;
 		forkozz)
 			echo "pkg:luci-i18n-netshift-ru pkg:luci-app-netshift pkg:netshift $FK_FILES $(_fk_naive_own) $FK_MARK $FK_EXT_FAIL $FK_NAIVE_FAIL $FK_DEPS_OWN $ZM_STATE_DIR/fk.zash.fail $ZM_STATE_DIR/fk.watch $ZM_STATE_DIR/fk.dnsfo $ZM_STATE_DIR/latest.netshift $FK_SB_OWN nft:$FK_NFT cronrx:netshift"
 			[ -z "$(_fk_sb_users)" ] && echo "pkg:sing-box-tiny pkg:sing-box pkg:sing-box-extended /usr/bin/sing-box /usr/bin/.sing-box.zm-keep /etc/init.d/sing-box /etc/rc.d/*sing-box /etc/sing-box /etc/config/sing-box /etc/config/sing-box-opkg /etc/config/sing-box.apk-new /var/run/sing-box /tmp/sing-box /usr/share/sing-box /usr/lib/libcronet.so /usr/libexec/sing-box-core /etc/sing-box-version.cache" ;;
@@ -19139,7 +19217,7 @@ _ow_flow_set() {
 		sw) uci -q set firewall.@defaults[0].flow_offloading=1; uci -q delete firewall.@defaults[0].flow_offloading_hw ;;
 		hw) uci -q set firewall.@defaults[0].flow_offloading=1; uci -q set firewall.@defaults[0].flow_offloading_hw=1 ;;
 	esac
-	uci -q commit firewall
+	_fw_commit
 	if [ "$m" != off ] && [ -f "$FW4_TPL" ]; then
 		if { [ -x /etc/init.d/zapret ] || [ -x /etc/init.d/zapret2 ]; } && [ ! -f "$FT_ZAPRET_OFF" ] && [ "$(_flow_offloading_fix_applied)" = false ]; then
 			_fw4_offload_set keep 1 && logger -t zapret-manager "Flow Offloading: поправка для Zapret применена"
@@ -19152,14 +19230,14 @@ _ow_flow_set() {
 	if [ -f "$FW4_TPL" ] && command -v nft >/dev/null 2>&1 && ! nft list table inet fw4 >/dev/null 2>&1; then
 		if [ -n "$o1" ]; then uci -q set firewall.@defaults[0].flow_offloading="$o1"; else uci -q delete firewall.@defaults[0].flow_offloading; fi
 		if [ -n "$o2" ]; then uci -q set firewall.@defaults[0].flow_offloading_hw="$o2"; else uci -q delete firewall.@defaults[0].flow_offloading_hw; fi
-		uci -q commit firewall
+		_fw_commit
 		/etc/init.d/firewall reload >/dev/null 2>&1
 		echo '{"error":"файрвол не принял этот режим — возвращён прежний"}'
 		return 1
 	fi
 	if [ "$m" = hw ] && [ -f "$FW4_TPL" ] && command -v nft >/dev/null 2>&1 && ! _ow_flow_hw_active; then
 		uci -q delete firewall.@defaults[0].flow_offloading_hw
-		uci -q commit firewall
+		_fw_commit
 		note="Чип роутера не умеет аппаратное ускорение — включено программное"
 		m=sw
 	fi
@@ -19918,7 +19996,7 @@ _pc_offload_off() {
 	if [ "$hw" = 1 ]; then uci -q set firewall.@defaults[0].flow_offloading_hw='0'; ch=1; fi
 	if [ "$sw" = 1 ]; then uci -q set firewall.@defaults[0].flow_offloading='0'; ch=1; fi
 	[ -n "$ch" ] || return 0
-	uci -q commit firewall
+	_fw_commit
 	/etc/init.d/firewall reload >/dev/null 2>&1
 	logger -t zapret-manager "Родительский контроль: аппаратное ускорение потока выключено — без этого уже открытые соединения обходят блокировку"
 	return 0
@@ -19933,7 +20011,7 @@ _pc_offload_restore() {
 	if [ "$hw" = 1 ] || [ "$sw" = 1 ]; then
 		[ "$hw" = 1 ] && uci -q set firewall.@defaults[0].flow_offloading_hw='1'
 		[ "$sw" = 1 ] && uci -q set firewall.@defaults[0].flow_offloading='1'
-		uci -q commit firewall
+		_fw_commit
 		/etc/init.d/firewall reload >/dev/null 2>&1
 		logger -t zapret-manager "Родительский контроль: ускорение потока снова включено"
 		{ [ -x /etc/init.d/zapret ] || [ -x /etc/init.d/zapret2 ]; } && _ft_zapret_sync >/dev/null 2>&1
@@ -21087,7 +21165,7 @@ _tsc_setup() {
 		ch=1
 		echo "   ✓ Открыт порт UDP $p — для прямого соединения с телефоном"
 	fi
-	[ "$ch" = 1 ] && uci commit firewall
+	[ "$ch" = 1 ] && _fw_commit
 	t="$TSC_NFT.zmtmp"
 	mkdir -p "${TSC_NFT%/*}"
 	_tsc_nft_text > "$t"
@@ -21138,7 +21216,7 @@ _tsc_unsetup() {
 		case " $(uci -q get "firewall.$z.network") " in *" $TSC_NET "*) uci del_list "firewall.$z.network=$TSC_NET"; ch=1 ;; esac
 	fi
 	uci -q get "firewall.$TSC_FW_RULE" >/dev/null && { uci delete "firewall.$TSC_FW_RULE"; ch=1; }
-	[ "$ch" = 1 ] && uci commit firewall
+	[ "$ch" = 1 ] && _fw_commit
 	[ -f "$TSC_NFT" ] && { rm -f "$TSC_NFT"; ch=1; }
 	[ "$ch" = 1 ] && /etc/init.d/firewall reload >/dev/null 2>&1
 	if uci -q get "network.$TSC_NET" >/dev/null; then
@@ -30128,7 +30206,7 @@ do_mixomo_install() {
 	done
 	uci -q delete firewall.Mihomo
 	uci -q delete firewall.lan_to_Mihomo
-	uci commit firewall
+	_fw_commit
 	/etc/init.d/firewall restart >/dev/null 2>&1
 	sleep 1
 
@@ -30159,7 +30237,7 @@ do_mixomo_install() {
 	fw_fwd=$(uci add firewall forwarding)
 	uci set "firewall.${fw_fwd}.src=$(_zm_lan_zone)"
 	uci set "firewall.${fw_fwd}.dest=Mihomo"
-	uci commit firewall
+	_fw_commit
 	/etc/init.d/firewall restart >/dev/null 2>&1
 
 	echo "==> Устанавливаем MagiTrickle"
@@ -30225,7 +30303,7 @@ do_mixomo_remove() {
 	uci -q delete firewall.Mihomo
 	uci -q delete firewall.lan_to_Mihomo
 	uci commit network
-	uci commit firewall
+	_fw_commit
 	/etc/init.d/network reload >/dev/null 2>&1
 	/etc/init.d/firewall restart >/dev/null 2>&1
 	echo "   ✓ Интерфейс и правила файрвола убраны"
@@ -32667,7 +32745,7 @@ do_doh_remove() {
 	_zm_dns_scrub '^127\.0\.0\.1#50[0-9][0-9]$'
 	_dn_canary_fix norestart
 	for r in $(uci -q -X show firewall | sed -n "s/^firewall\.\([^.=]*\)\.name='[^']*[Hh]ttps[-_ ]dns[-_ ]proxy[^']*'\$/\1/p" | sort -u); do uci -q delete "firewall.$r"; done
-	uci -q commit firewall
+	_fw_commit
 	/etc/init.d/firewall reload >/dev/null 2>&1
 	_zm_cron_drop 'https-dns-proxy' "DoH"
 	_zm_rm_listed doh || rc=1
@@ -33863,12 +33941,40 @@ _stl_label() {
 	_stl_ident "$2"
 }
 
+_stl_sums() {
+	# Контрольная сумма пакета из SHA256SUMS выпуска — только первоисточник (GitHub), как в SteerUI.
+	local f="$STL_TMP/steer-SHA256SUMS" h=""
+	mkdir -p "$STL_TMP" 2>/dev/null
+	rm -f "$f"
+	_rb_fetch_pkg "https://raw.githubusercontent.com/splify2/steer/dist/SHA256SUMS" "$f" >/dev/null 2>&1 || { rm -f "$f"; return 0; }
+	h="$(awk -v n="$1" '{ f=$2; sub(/^\*/, "", f); if (f == n) { print $1; exit } }' "$f" 2>/dev/null)"
+	rm -f "$f"
+	case "$h" in *[!0-9a-f]*) h="" ;; esac
+	[ "${#h}" -eq 64 ] && printf '%s' "$h"
+	return 0
+}
+_stl_pkg_ok() {
+	# Имя и версия пакета до установки (как valid_package у SteerUI): apk adbdump --format json.
+	# Если adbdump недоступен или ответ не разобрался — не мешаем установке.
+	local j n v
+	[ "$PKG" = apk ] && command -v apk >/dev/null 2>&1 || return 0
+	j="$(apk adbdump --format json "$1" 2>/dev/null)" || return 0
+	[ -n "$j" ] || return 0
+	n="$(printf '%s' "$j" | jsonfilter -e '@.name' 2>/dev/null)"
+	v="$(printf '%s' "$j" | jsonfilter -e '@.version' 2>/dev/null)"
+	[ -n "$n" ] || return 0
+	[ "$n" = "$2" ] || { echo "   в пакете ${1##*/} другое имя: $n (ожидалось $2)" >&2; return 1; }
+	case "$v" in "$3"|"$3"-*) return 0 ;; esac
+	echo "   в пакете ${1##*/} другая версия: $v (ожидалось $3)" >&2
+	return 1
+}
 _stl_fetch() {
 	local ver="$1" file="$2" out="$3" f sum="" u urls=""
 	if f="$(_stl_rel)"; then
 		urls="$(jsonfilter -i "$f" -e "@.products.steer.versions[@.version='$ver'].assets[@.name='$file'].urls[*]" 2>/dev/null | grep -E '^https://[A-Za-z0-9._~:/%+@=-]+$')"
 		sum="$(jsonfilter -i "$f" -e "@.products.steer.versions[@.version='$ver'].assets[@.name='$file'].sha256" 2>/dev/null)"
 	fi
+	[ -n "$sum" ] || sum="$(_stl_sums "$file")"
 	for u in $urls $(echo "$STL_PKG_URLS" | sed "s/@V@/$ver/g"); do
 		case "$u" in */"$file") ;; *) u="$u/$file" ;; esac
 		_rb_fetch_pkg "$u" "$out" >&2 || continue
@@ -34197,7 +34303,8 @@ stl_engine_install() {
 		pa=""
 		for a in $(_zm_arch_alts "$arch"); do
 			f="$STL_TMP/$p-$ver-1_$a.$RAZ"
-			_stl_fetch "$ver" "$p-$ver-1_$a.$RAZ" "$f" && { pa="$a"; break; }
+			if _stl_fetch "$ver" "$p-$ver-1_$a.$RAZ" "$f" && _stl_pkg_ok "$f" "$p" "$ver"; then pa="$a"; break; fi
+			rm -f "$f"
 		done
 		[ -n "$pa" ] || { rm -f $files; echo "ОШИБКА: не скачался пакет $p $ver для $arch"; return 1; }
 		if [ "$pa" != "$arch" ]; then
@@ -34692,8 +34799,12 @@ _stl_spec() {
 _stl_check() {
 	local r c
 	if stl_running && [ -S "$STL_SOCK" ]; then
-		r="$(_stl_t 150 steer ctl check 2>/dev/null < "$1")"
+		r="$(_stl_t 150 steer ctl --socket "$STL_SOCK" check 2>/dev/null < "$1")"
 		c="$(printf '%s' "$r" | jsonfilter -e '@.code' 2>/dev/null)"
+		if [ -z "$c" ]; then
+			r="$(_stl_t 150 steer ctl check 2>/dev/null < "$1")"
+			c="$(printf '%s' "$r" | jsonfilter -e '@.code' 2>/dev/null)"
+		fi
 		case "$c" in
 			0) return 0 ;;
 			[1-9]*) printf '%s' "$r" | jsonfilter -e '@.stderr' 2>/dev/null; return 1 ;;
@@ -34819,12 +34930,16 @@ stl_apply() {
 	_stl_say "Правила Steer применены"
 }
 
-stl_reload() { stl_running || return 0; _stl_t 120 steer reload >/dev/null 2>&1; }
+stl_reload() {
+	stl_running || return 0
+	if [ -S "$STL_SOCK" ] && _stl_t 120 steer ctl --socket "$STL_SOCK" reload >/dev/null 2>&1; then return 0; fi
+	_stl_t 120 steer reload >/dev/null 2>&1
+}
 
 stl_diag_lines() {
 	local f="$STL_TMP/stl-diag.json"
 	mkdir -p "$STL_TMP"
-	_stl_t 30 steer diag > "$f" 2>/dev/null
+	_stl_ctl_json 30 diag > "$f"
 	_stl_diag_tsv "$f"
 	rm -f "$f"
 }
@@ -35371,6 +35486,8 @@ _st_warp_register() {
 #      tunnel_type=masque), в ответе — ключ сервера, адреса туннеля, точка входа.
 # Файл ключей — /etc/zm-steer/masque/creds (0600), включатель — masque/on.
 _st_masque_val() { sed -n "s/^$1=//p" "$ST_MASQUE_CRED" 2>/dev/null | head -n 1; }
+_st_masque_b64ok() { case "$1" in ''|*[!A-Za-z0-9+/=]*) return 1 ;; esac; [ "${#1}" -eq 44 ]; }
+_st_masque_v4ok() { printf '%s' "$1" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; }
 _st_masque_have() { [ -s "$ST_MASQUE_CRED" ] && [ -n "$(_st_masque_val private_key)" ] && [ -n "$(_st_masque_val public_key)" ] && [ -n "$(_st_masque_val address)" ]; }
 _st_masque_on() { [ -f "$ST_MASQUE_ON" ] && _st_masque_have; }
 _st_masque_srv() { local v; v="$(_st_masque_val server)"; [ -n "$v" ] || v="$STL_MASQUE_SRV"; printf '%s' "$v"; }
@@ -35510,6 +35627,7 @@ _st_masque_register() {
 			[ -n "$id" ] && [ -n "$tok" ] && break
 		done
 		[ -n "$id" ] && [ -n "$tok" ] || { rm -f "$reg"; continue; }
+		[ "${#id}" -le 64 ] && [ "${#tok}" -le 128 ] || { rm -f "$reg"; continue; }
 		rm -f "$reg"
 		code="$(curl -s ${via:+--interface "$via"} --connect-timeout 6 --max-time 25 -X PATCH \
 			-H 'Content-Type: application/json; charset=UTF-8' \
@@ -35547,6 +35665,10 @@ _st_masque_register() {
 	rm -f "$reg"
 	pk="$(printf '%s' "$pk" | sed 's/\r//g; /-----BEGIN PUBLIC KEY-----/d; /-----END PUBLIC KEY-----/d' | tr -d '[:space:]')"
 	[ -n "$pk" ] && [ -n "$v4" ] || { echo "   в ответе Cloudflare нет ключа сервера и адреса туннеля"; return 1; }
+	_st_masque_b64ok "$pk" || { echo "   в ответе Cloudflare ключ сервера не похож на ключ P-256 (нужно 44 символа base64): $pk"; return 1; }
+	_st_masque_v4ok "$v4" || { echo "   в ответе Cloudflare адрес туннеля не похож на IPv4: $v4"; return 1; }
+	case "$v6" in ''|*[!0-9A-Fa-f:.]*) v6="" ;; esac
+	[ "${#v6}" -le 64 ] || v6=""
 	( umask 077
 		{
 			printf 'private_key=%s\n' "$M_PRIV"
@@ -35684,7 +35806,7 @@ _st_ext_fwd() {
 		uci set "firewall.$ST_EXT_FWD=forwarding"
 		uci set "firewall.$ST_EXT_FWD.src=$lz"
 		uci set "firewall.$ST_EXT_FWD.dest=$z"
-		uci commit firewall
+		_fw_commit
 		_st_own "fw $ST_EXT_FWD"
 		/etc/init.d/firewall reload >/dev/null 2>&1
 		_rb_say "Разрешаем устройствам сети ходить в зону «$z» интерфейса $i"
@@ -35696,7 +35818,7 @@ _st_ext_fwd() {
 _st_ext_release_fwd() {
 	[ "$(uci -q get "firewall.$ST_EXT_FWD")" = forwarding ] && _st_owns "fw $ST_EXT_FWD" || return 0
 	uci -q delete "firewall.$ST_EXT_FWD"
-	uci commit firewall
+	_fw_commit
 	sed -i "\|^fw $ST_EXT_FWD\$|d" "$ST_OWNED" 2>/dev/null
 	/etc/init.d/firewall reload >/dev/null 2>&1
 	return 0
@@ -37712,7 +37834,7 @@ do_steer_warp_remove() {
 			uci -q delete "firewall.$ST_WARP_ZONE.network"
 			for wi in $z; do uci add_list "firewall.$ST_WARP_ZONE.network=$wi"; done
 		fi
-		uci commit firewall
+		_fw_commit
 		/etc/init.d/firewall reload >/dev/null 2>&1
 	fi
 	_st_wfix_set off >/dev/null 2>&1; _st_wfix_cron
@@ -38376,13 +38498,13 @@ _do_steer_remove_core() {
 	[ "$netrl" = 1 ] && { uci commit network; /etc/init.d/network reload >/dev/null 2>&1; echo "   ✓ Туннели удалены:$gone"; }
 	[ -n "$keptif" ] && _rb_warn "Туннели$keptif оставлены — они записаны в правилах ядра steer, которые ведёт $foreign"
 	_st_ext_release_fwd
-	for p in $(sed -n 's/^fw \(zmsec_[A-Za-z0-9_]*\)$/\1/p' "$ST_OWNED" 2>/dev/null); do uci -q delete "firewall.$p"; uci commit firewall; done
+	for p in $(sed -n 's/^fw \(zmsec_[A-Za-z0-9_]*\)$/\1/p' "$ST_OWNED" 2>/dev/null); do uci -q delete "firewall.$p"; _fw_commit; done
 	_st_lan_fw_drop
-	rm -f "$ST_TUN_HOOK" "$ST_DIR/tun.watch"
+	rm -f "$ST_TUN_HOOK" "$ST_DIR/tun.watch" /etc/hotplug.d/net/95-zm-steer-net
 	if [ -z "$keptif" ] && _st_owns "fw $ST_WARP_ZONE"; then
 		uci -q delete "firewall.$ST_WARP_ZONE"
 		uci -q delete "firewall.${ST_WARP_ZONE}_fwd"
-		uci commit firewall
+		_fw_commit
 		/etc/init.d/firewall reload >/dev/null 2>&1
 		echo "   ✓ Зона файрвола туннеля убрана"
 	fi
@@ -38395,7 +38517,7 @@ _do_steer_remove_core() {
 	elif [ -n "$(uci -q get "firewall.$ST_VPN_ZONE")$(uci -q get "firewall.${ST_VPN_ZONE}_fwd")" ]; then
 		uci -q delete "firewall.$ST_VPN_ZONE"
 		uci -q delete "firewall.${ST_VPN_ZONE}_fwd"
-		uci commit firewall
+		_fw_commit
 		/etc/init.d/firewall reload >/dev/null 2>&1
 		sed -i "/^fw $ST_VPN_ZONE\$/d" "$ST_OWNED" 2>/dev/null
 	fi
@@ -38469,7 +38591,7 @@ steer_status() {
 	_st_cust_split
 	_st_heal_list
 	ZM_STL_CACHE=1; STL_ST_J=""
-	stl_present && STL_ST_J="$(_stl_t 10 steer status 2>/dev/null)"
+	stl_present && STL_ST_J="$(_stl_ctl_json 10 status)"
 	local running=false phase="" blk colo="" warp_up=false installed=false ver="" run=false chans=0 dns=false pin="" newest=""
 	local host="" port="" hs="" age="" rx=0 tx=0 off=false svc="" id sel=" " skip w k r
 	_st_running && running=true
@@ -39584,7 +39706,7 @@ _st_vpn_zone() {
 			for d in $(_st_vpn_devs_all); do
 				case "$have" in *" $d "*) ;; *) uci add_list "firewall.$ST_VPN_ZONE.device=$d"; ch=1 ;; esac
 			done
-			[ "$ch" = 1 ] && { uci commit firewall; /etc/init.d/firewall reload >/dev/null 2>&1; }
+			[ "$ch" = 1 ] && { _fw_commit; /etc/init.d/firewall reload >/dev/null 2>&1; }
 			_zm_fwd_fix "${ST_VPN_ZONE}_fwd"
 			_st_fw_check $(_st_vpn_devs_all)
 			return 0
@@ -39600,7 +39722,7 @@ _st_vpn_zone() {
 		uci set "firewall.${ST_VPN_ZONE}_fwd=forwarding"
 		uci set "firewall.${ST_VPN_ZONE}_fwd.src=$(_zm_lan_zone)"
 		uci set "firewall.${ST_VPN_ZONE}_fwd.dest=$ST_VPN_ZONE"
-		uci commit firewall
+		_fw_commit
 		_st_own "fw $ST_VPN_ZONE"
 		/etc/init.d/firewall reload >/dev/null 2>&1
 		_st_fw_check $(_st_vpn_devs_all)
@@ -39609,7 +39731,7 @@ _st_vpn_zone() {
 		_st_vpn_any && return 0
 		uci -q delete "firewall.$ST_VPN_ZONE"
 		uci -q delete "firewall.${ST_VPN_ZONE}_fwd"
-		uci commit firewall
+		_fw_commit
 		/etc/init.d/firewall reload >/dev/null 2>&1
 		sed -i "/^fw $ST_VPN_ZONE\$/d" "$ST_OWNED" 2>/dev/null
 	fi
@@ -40876,15 +40998,6 @@ _st_tun_hook() {
 	if [ -z "$w" ]; then rm -f "$ST_DIR/tun.watch" "$ST_TUN_HOOK" /etc/hotplug.d/net/95-zm-steer-net; return 0; fi
 	mkdir -p "$ST_DIR" "${ST_TUN_HOOK%/*}" /etc/hotplug.d/net
 	printf '%s\n' $w > "$ST_DIR/tun.watch"
-	[ -s "$ST_TUN_HOOK" ] && grep -q 'tun_up' "$ST_TUN_HOOK" && return 0
-	cat > "$ST_TUN_HOOK" <<'ZM_TUN_HOOK_EOF'
-#!/bin/sh
-[ "$ACTION" = ifup ] || exit 0
-[ -n "$INTERFACE" ] && grep -qx "$INTERFACE" /etc/zm-steer/tun.watch 2>/dev/null || exit 0
-[ -x /opt/zapret-manager-luci/backend.sh ] || exit 0
-( sleep 5; /opt/zapret-manager-luci/backend.sh steer_action tun_up "$INTERFACE" ) >/dev/null 2>&1 &
-ZM_TUN_HOOK_EOF
-	chmod 755 "$ST_TUN_HOOK"
 	# Устройство выхода появилось/исчезло (net add|remove|move) — проверить живые правила fw4.
 	cat > /etc/hotplug.d/net/95-zm-steer-net <<'ZM_NET_HOOK_EOF'
 #!/bin/sh
@@ -40895,6 +41008,15 @@ grep -qx "$DEVICE" /etc/zm-steer/tun.watch 2>/dev/null || exit 0
 ( sleep 3; /opt/zapret-manager-luci/backend.sh steer_action fw_check "$DEVICE" ) >/dev/null 2>&1 &
 ZM_NET_HOOK_EOF
 	chmod 755 /etc/hotplug.d/net/95-zm-steer-net
+	[ -s "$ST_TUN_HOOK" ] && grep -q 'tun_up' "$ST_TUN_HOOK" && return 0
+	cat > "$ST_TUN_HOOK" <<'ZM_TUN_HOOK_EOF'
+#!/bin/sh
+[ "$ACTION" = ifup ] || exit 0
+[ -n "$INTERFACE" ] && grep -qx "$INTERFACE" /etc/zm-steer/tun.watch 2>/dev/null || exit 0
+[ -x /opt/zapret-manager-luci/backend.sh ] || exit 0
+( sleep 5; /opt/zapret-manager-luci/backend.sh steer_action tun_up "$INTERFACE" ) >/dev/null 2>&1 &
+ZM_TUN_HOOK_EOF
+	chmod 755 "$ST_TUN_HOOK"
 }
 
 do_steer_tunup() {
@@ -41504,7 +41626,7 @@ _st_lan_fw() {
 		sed -i "\\|^fw $r\$|d" "$ST_OWNED" 2>/dev/null
 		ch=1
 	done
-	[ "$ch" = 1 ] && { uci commit firewall; /etc/init.d/firewall reload >/dev/null 2>&1; }
+	[ "$ch" = 1 ] && { _fw_commit; /etc/init.d/firewall reload >/dev/null 2>&1; }
 	return 0
 }
 
@@ -42803,7 +42925,7 @@ do_awg_create() {
 		uci set "firewall.zmawg_${name}_fwd=forwarding"
 		uci set "firewall.zmawg_${name}_fwd.src=$(_zm_lan_zone)"
 		uci set "firewall.zmawg_${name}_fwd.dest=$zone"
-		uci commit firewall
+		_fw_commit
 		/etc/init.d/firewall reload >/dev/null 2>&1
 	fi
 	[ "$route" = 1 ] && echo "!! Весь трафик роутера пойдёт через $name. Упадёт туннель — пропадёт интернет"
@@ -43004,7 +43126,7 @@ _awg_delete() {
 			case " $(uci -q get "firewall.$z.network") " in *" $i "*) uci -q del_list "firewall.$z.network=$i" ;; esac
 		done
 	fi
-	uci commit firewall
+	_fw_commit
 	/etc/init.d/firewall reload >/dev/null 2>&1
 	ubus call network reload >/dev/null 2>&1
 	sed -i "/^$i\$/d" "$AWG_DIR/owned" 2>/dev/null
