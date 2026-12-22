@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.136
+# Version: 5.137
 ZM_VERSION_EOF
 set -e
 
@@ -35485,8 +35485,23 @@ _st_warp_register() {
 #   2) PATCH /v0a4471/reg/{id} — привязываем ключ P-256 (key_type=secp256r1,
 #      tunnel_type=masque), в ответе — ключ сервера, адреса туннеля, точка входа.
 # Файл ключей — /etc/zm-steer/masque/creds (0600), включатель — masque/on.
+# santa-atmo.ru и relay для MASQUE не годятся: santa отдаёт только WireGuard-ключи (curve25519),
+# без token и без P-256 — а здесь нужен именно POST /reg → PATCH /reg/{id} (key_type=secp256r1, tunnel_type=masque).
+# Версии API и CF-Client-Version должны совпадать (см. _st_masque_api_list).
 _st_masque_val() { sed -n "s/^$1=//p" "$ST_MASQUE_CRED" 2>/dev/null | head -n 1; }
-_st_masque_b64ok() { case "$1" in ''|*[!A-Za-z0-9+/=]*) return 1 ;; esac; [ "${#1}" -eq 44 ]; }
+_st_masque_base() {
+	# В списке API — только версия (v0a4471), а регистрация живёт по пути /<версия>/reg:
+	# POST — сама регистрация, PATCH — /<версия>/reg/{id}. Без /reg — 404 Not Found.
+	# Старое значение api в creds могло быть с /reg — срезаем, чтобы не получить /reg/reg.
+	local v="${1%/reg}"
+	printf 'https://api.cloudflareclient.com/%s/reg' "$v"
+}
+_st_masque_b64ok() {
+	# Ключ сервера P-256 в base64: 44 — сжатая точка (33 Б), 88 — точка 04||X||Y (65 Б),
+	# 124 — SubjectPublicKeyInfo DER (91 Б, так отвечает Cloudflare на PATCH /reg/{id} с key_type=secp256r1).
+	case "$1" in ''|*[!A-Za-z0-9+/=]*) return 1 ;; esac
+	case "${#1}" in 44|88|124) return 0 ;; *) return 1 ;; esac
+}
 _st_masque_v4ok() { printf '%s' "$1" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; }
 _st_masque_have() { [ -s "$ST_MASQUE_CRED" ] && [ -n "$(_st_masque_val private_key)" ] && [ -n "$(_st_masque_val public_key)" ] && [ -n "$(_st_masque_val address)" ]; }
 _st_masque_on() { [ -f "$ST_MASQUE_ON" ] && _st_masque_have; }
@@ -35594,7 +35609,7 @@ _st_masque_via() {
 	return 1
 }
 _st_masque_register() {
-	local reg="$ST_MASQUE_DIR/reg.$$.json" code id tok wg ser tos pk v4 v6 ep epp eph via pair api cfv ok="" tool pre
+	local reg="$ST_MASQUE_DIR/reg.$$.json" code id tok wg ser tos pk v4 v6 ep epp eph via pair api cfv ok="" tool pre msg base
 	tool="$(command -v openssl 2>/dev/null)"
 	mkdir -p "$ST_MASQUE_DIR"
 	_st_masque_keygen || return 1
@@ -35608,17 +35623,19 @@ _st_masque_register() {
 		api="${pair%%|*}"; cfv="${pair#*|}"
 		[ -n "$api" ] || continue
 		[ -n "$cfv" ] || cfv="$STL_MASQUE_CFV"
+		api="${api%/reg}"; base="$(_st_masque_base "$api")"
 		rm -f "$reg"
 		code="$(curl -s ${via:+--interface "$via"} --connect-timeout 6 --max-time 25 -X POST \
 			-H 'Content-Type: application/json; charset=UTF-8' \
 			-H 'User-Agent: WARP for Android' -H "CF-Client-Version: $cfv" \
 			-H 'Accept-Encoding: identity' \
 			-d "{\"key\":\"$wg\",\"key_type\":\"curve25519\",\"tunnel_type\":\"wireguard\",\"fcm_token\":\"\",\"install_id\":\"\",\"locale\":\"en_US\",\"model\":\"PC\",\"os_version\":\"\",\"serial_number\":\"$ser\",\"tos\":\"$tos\"}" \
-			-o "$reg" -w '%{http_code}' "https://api.cloudflareclient.com/$api" 2>/dev/null)"
+			-o "$reg" -w '%{http_code}' "$base" 2>/dev/null)"
 		case "$code" in
 			200|201) ;;
 			429) echo "   Cloudflare: слишком много запросов (HTTP 429) — попробуйте позже"; rm -f "$reg"; return 1 ;;
-			*) rm -f "$reg"; continue ;;
+			'') echo "   $api: нет связи (curl не получил ответа)"; rm -f "$reg"; continue ;;
+			*) msg="$(jsonfilter -i "$reg" -e '@.errors[0].message' 2>/dev/null)"; echo "   $api: HTTP $code${msg:+ — $msg}"; rm -f "$reg"; continue ;;
 		esac
 		id=""; tok=""
 		for pre in '@.result' '@'; do
@@ -35634,22 +35651,22 @@ _st_masque_register() {
 			-H 'User-Agent: WARP for Android' -H "CF-Client-Version: $cfv" \
 			-H 'Accept-Encoding: identity' -H "Authorization: Bearer $tok" \
 			-d "{\"key\":\"$M_PUB\",\"key_type\":\"secp256r1\",\"tunnel_type\":\"masque\"}" \
-			-o "$reg" -w '%{http_code}' "https://api.cloudflareclient.com/$api/$id" 2>/dev/null)"
+			-o "$reg" -w '%{http_code}' "$base/$id" 2>/dev/null)"
 		case "$code" in
 			200|201) ok=1 ;;
-			*) rm -f "$reg"; continue ;;
+			*) msg="$(jsonfilter -i "$reg" -e '@.errors[0].message' 2>/dev/null)"; echo "   PATCH $api/$id: HTTP ${code:-000}${msg:+ — $msg}"; rm -f "$reg"; continue ;;
 		esac
 		# Как warp-keys.sh: без warp_enabled туннель не пускает трафик.
 		curl -s ${via:+--interface "$via"} --connect-timeout 6 --max-time 15 -X PATCH \
 			-H 'Content-Type: application/json' -H 'User-Agent: WARP for Android' -H "CF-Client-Version: $cfv" \
 			-H 'Accept-Encoding: identity' -H "Authorization: Bearer $tok" \
-			-d '{"warp_enabled":true}' -o /dev/null "https://api.cloudflareclient.com/$api/$id" 2>/dev/null
-		STL_MASQUE_API="https://api.cloudflareclient.com/$api/reg"
+			-d '{"warp_enabled":true}' -o /dev/null "$base/$id" 2>/dev/null
+		STL_MASQUE_API="$base"
 		STL_MASQUE_CFV="$cfv"
 		STL_MASQUE_PATH="$api"
 		break
 	done
-	[ -n "$ok" ] || { echo "   Cloudflare не выдал ключи ни через одну версию API — проверьте интернет"; rm -f "$reg"; return 1; }
+	[ -n "$ok" ] || { echo "   Cloudflare не выдал ключи ни через одну версию API — смотрите ответы выше"; rm -f "$reg"; return 1; }
 	pk=""; v4=""; v6=""
 	for pre in '@.result' '@'; do
 		pk="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].public_key" 2>/dev/null)"
@@ -35665,7 +35682,7 @@ _st_masque_register() {
 	rm -f "$reg"
 	pk="$(printf '%s' "$pk" | sed 's/\r//g; /-----BEGIN PUBLIC KEY-----/d; /-----END PUBLIC KEY-----/d' | tr -d '[:space:]')"
 	[ -n "$pk" ] && [ -n "$v4" ] || { echo "   в ответе Cloudflare нет ключа сервера и адреса туннеля"; return 1; }
-	_st_masque_b64ok "$pk" || { echo "   в ответе Cloudflare ключ сервера не похож на ключ P-256 (нужно 44 символа base64): $pk"; return 1; }
+	_st_masque_b64ok "$pk" || { echo "   в ответе Cloudflare ключ сервера не похож на ключ P-256 (ждём base64 SPKI 124 символа, точку 44/88 или PEM): $pk"; return 1; }
 	_st_masque_v4ok "$v4" || { echo "   в ответе Cloudflare адрес туннеля не похож на IPv4: $v4"; return 1; }
 	case "$v6" in ''|*[!0-9A-Fa-f:.]*) v6="" ;; esac
 	[ "${#v6}" -le 64 ] || v6=""
