@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.139
+# Version: 5.140
 ZM_VERSION_EOF
 set -e
 
@@ -1487,6 +1487,7 @@ stl_masque_action() { _zmL steer1 && stl_masque_action "$@"; }
 _stl_hist_json() { _zmL steer1 && _stl_hist_json "$@"; }
 _stl_hist_restore() { _zmL steer1 && _stl_hist_restore "$@"; }
 _st_masque_on() { _zmL steer1 && _st_masque_on "$@"; }
+_st_masque_zone() { _zmL steer1 && _st_masque_zone "$@"; }
 _st_sub_auto_set() { _zmL steer2 && _st_sub_auto_set "$@"; }
 do_steer_engine() { _zmL steer2 && do_steer_engine "$@"; }
 do_steer_engine_ver() { _zmL steer2 && do_steer_engine_ver "$@"; }
@@ -6761,6 +6762,12 @@ STL_MASQUE_PORT=443
 ST_MASQUE_DIR="$ST_DIR/masque"
 ST_MASQUE_CRED="$ST_MASQUE_DIR/creds"
 ST_MASQUE_ON="$ST_MASQUE_DIR/on"
+# Устройство туннеля MASQUE создаёт ядро steer, а не netifd: имя = имя выхода (zm_masque).
+# В firewall его добавляем списком device в свою зону (как туннели VPN), с masq=1: у вида masque
+# нет умения self-nat (см. caps), без маскарадинга ответы из туннеля не вернутся — ядро steer
+# так и пишет в проверке: «zm_masque вне зоны фаервола — фаервол отбросит ответы».
+ST_MASQUE_DEV="$STL_MASQUE_OUT"
+ST_MASQUE_ZONE="$STL_MASQUE_OUT"
 ST_SEC=""
 
 _st_onfail() { [ "$(cat /etc/zm-steer/onfail 2>/dev/null)" = drop ] && echo drop || echo direct; }
@@ -8741,6 +8748,7 @@ _st_sec_live() {
 }
 _st_secs_work() { local s; for s in $(_st_secs); do _st_sec_live "$s" && _st_sec_work "$s" && return 0; done; return 1; }
 _st_secs_vpn() { local s; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = vpn ] && _st_sec_live "$s" && _st_sec_work "$s" && echo "$s"; done; }
+_st_secs_masque() { local s; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = masque ] && _st_sec_live "$s" && _st_sec_work "$s" && echo "$s"; done; }
 _st_secs_warp() { local s; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = warp ] && _st_sec_work "$s" && return 0; done; return 1; }
 _st_secs_url() { local s; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = vpn ] && [ -s "$ST_SEC_DIR/$s/sub.url" ] && echo "$s"; done; }
 _st_vpn_devs_all() { local s; _st_sec_with main eval 'echo $STL_VPN_DEVS'; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = vpn ] && _st_sec_with "$s" eval 'echo $STL_VPN_DEVS'; done; }
@@ -35553,6 +35561,48 @@ _st_masque_status_json() {
 	printf '{"on":%s,"have":%s,"server":"%s","port":%s,"address":"%s"}' "$on" "$have" "$(esc "$(_st_masque_srv)")" "$(_st_masque_port)" "$(esc "$(_st_masque_val address)")"
 }
 
+_st_masque_zone() {
+	# Зона firewall для устройства MASQUE: как у WARP (masq=1, mtu_fix=1, вперёд из LAN),
+	# но членство — списком device: туннель поднимает ядро steer, в netifd его нет.
+	local z="$ST_MASQUE_ZONE" d ch=0 have
+	if [ "$1" = on ]; then
+		if [ "$(uci -q get "firewall.$z")" = zone ]; then
+			have=" $(uci -q get "firewall.$z.device") "
+			for d in $ST_MASQUE_DEV; do
+				case "$have" in *" $d "*) ;; *) uci add_list "firewall.$z.device=$d"; ch=1 ;; esac
+			done
+			[ "$(uci -q get "firewall.$z.masq")" = 1 ] || { uci set "firewall.$z.masq=1"; ch=1; }
+			[ "$ch" = 1 ] && { _fw_commit; _zm_fw_reload >/dev/null 2>&1; }
+			_zm_fwd_fix "${z}_fwd"
+			_st_fw_check "$ST_MASQUE_DEV"
+			return 0
+		fi
+		uci set "firewall.$z=zone"
+		uci set "firewall.$z.name=$z"
+		uci add_list "firewall.$z.device=$ST_MASQUE_DEV"
+		uci set "firewall.$z.input=REJECT"
+		uci set "firewall.$z.output=ACCEPT"
+		uci set "firewall.$z.forward=REJECT"
+		uci set "firewall.$z.masq=1"
+		uci set "firewall.$z.mtu_fix=1"
+		uci set "firewall.${z}_fwd=forwarding"
+		uci set "firewall.${z}_fwd.src=$(_zm_lan_zone)"
+		uci set "firewall.${z}_fwd.dest=$z"
+		_fw_commit
+		_st_own "fw $z"
+		_zm_fw_reload >/dev/null 2>&1
+		_st_fw_check "$ST_MASQUE_DEV"
+	else
+		_st_owns "fw $z" || return 0
+		[ "$(uci -q get "firewall.$z")" = zone ] || return 0
+		uci -q delete "firewall.$z"
+		uci -q delete "firewall.${z}_fwd"
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
+		sed -i "/^fw $z\$/d" "$ST_OWNED" 2>/dev/null
+	fi
+}
+
 _st_masque_b64f() {
 	# base64 из файла: busybox/coreutils, а если их нет — сам openssl.
 	local f="$1" t="$2" s=""
@@ -35683,7 +35733,7 @@ _st_mq_http() {
 _st_masque_pk_clean() {
 	# Ключ сервера P-256: Cloudflare отдаёт PEM с переносами, usque — PEM/base64.
 	# Убираем заголовки PEM, реальные и экранированные переводы строк, пробелы.
-	# ВАЖНО: не `tr -d ' \t\r\n'` — на старом busybox это не класс, а набор
+	# ВАЖНО: не `tr -d '[:space:]'` — на старом busybox это не класс, а набор
 	# символов `[:space]`, и из ключа выпадают буквы s,p,a,c,e (ключ 124 -> 119).
 	printf '%s' "$1" | sed 's/\\r//g; s/\\n//g; /-----BEGIN PUBLIC KEY-----/d; /-----END PUBLIC KEY-----/d' | tr -d ' \t\r\n'
 }
@@ -35849,6 +35899,7 @@ do_steer_masque_register() {
 do_steer_masque_remove() {
 	_st_phase rules
 	rm -f "$ST_MASQUE_CRED" "$ST_MASQUE_ON"
+	_st_masque_zone off
 	if [ "$(cat "$ST_EXIT" 2>/dev/null)" = masque ]; then
 		if [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn > "$ST_EXIT"
 		elif _st_warp_on; then echo warp > "$ST_EXIT"
@@ -37521,7 +37572,7 @@ _st_apply0() {
 		vpn) _st_vpn_zone on ;;
 		iface) [ -n "$mw" ] && ! _zm_tun_up "$(_st_main_iface)" && _rb_warn "Туннель $(_st_main_iface) сейчас не подключён — пока он не поднимется, сервисы $([ "$(_st_onfail)" = drop ] && echo "остановлены" || echo "идут напрямую")" ;;
 		warp) [ -z "$mw" ] && ! _st_secs_warp || [ "$1" = tunnel_ready ] || _st_warp_resume || _st_warp_up || return 1 ;;
-		masque) _st_masque_on || { _rb_warn "Ключей MASQUE нет — подключите WARP или подписку VPN"; return 1; } ;;
+		masque) _st_masque_on || { _rb_warn "Ключей MASQUE нет — подключите WARP или подписку VPN"; return 1; }; _st_masque_zone on ;;
 		*)
 			if ! _st_secs_work; then
 				_st_spec_clear
@@ -37533,6 +37584,8 @@ _st_apply0() {
 	esac
 	if { [ "$ex" = vpn ] || [ "$ex" = iface ]; } && _st_warp_used && [ "$1" != tunnel_ready ]; then _st_warp_resume || _st_warp_up || return 1; fi
 	[ -n "$(_st_secs_vpn)" ] && _st_vpn_zone on
+	[ -n "$(_st_secs_masque)" ] && _st_masque_zone on
+	[ "$ex" = masque ] || [ -n "$(_st_secs_masque)" ] || _st_masque_zone off
 	_st_secs_fw
 	local what dn
 	what="$(_rb_svc_names "$sel")"
@@ -38660,6 +38713,13 @@ _do_steer_remove_core() {
 		_fw_commit
 		_zm_fw_reload >/dev/null 2>&1
 		sed -i "/^fw $ST_VPN_ZONE\$/d" "$ST_OWNED" 2>/dev/null
+	fi
+	if [ -n "$(uci -q get "firewall.$ST_MASQUE_ZONE")$(uci -q get "firewall.${ST_MASQUE_ZONE}_fwd")" ]; then
+		uci -q delete "firewall.$ST_MASQUE_ZONE"
+		uci -q delete "firewall.${ST_MASQUE_ZONE}_fwd"
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
+		sed -i "/^fw $ST_MASQUE_ZONE\$/d" "$ST_OWNED" 2>/dev/null
 	fi
 	for p in $(sed -n 's/^pkg \(steer[a-z0-9-]*\)$/\1/p' "$ST_OWNED" 2>/dev/null); do pkgs="$pkgs $p"; done
 	if [ -z "$foreign" ] && [ -z "$alien" ]; then
@@ -41716,6 +41776,7 @@ _st_out_zones() {
 	lz="$(_zm_lan_zone)"; wz="$(_zm_wan_zone)"
 	[ "$(uci -q get "firewall.$ST_WARP_ZONE")" = zone ] && echo "$ST_WARP_ZONE"
 	[ "$(uci -q get "firewall.$ST_VPN_ZONE")" = zone ] && echo "$ST_VPN_ZONE"
+	[ "$(uci -q get "firewall.$ST_MASQUE_ZONE")" = zone ] && echo "$ST_MASQUE_ZONE"
 	{ _st_tun_ifaces; _st_warp_ext && echo "$ST_WIF1"; } 2>/dev/null | while read -r i; do
 		[ -n "$i" ] || continue
 		z="$(_zm_zone_of_tun "$i")"
