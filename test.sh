@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.138
+# Version: 5.139
 ZM_VERSION_EOF
 set -e
 
@@ -4313,7 +4313,7 @@ _zs2_sync() {
 }
 _zs2_opt_check() {
 	local t="$1" bad
-	[ -n "$(printf '%s' "$t" | tr -d '[:space:]')" ] || { echo "стратегия пустая"; return 1; }
+	[ -n "$(printf '%s' "$t" | tr -d ' \t\r\n')" ] || { echo "стратегия пустая"; return 1; }
 	[ "$(printf '%s' "$t" | wc -c)" -le 32768 ] || { echo "стратегия слишком большая — не больше 32 КБ"; return 1; }
 	case "$t" in *"'"*) echo "одинарные кавычки ' в стратегии нельзя — они ломают запуск Zapret"; return 1 ;; esac
 	case "$t" in *'"'*|*'`'*|*'$'*|*'\'*) echo 'символы " ` $ \ в стратегии нельзя'; return 1 ;; esac
@@ -5662,7 +5662,7 @@ _mt_installed_ver() {
 	fi
 	printf '%s' "$v" | sed -E 's/-r?1$//; s/-r?([0-9]+)$/-rev\1/'
 }
-_tgws_latest() { curl -fsSL --connect-timeout 4 --max-time 6 "$TGWS_VERSION_URL" 2>/dev/null | tr -d '[:space:]' | grep -E '^[vV]?[0-9]+(\.[0-9]+)+$'; }
+_tgws_latest() { curl -fsSL --connect-timeout 4 --max-time 6 "$TGWS_VERSION_URL" 2>/dev/null | tr -d ' \t\r\n' | grep -E '^[vV]?[0-9]+(\.[0-9]+)+$'; }
 
 mixomo_status() {
 	local mihomo="not_installed" mihomo_running="false" mihomo_ver="" mihomo_latest=""
@@ -25370,7 +25370,7 @@ _zs2_stage() {
 					echo "$v" > "$D/src" ;;
 				main)
 					out="$(sed -n "/^[[:space:]]*option NFQWS_OPT '\$/,/^[[:space:]]*'\$/p" "$CONF" | sed '1d;$d' | grep -viE '^[[:space:]]*#[[:space:]]*nochange[[:space:]]*$')"
-					[ -n "$(printf '%s\n' "$out" | grep -v '^[[:space:]]*#' | tr -d '[:space:]')" ] || { echo "основная стратегия пустая — скопировать нечего"; return 1; }
+					[ -n "$(printf '%s\n' "$out" | grep -v '^[[:space:]]*#' | tr -d ' \t\r\n')" ] || { echo "основная стратегия пустая — скопировать нечего"; return 1; }
 					printf '%s\n' "$out" | tr -d '\r' > "$D/base"
 					_zs2_kset "$D" kind main; _zs2_reset "$D"; _zs2_xreset "$D"
 					echo "копия основной" > "$D/src" ;;
@@ -29442,10 +29442,10 @@ _ver_item() {
 
 _ver_item_z2() {
 	local cur lat
-	cur="$(printf '%s' "$2" | tr -d '[:space:]')"
-	lat="$(printf '%s' "$3" | tr -d '[:space:]')"
+	cur="$(printf '%s' "$2" | tr -d ' \t\r\n')"
+	lat="$(printf '%s' "$3" | tr -d ' \t\r\n')"
 	[ -n "$cur" ] || return 0
-	[ -n "$lat" ] || lat="$(printf '%s' "$(_ver_old "$1")" | tr -d '[:space:]')"
+	[ -n "$lat" ] || lat="$(printf '%s' "$(_ver_old "$1")" | tr -d ' \t\r\n')"
 	if [ -z "$lat" ] || ! _z2_newer "$cur" "$lat"; then lat="$cur"; fi
 	printf '{"name":"%s","installed":"%s","latest":"%s"}' "$(esc "$1")" "$(esc "$cur")" "$(esc "$lat")"
 }
@@ -35680,6 +35680,13 @@ _st_mq_http() {
 	return 1
 }
 
+_st_masque_pk_clean() {
+	# Ключ сервера P-256: Cloudflare отдаёт PEM с переносами, usque — PEM/base64.
+	# Убираем заголовки PEM, реальные и экранированные переводы строк, пробелы.
+	# ВАЖНО: не `tr -d ' \t\r\n'` — на старом busybox это не класс, а набор
+	# символов `[:space]`, и из ключа выпадают буквы s,p,a,c,e (ключ 124 -> 119).
+	printf '%s' "$1" | sed 's/\\r//g; s/\\n//g; /-----BEGIN PUBLIC KEY-----/d; /-----END PUBLIC KEY-----/d' | tr -d ' \t\r\n'
+}
 _st_masque_from_usque() {
 	local f="$1" pk pubpem id v4 v6 ep dev
 	[ -s "$f" ] || return 1
@@ -35687,7 +35694,7 @@ _st_masque_from_usque() {
 	pk="$(jsonfilter -i "$f" -e '@.endpoint_pub_key' 2>/dev/null)"
 	v4="$(jsonfilter -i "$f" -e '@.ipv4' 2>/dev/null)"; v6="$(jsonfilter -i "$f" -e '@.ipv6' 2>/dev/null)"
 	ep="$(jsonfilter -i "$f" -e '@.endpoint_v4' 2>/dev/null)"; id="$(jsonfilter -i "$f" -e '@.id' 2>/dev/null)"
-	pk="$(printf '%s' "$pk" | sed 's/\\n//g; /-----BEGIN PUBLIC KEY-----/d; /-----END PUBLIC KEY-----/d' | tr -d '[:space:]')"
+	pk="$(_st_masque_pk_clean "$pk")"
 	v4="${v4%/*}"
 	[ -n "$M_PRIV" ] && [ -n "$pk" ] && [ -n "$v4" ] || { echo "   конфиг usque неполный: нужны private_key, endpoint_pub_key, ipv4"; return 1; }
 	_st_masque_b64ok "$pk" || { echo "   endpoint_pub_key в конфиге usque не похож на ключ P-256"; return 1; }
@@ -35796,7 +35803,7 @@ _st_masque_register() {
 		if [ -n "$pk" ] && [ -n "$v4" ]; then break; fi
 	done
 	rm -f "$reg"
-	pk="$(printf '%s' "$pk" | sed 's/\r//g; /-----BEGIN PUBLIC KEY-----/d; /-----END PUBLIC KEY-----/d' | tr -d '[:space:]')"
+	pk="$(_st_masque_pk_clean "$pk")"
 	[ -n "$pk" ] && [ -n "$v4" ] || { echo "   в ответе Cloudflare нет ключа сервера и адреса туннеля"; return 1; }
 	_st_masque_b64ok "$pk" || { echo "   в ответе Cloudflare ключ сервера не похож на ключ P-256 (ждём base64 SPKI 124 символа, точку 44/88 или PEM): $pk"; return 1; }
 	_st_masque_v4ok "$v4" || { echo "   в ответе Cloudflare адрес туннеля не похож на IPv4: $v4"; return 1; }
