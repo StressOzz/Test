@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.130
+# Version: 5.133
 ZM_VERSION_EOF
 set -e
 
@@ -1045,7 +1045,7 @@ monitor_snapshot() {
 	if [ -n "$4" ]; then printf ',"zram":[%s,%s,%s,%s]' "$1" "$2" "$3" "$4"; else printf ',"zram":null'; fi
 	printf ',"fan":%s' "${fan:-null}"
 	printf ',"freq":%s,"leases":%s,"temps":[%s],"htop":{"inst":%s,"ttyd":%s,"open":%s},%s}\n' \
-		"$((t / 1000))" "$(grep -c . /tmp/dhcp.leases 2>/dev/null)" "$(_mon_temps)" \
+		"$((t / 1000))" "$(grep -c . /tmp/dhcp.leases 2>/dev/null | grep . || echo 0)" "$(_mon_temps)" \
 		"$([ -x /usr/bin/htop ] && echo true || echo false)" "$([ -x /usr/bin/ttyd ] && echo true || echo false)" \
 		"$([ -s "$JOBS_DIR/htop.pid" ] && kill -0 "$(cat "$JOBS_DIR/htop.pid" 2>/dev/null)" 2>/dev/null && echo true || echo false)" "$(_mon_static)"
 }
@@ -1460,6 +1460,8 @@ _st_node_failover() { _zmL steer2 && _st_node_failover "$@"; }
 _st_vpn_watch() { _zmL steer2 && _st_vpn_watch "$@"; }
 do_steer_sub_remove() { _zmL steer2 && do_steer_sub_remove "$@"; }
 steer_sub_action() { _zmL steer2 && steer_sub_action "$@"; }
+stl_masque_action() { _zmL steer1 && stl_masque_action "$@"; }
+_st_masque_on() { _zmL steer1 && _st_masque_on "$@"; }
 _st_sub_auto_set() { _zmL steer2 && _st_sub_auto_set "$@"; }
 do_steer_engine() { _zmL steer2 && do_steer_engine "$@"; }
 do_steer_engine_ver() { _zmL steer2 && do_steer_engine_ver "$@"; }
@@ -1660,6 +1662,10 @@ _zm_arch_accept() {
 ZM_NL='
 '
 _zm_re() { case "$1" in *"$ZM_NL"*) return 1 ;; esac; printf '%s\n' "$1" | grep -qE -- "$2"; }
+
+# Текст из буфера, Блокнота или Telegram: снимаем BOM и \r.
+# Иначе проверки вида «есть секция [Interface]?» не срабатывают — BOM ломает начало строки.
+_zm_paste_norm() { printf '%s' "$1" | tr -d '\r' | sed "1s/^$(printf '\357\273\277')//"; }
 
 ZM_TMO=""
 _zm_tmo_ok() {
@@ -5901,6 +5907,8 @@ health() {
 					_st_vpn_dev >/dev/null && { _st_vpn_live; [ $? -ne 1 ] && sr=1; }
 				elif [ "$(_st_exit)" = iface ]; then
 					_zm_tun_up "$(_st_main_iface)" && sr=1
+				elif [ "$(_st_exit)" = masque ]; then
+					stl_state masque >/dev/null 2>&1 && sr=1
 				else
 					for w in $(awk '{print $1}' /etc/zm-steer/warp.up 2>/dev/null) zmwarp; do
 						[ -d "/sys/class/net/$w" ] && { sr=1; break; }
@@ -6715,6 +6723,16 @@ STL_WARP_OUT="zm_warp"
 STL_VPN_OUT="zm_vpn"
 STL_VPN_DEV="zm_vpn"
 STL_VPN_PFX="zmv"
+# MASQUE: WARP через HTTP/3 (CONNECT-IP). Выход kind: tunnel, protocol: masque
+# плагина proxy — без подписки и узлов: ключи P-256 и адреса туннеля лежат в выходе.
+STL_MASQUE_OUT="zm_masque"
+STL_MASQUE_API="https://api.cloudflareclient.com/v0a4471/reg"
+STL_MASQUE_CFV="a-6.35-4471"
+STL_MASQUE_SRV="162.159.198.1"
+STL_MASQUE_PORT=443
+ST_MASQUE_DIR="$ST_DIR/masque"
+ST_MASQUE_CRED="$ST_MASQUE_DIR/creds"
+ST_MASQUE_ON="$ST_MASQUE_DIR/on"
 ST_SEC=""
 
 _st_onfail() { [ "$(cat /etc/zm-steer/onfail 2>/dev/null)" = drop ] && echo drop || echo direct; }
@@ -6735,7 +6753,7 @@ _stl_tq() {
 }
 _st_cttl() { local v; v="$(cat /etc/zm-steer/dns.ttlmin 2>/dev/null)"; case "$v" in 300|900|3600) echo "$v" ;; *) echo 0 ;; esac; }
 _stl_t() { _zm_tmo "$@"; }
-_stl_out() { case "$1" in vpn) echo "$STL_VPN_OUT" ;; iface) echo "zm_if${ST_SEC#s}" ;; *) echo "$STL_WARP_OUT" ;; esac; }
+_stl_out() { case "$1" in vpn) echo "$STL_VPN_OUT" ;; masque) echo "$STL_MASQUE_OUT" ;; iface) echo "zm_if${ST_SEC#s}" ;; *) echo "$STL_WARP_OUT" ;; esac; }
 _stl_ver_norm() {
 	printf '%s' "$1" | awk '{
 		v = $0
@@ -7109,7 +7127,7 @@ stl_explain() {
 		STL_X_OUT="$(printf '%s' "$line" | sed -n 's/.*-> output "\([^"]*\)".*/\1/p')"
 		STL_X_SET="$(printf '%s' "$line" | sed -n 's/.*"\([^"]*\)" -> output ".*/\1/p')"
 		STL_X_DEV="$(printf '%s' "$line" | sed -n 's/.*-> dev \([^ ]*\).*/\1/p')"
-		case "$STL_X_OUT" in "$STL_WARP_OUT") STL_X_VERDICT=warp ;; zm_vpn|zm_vpn[2-9]|zmv_*|zmv[2-9]_*) STL_X_VERDICT=vpn ;; zm_if|zm_if[2-9]) STL_X_VERDICT=iface ;; "$ST_DIRECT_OUT") STL_X_VERDICT=direct ;;
+		case "$STL_X_OUT" in "$STL_WARP_OUT") STL_X_VERDICT=warp ;; "$STL_MASQUE_OUT") STL_X_VERDICT=masque ;; zm_vpn|zm_vpn[2-9]|zmv_*|zmv[2-9]_*) STL_X_VERDICT=vpn ;; zm_if|zm_if[2-9]) STL_X_VERDICT=iface ;; "$ST_DIRECT_OUT") STL_X_VERDICT=direct ;;
 			zm_fo[0-9]*) case "$STL_X_DEV" in zmwarp*) STL_X_VERDICT=warp ;; zm_vpn*|zmv*) STL_X_VERDICT=vpn ;; '') STL_X_VERDICT=other ;; *) STL_X_VERDICT=iface ;; esac ;;
 			*) STL_X_VERDICT=other ;; esac
 		[ -z "$STL_X_DEV" ] && printf '%s' "$line" | grep -q -- '-> direct' && STL_X_VERDICT=direct
@@ -8172,12 +8190,14 @@ _st_exit() {
 		case "$(_st_sec_kind "$ST_SEC")" in
 			vpn) if [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn; else echo none; fi ;;
 			iface) if _st_sec_live "$ST_SEC"; then echo iface; else echo none; fi ;;
+			masque) if _st_sec_live "$ST_SEC"; then echo masque; else echo none; fi ;;
 			*) if _st_warp_on; then echo warp; else echo none; fi ;;
 		esac
 		return
 	fi
 	e="$(cat "$ST_EXIT" 2>/dev/null)"
 	if [ "$e" = iface ] && _st_tun_live "$(_st_main_iface)"; then echo iface; return; fi
+	if [ "$e" = masque ] && _st_masque_on; then echo masque; return; fi
 	if [ "$e" = vpn ] && [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn; return; fi
 	if _st_warp_on; then echo warp; return; fi
 	if [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn; return; fi
@@ -8476,7 +8496,7 @@ _st_sec_with() {
 	return $_sw_rc
 }
 _st_secs() { local s; for s in $(_st_list); do [ "$s" = main ] || echo "$s"; done; }
-_st_sec_kind() { local k=""; [ -f "$ST_SEC_DIR/$1/kind" ] && read -r k < "$ST_SEC_DIR/$1/kind"; case "$k" in vpn|iface) echo "$k" ;; *) echo warp ;; esac; }
+_st_sec_kind() { local k=""; [ -f "$ST_SEC_DIR/$1/kind" ] && read -r k < "$ST_SEC_DIR/$1/kind"; case "$k" in vpn|iface|masque) echo "$k" ;; *) echo warp ;; esac; }
 _st_sec_iface() { local k=""; [ -f "$ST_SEC_DIR/$1/iface" ] && read -r k < "$ST_SEC_DIR/$1/iface"; printf '%s' "$k"; }
 _st_sec_over() { local k="" f="$ST_SEC_DIR/$1/over"; [ "$1" = main ] && f="$ST_DIR/over"; [ -f "$f" ] && read -r k < "$f"; case "$k" in warp|main) printf '%s' "$k" ;; s[2-9]) [ -d "$ST_SEC_DIR/$k" ] && printf '%s' "$k" ;; esac; }
 _st_over_drop() {
@@ -8583,6 +8603,7 @@ _st_sec_live() {
 	case "$(_st_sec_kind "$1")" in
 		vpn) [ -s "$ST_SEC_DIR/$1/sub.txt" ] && _st_vpn_ok ;;
 		iface) _st_tun_live "$(_st_sec_iface "$1")" ;;
+		masque) _st_masque_on ;;
 		*) _st_warp_on ;;
 	esac
 }
@@ -8638,6 +8659,7 @@ _st_checkall() {
 		warp)  printf 'net\tok\tГлавный выход — WARP\t\t\n' >> "$f" ;;
 		vpn)   printf 'net\tok\tГлавный выход — подписка (VPN)\t\t\n' >> "$f" ;;
 		iface) printf 'net\tok\tГлавный выход — туннель-интерфейс\t\t\n' >> "$f" ;;
+		masque) printf 'net\tok\tГлавный выход — MASQUE (WARP через HTTP/3)\t\t\n' >> "$f" ;;
 		*)     printf 'net\twarn\tВыход не выбран\tтрафик идёт напрямую\tвыберите выход на вкладке «Подключение»\n' >> "$f" ;;
 	esac
 	if pidof dnsmasq >/dev/null 2>&1; then
@@ -8709,6 +8731,7 @@ steer_action() {
 			esac
 			case "$action" in
 				warp_own)
+					mode="$(_zm_paste_norm "$mode")"
 					if [ -n "$mode" ]; then
 						printf '%s\n' "$mode" | grep -qi '^[[:space:]]*\[interface\]' || { echo '{"error":"в конфиге нет секции [Interface]"}'; return 1; }
 						printf '%s\n' "$mode" | grep -qi '^[[:space:]]*\[peer\]' || { echo '{"error":"в конфиге нет секции [Peer]"}'; return 1; }
@@ -8992,6 +9015,7 @@ steer_action() {
 			;;
 		autorestart) _st_cron_set "$mode" ;;
 		lan_list) steer_lan_list ;;
+		masque_status|masque_register|masque_remove) stl_masque_action "$action" "$mode" ;;
 		tun_list) steer_tun_list ;;
 		tun_up)
 			printf '%s' "$mode" | grep -qE '^[A-Za-z0-9_]{1,15}$' || { echo '{"error":"неверное имя туннеля"}'; return 1; }
@@ -14100,6 +14124,7 @@ exclusions_set() {
 	[ -f /etc/init.d/zapret ] || { echo '{"error":"Zapret не установлен"}'; return 1; }
 	for ip in $(printf '%s' "$1" | tr ',;\r\n\t' '     '); do
 		if _zm_re "$ip" '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' && printf '%s' "$ip" | awk -F. '$1 < 256 && $2 < 256 && $3 < 256 && $4 < 256 { ok = 1 } END { exit !ok }'; then
+			ip="$(printf '%s' "$ip" | awk -F. '{ printf "%d.%d.%d.%d", $1, $2, $3, $4 }')"
 			ips="$ips$ip
 "
 		elif _excl_v6_ok "$ip"; then
@@ -21521,8 +21546,8 @@ do_tsc_remove() {
 
 _tsc_server_set() {
 	local srv key old st
-	srv="$(printf '%s' "$1" | head -n1 | cut -f1 | tr -d '\r ')"
-	key="$(printf '%s' "$1" | head -n1 | cut -s -f2 | tr -d '\r ')"
+	srv="$(printf '%s' "$(_zm_paste_norm "$1")" | head -n1 | cut -f1 | tr -d ' ')"
+	key="$(printf '%s' "$(_zm_paste_norm "$1")" | head -n1 | cut -s -f2 | tr -d ' ')"
 	srv="${srv%/}"
 	case "$srv" in
 		'') ;;
@@ -22956,7 +22981,7 @@ z2_conf_set() {
 	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
 	[ -n "$1" ] || { echo '{"error":"файл пустой — сохранять нечего"}'; return 1; }
 	mkdir -p "$ZM_STATE_DIR"
-	printf '%s' "$1" > "$new"
+	_zm_paste_norm "$1" > "$new"
 	_z2c_valid "$new" || { rm -f "$new"; echo '{"error":"это не похоже на конфиг Zapret2: нет секции zapret2 main или не закрыты кавычки"}'; return 1; }
 	_z2c_put "$new" || rc=1
 	rm -f "$new"
@@ -23031,7 +23056,7 @@ z2_strat_set() {
 	local in="$ZM_STATE_DIR/zapret2.strat.in" names="$ZM_STATE_DIR/zapret2.strat.names" cur="$ZM_STATE_DIR/zapret2.strat.cur" new="$ZM_STATE_DIR/zapret2.strat.new" rc=0
 	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
 	mkdir -p "$ZM_STATE_DIR"
-	printf '%s\n' "$1" | sed '/^[[:space:]]*$/d' > "$in"
+	printf '%s\n' "$(_zm_paste_norm "$1")" | sed '/^[[:space:]]*$/d' > "$in"
 	[ -s "$in" ] || { rm -f "$in"; echo '{"error":"список стратегий пустой"}'; return 1; }
 	if grep -qvE '^[A-Za-z0-9_.-]+ [01]$' "$in"; then rm -f "$in"; echo '{"error":"неверный формат списка стратегий"}'; return 1; fi
 	cut -d' ' -f1 "$in" | LC_ALL=C sort > "$names"
@@ -23256,7 +23281,7 @@ z2_blob_set() {
 	local in="$ZM_STATE_DIR/zapret2.blob.in" names="$ZM_STATE_DIR/zapret2.blob.names" cur="$ZM_STATE_DIR/zapret2.blob.cur" new="$ZM_STATE_DIR/zapret2.blob.new" rc=0
 	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
 	mkdir -p "$ZM_STATE_DIR"
-	printf '%s\n' "$1" | sed '/^[[:space:]]*$/d' > "$in"
+	printf '%s\n' "$(_zm_paste_norm "$1")" | sed '/^[[:space:]]*$/d' > "$in"
 	[ -s "$in" ] || { rm -f "$in"; echo '{"error":"список блобов пустой"}'; return 1; }
 	if grep -qvE '^[A-Za-z0-9_.-]+ [01]$' "$in"; then rm -f "$in"; echo '{"error":"неверный формат списка блобов"}'; return 1; fi
 	cut -d' ' -f1 "$in" | LC_ALL=C sort > "$names"
@@ -30231,6 +30256,8 @@ mixomo_config_get() {
 mixomo_config_set() {
 	local content="$1"
 	[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
+	content="$(_zm_paste_norm "$content")"
+	[ -n "$(printf '%s' "$content" | tr -d ' \t\r\n')" ] || { echo '{"error":"конфигурация пустая — сохранять нечего"}'; return 1; }
 	cp "$MIHOMO_CONF" "$MIHOMO_CONF.bak" 2>/dev/null
 	printf '%s' "$content" > "$MIHOMO_CONF"
 	{ [ -s "$MIXOMO_EXCL" ] || [ -s "$MIXOMO_HIDE" ]; } && _mx_filter_apply
@@ -34460,7 +34487,7 @@ _stl_overs() {
 _stl_spec() {
 	local tab k a b c d m lists="" rules="" outs="" lan="" lid="" lab="" srs="" dom="" pfx=""
 	local clients="" drules="" cid dout byp="" xd="" xp="" xc="" xr="" x="" dnsj="" dnsn="" dnt=""
-	local body wp=latency main="" mout="" out="" sec="" sfm="" sfa="" sam="" saa="" sall="" so="" t u dvs="" STL_CID="" mf="$1" mif="" cu="" crules="" taken="" svn="" fob=""
+	local body wp=latency main="" mout="" out="" sec="" sfm="" sfa="" sam="" saa="" sall="" so="" t u dvs="" STL_CID="" mf="$1" mif="" cu="" crules="" taken="" svn="" fob="" madd=""
 	tab="$(printf '\t')"
 	mkdir -p "$STL_TMP"
 	while IFS="$tab" read -r k a b c; do
@@ -34472,7 +34499,7 @@ _stl_spec() {
 		esac
 	done < "$mf"
 	[ -n "$main" ] || main=warp
-	case "$main" in vpn) mout="$STL_VPN_OUT" ;; warp) mout="$STL_WARP_OUT" ;; iface) mout="zm_if" ;; *) mout="" ;; esac
+	case "$main" in vpn) mout="$STL_VPN_OUT" ;; masque) mout="$STL_MASQUE_OUT" ;; warp) mout="$STL_WARP_OUT" ;; iface) mout="zm_if" ;; *) mout="" ;; esac
 	if [ "$main" = iface ]; then
 		if printf '%s' "$mif" | grep -qE '^[A-Za-z0-9_.-]{1,15}$'; then outs="\"zm_if\":{\"kind\":\"interface\",\"device\":$(_stl_js "$mif"),\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"}"
 		else mout=""; fi
@@ -34487,6 +34514,9 @@ _stl_spec() {
 						outs="$outs${outs:+,}\"zm_if${a#s}\":{\"kind\":\"interface\",\"device\":$(_stl_js "$c"),\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"}"
 						so="$so $a:zm_if${a#s}" ;;
 					warp) so="$so $a:$STL_WARP_OUT" ;;
+					masque)
+						so="$so $a:$STL_MASQUE_OUT"
+						if [ -z "$madd" ]; then t="$(_st_masque_json)"; [ -n "$t" ] && { outs="$outs${outs:+,}$t"; madd=1; }; fi ;;
 				esac ;;
 		esac
 	done < "$mf"
@@ -34505,6 +34535,7 @@ _stl_spec() {
 				fi
 				outs="$t${outs:+,}$outs" ;;
 			vpn) [ "$main" = vpn ] && { t="$(_stl_vpn_outs "$mf" "$a")"; [ -n "$t" ] && outs="$t${outs:+,}$outs"; } ;;
+			masque) [ "$main" = masque ] && [ -z "$madd" ] && { t="$(_st_masque_json)"; [ -n "$t" ] && { outs="$t${outs:+,}$outs"; madd=1; }; } ;;
 			sec)
 				_stl_rule; lid=""; srs=""; dom=""; pfx=""; cu=""; svn=""
 				sec="$a"; out=""; dnt="${a#s}"; sfm=""; sfa=""; sam=""; saa=""; sall=""
@@ -35260,6 +35291,178 @@ _st_warp_register() {
 	_awg_keys_get || { echo "ОШИБКА: ключи WARP не получены — ни один источник не ответил"; return 1; }
 	_st_warp_conf_write "$G_PRIV" "$G_PEER" "$G_V4" "$G_V6"
 	_rb_say "Ключи WARP получены"
+}
+
+# --- MASQUE: WARP через HTTP/3 (CONNECT-IP) ---------------------------------
+# Выход kind: tunnel, protocol: masque плагина proxy — без подписки и узлов.
+# Ключ устройства P-256 и адреса туннеля панель получает у Cloudflare сама:
+#   1) POST /v0a4471/reg — устройство с одноразовым ключом curve25519, берём id и token;
+#   2) PATCH /v0a4471/reg/{id} — привязываем ключ P-256 (key_type=secp256r1,
+#      tunnel_type=masque), в ответе — ключ сервера, адреса туннеля, точка входа.
+# Файл ключей — /etc/zm-steer/masque/creds (0600), включатель — masque/on.
+_st_masque_val() { sed -n "s/^$1=//p" "$ST_MASQUE_CRED" 2>/dev/null | head -n 1; }
+_st_masque_have() { [ -s "$ST_MASQUE_CRED" ] && [ -n "$(_st_masque_val private_key)" ] && [ -n "$(_st_masque_val public_key)" ] && [ -n "$(_st_masque_val address)" ]; }
+_st_masque_on() { [ -f "$ST_MASQUE_ON" ] && _st_masque_have; }
+_st_masque_srv() { local v; v="$(_st_masque_val server)"; [ -n "$v" ] || v="$STL_MASQUE_SRV"; printf '%s' "$v"; }
+_st_masque_port() { local v; v="$(_st_masque_val port)"; case "$v" in ''|*[!0-9]*) v="$STL_MASQUE_PORT" ;; esac; printf '%s' "$v"; }
+
+_st_masque_json() {
+	local priv pub a4 a6 srv port t
+	_st_masque_on || return 0
+	priv="$(_st_masque_val private_key)"; pub="$(_st_masque_val public_key)"
+	a4="$(_st_masque_val address)"; a6="$(_st_masque_val address6)"
+	srv="$(_st_masque_srv)"; port="$(_st_masque_port)"
+	t="\"$STL_MASQUE_OUT\":{\"kind\":\"tunnel\",\"protocol\":\"masque\",\"private_key\":$(_stl_js "$priv"),\"public_key\":$(_stl_js "$pub"),\"address\":$(_stl_js "$a4")"
+	[ -n "$a6" ] && t="$t,\"address6\":$(_stl_js "$a6")"
+	t="$t,\"server\":$(_stl_js "$srv"),\"port\":$port,\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"$(_stl_tq "" "$STL_MASQUE_OUT")}"
+	printf '%s' "$t"
+}
+
+_st_masque_status_json() {
+	local on=false have=false
+	_st_masque_have && have=true
+	_st_masque_on && on=true
+	printf '{"on":%s,"have":%s,"server":"%s","port":%s,"address":"%s"}' "$on" "$have" "$(esc "$(_st_masque_srv)")" "$(_st_masque_port)" "$(esc "$(_st_masque_val address)")"
+}
+
+_st_masque_keygen() {
+	local tool pem
+	tool="$(command -v openssl 2>/dev/null)"
+	if [ -z "$tool" ]; then
+		echo "   ставим openssl-util — им создаём ключ P-256"
+		$UPDATE >/dev/null 2>&1
+		$INSTALL openssl-util >&2 || true
+		tool="$(command -v openssl 2>/dev/null)"
+	fi
+	[ -n "$tool" ] || { echo "   нет openssl — ключ P-256 создать нечем"; return 1; }
+	pem="$ST_MASQUE_DIR/key.$$.pem"
+	( umask 077; "$tool" ecparam -name prime256v1 -genkey -noout -out "$pem" ) 2>/dev/null || { rm -f "$pem"; echo "   openssl не создал ключ P-256"; return 1; }
+	M_PRIV="$("$tool" ec -in "$pem" -outform DER 2>/dev/null | base64 2>/dev/null | tr -d '\n\r ')"
+	M_PUB="$("$tool" ec -in "$pem" -pubout -outform DER 2>/dev/null | base64 2>/dev/null | tr -d '\n\r ')"
+	rm -f "$pem"
+	[ -n "$M_PRIV" ] && [ -n "$M_PUB" ] || { echo "   openssl не отдал ключ P-256"; return 1; }
+	return 0
+}
+
+_st_masque_register() {
+	local reg="$ST_MASQUE_DIR/reg.$$.json" code id tok pre wg tos ser pk v4 v6 ep epp eph
+	mkdir -p "$ST_MASQUE_DIR"
+	_st_masque_keygen || return 1
+	wg="$(openssl rand -base64 32 2>/dev/null | tr -d '\n\r ')"
+	[ -n "$wg" ] || wg="$M_PUB"
+	ser="$(tr -d '-' < /proc/sys/kernel/random/uuid 2>/dev/null | cut -c1-16)"
+	[ -n "$ser" ] || ser="$(date +%s)"
+	tos="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	rm -f "$reg"
+	code="$(curl -s --connect-timeout 6 --max-time 25 -X POST \
+		-H 'Content-Type: application/json; charset=UTF-8' \
+		-H 'User-Agent: WARP for Android' -H "CF-Client-Version: $STL_MASQUE_CFV" \
+		-H 'Accept-Encoding: identity' \
+		-d "{\"key\":\"$wg\",\"key_type\":\"curve25519\",\"tunnel_type\":\"wireguard\",\"fcm_token\":\"\",\"install_id\":\"\",\"locale\":\"en_US\",\"model\":\"PC\",\"os_version\":\"\",\"serial_number\":\"$ser\",\"tos\":\"$tos\"}" \
+		-o "$reg" -w '%{http_code}' "$STL_MASQUE_API" 2>/dev/null)"
+	case "$code" in
+		200|201) ;;
+		429) echo "   Cloudflare: слишком много запросов (HTTP 429) — попробуйте позже"; rm -f "$reg"; return 1 ;;
+		*) echo "   Cloudflare: ответ ${code:-нет связи}"; rm -f "$reg"; return 1 ;;
+	esac
+	id=""; tok=""
+	for pre in '@.result' '@'; do
+		id="$(jsonfilter -i "$reg" -e "$pre.id" 2>/dev/null)"
+		tok="$(jsonfilter -i "$reg" -e "$pre.token" 2>/dev/null)"
+		[ -n "$id" ] && [ -n "$tok" ] && break
+	done
+	[ -n "$id" ] && [ -n "$tok" ] || { echo "   Cloudflare не выдал id и токен устройства"; rm -f "$reg"; return 1; }
+	rm -f "$reg"
+	code="$(curl -s --connect-timeout 6 --max-time 25 -X PATCH \
+		-H 'Content-Type: application/json; charset=UTF-8' \
+		-H 'User-Agent: WARP for Android' -H "CF-Client-Version: $STL_MASQUE_CFV" \
+		-H 'Accept-Encoding: identity' -H "Authorization: Bearer $tok" \
+		-d "{\"key\":\"$M_PUB\",\"key_type\":\"secp256r1\",\"tunnel_type\":\"masque\"}" \
+		-o "$reg" -w '%{http_code}' "$STL_MASQUE_API/$id" 2>/dev/null)"
+	case "$code" in
+		200|201) ;;
+		*) echo "   Cloudflare не переключил устройство на MASQUE (ответ ${code:-нет связи})"; rm -f "$reg"; return 1 ;;
+	esac
+	pk=""; v4=""; v6=""
+	for pre in '@.result' '@'; do
+		pk="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].public_key" 2>/dev/null)"
+		[ -n "$pk" ] || pk="$(jsonfilter -i "$reg" -e "$pre.config.peers.public_key" 2>/dev/null)"
+		v4="$(jsonfilter -i "$reg" -e "$pre.config.interface.addresses.v4" 2>/dev/null)"
+		v6="$(jsonfilter -i "$reg" -e "$pre.config.interface.addresses.v6" 2>/dev/null)"
+		ep="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.v4" 2>/dev/null)"
+		[ -n "$ep" ] || ep="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.host" 2>/dev/null)"
+		epp="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.ports[0]" 2>/dev/null)"
+		[ -n "$epp" ] || epp="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.ports" 2>/dev/null | tr -cd '0-9' | cut -c1-5)"
+		[ -n "$pk" ] && [ -n "$v4" ] && break
+	done
+	rm -f "$reg"
+	pk="$(printf '%s' "$pk" | sed 's/\r//g; /-----BEGIN PUBLIC KEY-----/d; /-----END PUBLIC KEY-----/d' | tr -d '[:space:]')"
+	[ -n "$pk" ] && [ -n "$v4" ] || { echo "   в ответе Cloudflare нет ключа сервера и адреса туннеля"; return 1; }
+	( umask 077
+		{
+			printf 'private_key=%s\n' "$M_PRIV"
+			printf 'public_key=%s\n' "$pk"
+			printf 'address=%s\n' "$v4"
+			printf 'address6=%s\n' "$v6"
+			eph="$ep"; eph="${eph%%:*}"
+			printf 'server=%s\n' "${eph:-$STL_MASQUE_SRV}"
+			case "$epp" in ''|*[!0-9]*) epp="$STL_MASQUE_PORT" ;; esac
+			printf 'port=%s\n' "$epp"
+			printf 'device_id=%s\n' "$id"
+		} > "$ST_MASQUE_CRED"
+	) || { echo "   не удалось сохранить ключи в $ST_MASQUE_CRED"; return 1; }
+	chmod 600 "$ST_MASQUE_CRED" 2>/dev/null
+	echo "   ключи MASQUE получены: адрес $v4, точка входа ${eph:-$STL_MASQUE_SRV}:$epp"
+	return 0
+}
+
+do_steer_masque_register() {
+	local km="$1"
+	_st_phase rules
+	mkdir -p "$ST_MASQUE_DIR"
+	if ! _st_masque_register; then
+		echo "ОШИБКА: ключи WARP (MASQUE) не получены"
+		return 1
+	fi
+	: > "$ST_MASQUE_ON"
+	if [ "$km" != keep ]; then echo masque > "$ST_EXIT"; _st_vpn_zone off; fi
+	_st_installed || { _rb_say "Ключи MASQUE сохранены — включите Steer и выберите MASQUE"; return 0; }
+	[ -f "$ST_OFF" ] && { _rb_say "Ключи MASQUE сохранены — Steer выключен, MASQUE включится вместе с ним"; return 0; }
+	[ -z "$(_st_blocker)" ] || { _rb_say "Ключи MASQUE сохранены — применим, когда ядро steer освободится"; return 0; }
+	_st_work || { _rb_say "Ключи MASQUE сохранены — выберите сервисы, чтобы пустить их через MASQUE"; return 0; }
+	_st_apply
+}
+
+do_steer_masque_remove() {
+	_st_phase rules
+	rm -f "$ST_MASQUE_CRED" "$ST_MASQUE_ON"
+	if [ "$(cat "$ST_EXIT" 2>/dev/null)" = masque ]; then
+		if [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn > "$ST_EXIT"
+		elif _st_warp_on; then echo warp > "$ST_EXIT"
+		else rm -f "$ST_EXIT"; fi
+	fi
+	_st_installed || return 0
+	[ -f "$ST_OFF" ] && return 0
+	[ -z "$(_st_blocker)" ] || return 0
+	_st_work || return 0
+	_st_apply
+}
+
+stl_masque_action() {
+	local a="$1"
+	case "$a" in
+		masque_status) _st_masque_status_json ;;
+		masque_register)
+			_st_installed || { echo '{"error":"сначала установите Steer"}'; return 1; }
+			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
+			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+			local km=""; [ "$2" = keep ] && km=keep
+			job_start steer do_steer_masque_register "$km" ;;
+		masque_remove)
+			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+			job_start steer do_steer_masque_remove ;;
+		*) echo '{"error":"неизвестное действие"}'; return 1 ;;
+	esac
 }
 
 _st_warp_iface_write() {
@@ -36562,7 +36765,7 @@ _st_model_head() {
 	local id s k m=none
 	printf 'lan'; for id in $(_st_lan_devs); do printf '\t%s' "$id"; done; echo
 	if _st_sec_off main || { ! _st_work_main && ! _st_secs_overmain && _st_secs_work; }; then m=none
-	elif _st_use_vpn; then m=vpn; elif [ "$(_st_exit)" = iface ]; then m=iface; elif _st_warp_on || ! _st_secs_work; then m=warp; fi
+	elif _st_use_vpn; then m=vpn; elif [ "$(_st_exit)" = masque ]; then m=masque; elif [ "$(_st_exit)" = iface ]; then m=iface; elif _st_warp_on || ! _st_secs_work; then m=warp; fi
 	printf 'main\t%s\n' "$m"
 	[ "$m" = iface ] && printf 'mif\t%s\n' "$(_zm_tun_dev "$(_st_main_iface)")"
 	if [ "$m" = vpn ]; then
@@ -36572,6 +36775,7 @@ _st_model_head() {
 		fi
 		_st_sub_filter
 	fi
+	[ "$m" = masque ] && printf 'masque\n'
 	if [ "$m" = warp ] || _st_warp_used; then
 		printf 'wpick\t%s\n' "$(_st_warp_pick)"
 		printf 'warp'
@@ -36591,6 +36795,7 @@ _st_model_head() {
 				fi
 				[ -n "$id" ] && printf 'over\t%s\t%s\n' "$s" "$id" ;;
 			iface) printf 'so\t%s\tiface\t%s\n' "$s" "$(_zm_tun_dev "$(_st_sec_iface "$s")")" ;;
+			masque) printf 'so\t%s\tmasque\n' "$s" ;;
 			*) printf 'so\t%s\twarp\n' "$s" ;;
 		esac
 	done
@@ -36851,6 +37056,7 @@ _st_secs_say() {
 			case "$k" in
 				vpn) _rb_warn "Секция «$(_st_sec_name "$s")»: у неё нет подписки VPN — её сервисы пока идут напрямую" ;;
 				iface) _rb_warn "Секция «$(_st_sec_name "$s")»: туннеля $(_st_sec_iface "$s") нет на роутере — её сервисы пока идут напрямую" ;;
+				masque) _rb_warn "Секция «$(_st_sec_name "$s")»: ключей MASQUE нет — её сервисы пока идут напрямую" ;;
 				*) _rb_warn "Секция «$(_st_sec_name "$s")»: WARP не подключён — её сервисы пока идут напрямую" ;;
 			esac
 			continue
@@ -36860,6 +37066,7 @@ _st_secs_say() {
 			iface)
 				_rb_say "Секция «$(_st_sec_name "$s")» через $(_st_sec_iface "$s"): $w"
 				_zm_tun_up "$(_st_sec_iface "$s")" || _rb_warn "Секция «$(_st_sec_name "$s")»: туннель $(_st_sec_iface "$s") сейчас не подключён — пока он не поднимется, её сервисы $([ "$(_st_onfail)" = drop ] && echo "остановлены" || echo "идут напрямую")" ;;
+			masque) _rb_say "Секция «$(_st_sec_name "$s")» через MASQUE: $w" ;;
 			*) _rb_say "Секция «$(_st_sec_name "$s")» через WARP: $w" ;;
 		esac
 	done
@@ -36901,6 +37108,7 @@ _st_apply0() {
 		vpn) _st_vpn_zone on ;;
 		iface) [ -n "$mw" ] && ! _zm_tun_up "$(_st_main_iface)" && _rb_warn "Туннель $(_st_main_iface) сейчас не подключён — пока он не поднимется, сервисы $([ "$(_st_onfail)" = drop ] && echo "остановлены" || echo "идут напрямую")" ;;
 		warp) [ -z "$mw" ] && ! _st_secs_warp || [ "$1" = tunnel_ready ] || _st_warp_resume || _st_warp_up || return 1 ;;
+		masque) _st_masque_on || { _rb_warn "Ключей MASQUE нет — подключите WARP или подписку VPN"; return 1; } ;;
 		*)
 			if ! _st_secs_work; then
 				_st_spec_clear
@@ -36922,7 +37130,8 @@ _st_apply0() {
 	if [ -n "$mw" ]; then
 		if [ "$ex" = vpn ]; then _rb_say "$([ -n "$(_st_secs)" ] && printf 'Секция «%s» через VPN' "$(_st_sec_name main)" || echo "Через VPN") ($(_st_sub_label)): $what"
 		elif [ "$ex" = warp ]; then _rb_say "$([ -n "$(_st_secs)" ] && printf 'Секция «%s» через WARP' "$(_st_sec_name main)" || echo "Через WARP"): $what"
-		elif [ "$ex" = iface ]; then _rb_say "$([ -n "$(_st_secs)" ] && printf 'Секция «%s» через %s' "$(_st_sec_name main)" "$(_st_main_iface)" || printf 'Через %s' "$(_st_main_iface)"): $what"; fi
+		elif [ "$ex" = iface ]; then _rb_say "$([ -n "$(_st_secs)" ] && printf 'Секция «%s» через %s' "$(_st_sec_name main)" "$(_st_main_iface)" || printf 'Через %s' "$(_st_main_iface)"): $what"
+		elif [ "$ex" = masque ]; then _rb_say "$([ -n "$(_st_secs)" ] && printf 'Секция «%s» через MASQUE' "$(_st_sec_name main)" || echo "Через MASQUE"): $what"; fi
 	fi
 	_st_secs_say
 	[ "$(_st_devs_n byp)" -gt 0 ] && echo "   · Мимо Steer ходят устройства: $(_st_devs_n byp)"
@@ -37056,6 +37265,10 @@ _st_sec_check1() {
 			printf '%s\n' "$o" | sed "s/^\[ OK \] VPN/[ OK ] Секция «$nm» · VPN/; s/^\[FAIL\] VPN/[FAIL] Секция «$nm» · VPN/"
 			return $rc ;;
 		iface) _st_tun_check "Секция «$nm»" "$(_st_sec_iface "$s")"; return $? ;;
+		masque)
+			_st_sec_with "$s" stl_state masque >/dev/null 2>&1
+			if [ "$STL_UP" = true ] && [ "$STL_FAILED" != true ]; then echo "[ OK ] Секция «$nm» · MASQUE: туннель поднят"; return 0; fi
+			echo "[FAIL] Секция «$nm» · MASQUE: туннель не поднят"; return 1 ;;
 		*)
 			tr="$(curl -s --interface "$(_st_warp_first)" --connect-timeout 5 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
 			case "$tr" in *ip=*) echo "[ OK ] Секция «$nm» · WARP: трафик идёт ($(printf '%s\n' "$tr" | sed -n 's/^colo=//p'))"; return 0 ;; esac
@@ -37081,6 +37294,11 @@ _st_selfcheck0() {
 		stl_running && echo "[ OK ] Служба Steer запущена" || { echo "[FAIL] Служба Steer не запущена"; bad=1; }
 	elif _st_work_main && [ "$(_st_exit)" = iface ]; then
 		_st_tun_check "$([ -n "$(_st_secs)" ] && printf 'Секция «%s»' "$(_st_sec_name main)" || echo "Туннель")" "$(_st_main_iface)" || bad=1
+		stl_running && echo "[ OK ] Служба Steer запущена" || { echo "[FAIL] Служба Steer не запущена"; bad=1; }
+	elif _st_work_main && [ "$(_st_exit)" = masque ]; then
+		stl_state masque >/dev/null 2>&1
+		if [ "$STL_UP" = true ] && [ "$STL_FAILED" != true ]; then echo "[ OK ] Туннель MASQUE: трафик идёт через WARP поверх HTTP/3"
+		else echo "[FAIL] Туннель MASQUE: трафик через него не идёт"; bad=1; fi
 		stl_running && echo "[ OK ] Служба Steer запущена" || { echo "[FAIL] Служба Steer не запущена"; bad=1; }
 	elif _st_work_main && _st_warp_on; then
 		trace="$(curl -s --interface "$(_st_warp_first)" --connect-timeout 5 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
@@ -37349,7 +37567,7 @@ do_steer_warp_remove() {
 	_st_wfix_set off >/dev/null 2>&1; _st_wfix_cron
 	e="$(cat "$ST_EXIT" 2>/dev/null)"
 	case "$e" in
-		vpn|iface) ;;
+		vpn|iface|masque) ;;
 		*) if [ -s "$ST_SUB" ]; then echo vpn > "$ST_EXIT"; _rb_say "Сервисы основной секции теперь идут через VPN"
 		   else rm -f "$ST_EXIT"; _rb_warn "У основной секции больше нет подключения — её сервисы идут напрямую, пока не выберете VPN или туннель"; fi ;;
 	esac
@@ -38200,7 +38418,7 @@ steer_status() {
 		_st_vpn_live; case $? in 0) vlive=true ;; 1) vlive=false ;; esac
 	fi
 	local svwhy="" svage=null
-	printf '{"running":%s,"phase":"%s","blocker":"%s","installed":%s,"stopped":%s,"version":"%s","steer_running":%s,"channels":%s,"warp_up":%s,"warp_colo":"%s","warp_host":"%s","warp_port":"%s","warp_hs_age":"%s","warp_rx":%s,"warp_tx":%s,"autorestart":"%s","dns_conflict":%s,"doh":"%s","doh_mode":"%s","exit":"%s","vpn_up":%s,"vpn_live":%s,"has_sub":%s,"sub_label":"%s","latest":"%s","ext":%s,"warp_on":%s,"warp_mode":"%s","warp_iface":"%s","warp_pick":"%s","onfail":"%s","warp_own_saved":%s,"tunnels":%s,"warp_active":"%s","catalog":%s,"wfix":%s,"lists_via":%s,"sub_via":%s,"sub_via_why":"%s","sub_via_age":%s,"lists":%s,"failopen":%s,"warp_failed":%s,"hosts_extra":%s,"dnsmode":"%s","realip":"%s","cttl":%s,"torrent":"%s","quic":"%s","devices":[%s],"services":[%s],"main_name":"%s","main_off":%s,"exit_want":"%s","main_tun":%s,"main_over":"%s","order":[%s],"sec_max":%s,"sec_vpn_max":%s,"sections":[%s],"awg_by_steer":%s,"awg_other":%s,"xsets":[%s],"pin":"%s","newest":"%s","legacy":"%s","main_vpn":%s,"nopq":{"mode":"%s","auto":"%s","on":%s}}\n' \
+	printf '{"running":%s,"phase":"%s","blocker":"%s","installed":%s,"stopped":%s,"version":"%s","steer_running":%s,"channels":%s,"warp_up":%s,"warp_colo":"%s","warp_host":"%s","warp_port":"%s","warp_hs_age":"%s","warp_rx":%s,"warp_tx":%s,"autorestart":"%s","dns_conflict":%s,"doh":"%s","doh_mode":"%s","exit":"%s","vpn_up":%s,"vpn_live":%s,"has_sub":%s,"sub_label":"%s","latest":"%s","ext":%s,"warp_on":%s,"warp_mode":"%s","warp_iface":"%s","warp_pick":"%s","onfail":"%s","warp_own_saved":%s,"tunnels":%s,"warp_active":"%s","catalog":%s,"wfix":%s,"lists_via":%s,"sub_via":%s,"sub_via_why":"%s","sub_via_age":%s,"lists":%s,"failopen":%s,"warp_failed":%s,"hosts_extra":%s,"dnsmode":"%s","realip":"%s","cttl":%s,"torrent":"%s","quic":"%s","devices":[%s],"services":[%s],"main_name":"%s","main_off":%s,"exit_want":"%s","main_tun":%s,"main_over":"%s","order":[%s],"sec_max":%s,"sec_vpn_max":%s,"sections":[%s],"awg_by_steer":%s,"awg_other":%s,"xsets":[%s],"pin":"%s","newest":"%s","legacy":"%s","main_vpn":%s,"nopq":{"mode":"%s","auto":"%s","on":%s},"masque":%s}\n' \
 		"$running" "$(esc "$phase")" "$(esc "$blk")" "$installed" "$off" "$(esc "$ver")" "$run" "${chans:-0}" "$warp_up" "$(esc "$colo")" \
 		"$(esc "$host")" "$(esc "$port")" "$age" "${rx:-0}" "${tx:-0}" "$(_st_cron_get)" "$dns" "$doh" "$(_doh_force_mode)" \
 		"$vexit" "$vup" "$vlive" "$vsub" "$(esc "$(_st_sub_label)")" "$(esc "$latest")" "$ext" "$won" "$(_st_warp_modename)" "$(esc "$(_st_ext_if)")" "$(_st_warp_pick)" "$(_st_onfail)" "$(_st_own_saved && echo true || echo false)" "$(_st_tunnels_json)" "$active" "$(_st_cat_json)" "$(_st_wfix_json)" "$([ -f "$ST_DIR/lists.via" ] && echo true || echo false)" false "$(esc "$svwhy")" "$svage" "$(_st_lists_json)" "$failed" "$wfail" "$(_hosts_extra)" "$(_st_dnsmode)" "$(_st_realip)" "$(_st_cttl)" "$(_st_torrent)" "$(_st_quic)" "$(_st_devs_json)" "$svc" "$(esc "$(_st_sec_name main)")" "$(_st_sec_off main && echo true || echo false)" "$(esc "$(cat "$ST_DIR/exit" 2>/dev/null)")" "$mtun" "$(_st_sec_over main)" "$(_st_order_json)" "$ST_SEC_MAX" "$ST_SEC_VPN_MAX" "$(_st_secs_json)" \
@@ -38208,7 +38426,7 @@ steer_status() {
 		"$(uci -q -X show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.proto='amneziawg'\$/\1/p" | grep -cvE '^zmwarp[0-9]*$')" \
 		"$(_st_xsets_json)" "$(esc "$pin")" "$(esc "$newest")" "$STL_LEGACY" \
 		"$([ "$vexit" = vpn ] && [ "$vsub" = true ] && _st_sec_with main _st_sec_vpn_json || echo null)" \
-		"$(_st_nopq_mode)" "$(esc "$(head -n1 "$ST_NOPQ_AUTO" 2>/dev/null)")" "$(_st_nopq_have && echo true || echo false)"
+		"$(_st_nopq_mode)" "$(esc "$(head -n1 "$ST_NOPQ_AUTO" 2>/dev/null)")" "$(_st_nopq_have && echo true || echo false)" "$(_st_masque_status_json)"
 }
 
 _st_xsets_json() {
@@ -38633,8 +38851,8 @@ steer_list_set() {
 	_st_user_list "$id" || { echo '{"error":"редактируется только свой список или исключения"}'; return 1; }
 	f="$(_st_ufile "$id")"; mkdir -p "${f%/*}"
 	f="$f.lst"; tmp="$f.tmp"
-	printf '%s\n' "$body" | tr -d '\r' | tr 'A-Z' 'a-z' | tr ',;' '\n\n' |
-		sed 's/[[:space:]]*#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//; s#^[a-z][a-z0-9+.-]*://\([^/?]*\).*#\1#; s/^domain://; s/^full://; s/^suffix://; s/^\*\.//; s/^\.//' > "$tmp.all"
+	printf '%s\n' "$body" | tr -d '\r' | sed "1s/^$(printf '\357\273\277')//" | tr 'A-Z' 'a-z' | tr ',;' '\n\n' |
+		sed 's/[[:space:]]*#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//; s#^[a-z][a-z0-9+.-]*://\([^/?]*\).*#\1#; s/^[^@]*@//; s#^\([a-z0-9._*-]*[a-z][a-z0-9._-]*\)\(:[0-9][0-9]*\)\{0,1\}\([/?].*\)\{0,1\}$#\1#; s/^domain://; s/^full://; s/^suffix://; s/^\*\.//; s/^\.//' > "$tmp.all"
 	grep -E '^[a-z0-9]([a-z0-9_-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9_-]*[a-z0-9])?)+$' "$tmp.all" | grep -vE '^[0-9.]+$' | awk '!s[$0]++' > "$tmp"
 	grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' "$tmp.all" | awk -F'[./]' '$1 < 256 && $2 < 256 && $3 < 256 && $4 < 256 && ($5 == "" || $5 <= 32) { print ($5 == "" ? $0 "/32" : $0) }' | awk '!s[$0]++' > "$tmp.pfx"
 	rm -f "$tmp.all"
@@ -39804,7 +40022,7 @@ _st_others_alive() {
 				[ -f "$f" ] && read -r t r _ 2>/dev/null < "$f" || continue
 				case "$t" in ''|*[!0-9]*) continue ;; esac
 				[ "$r" = ok ] && [ $((now - t)) -lt 600 ] && return 0 ;;
-			warp|iface)
+			warp|iface|masque)
 				( _st_sec_with "$s" stl_state "$k" >/dev/null 2>&1; [ "$STL_UP" = true ] && [ "$STL_FAILED" != true ] ) && return 0 ;;
 		esac
 	done
@@ -39913,11 +40131,18 @@ do_steer_sub_remove() {
 	rm -f "$ST_STOP_FLAG"
 	_st_use_vpn && was=1
 	rm -f "$ST_SUB" "$ST_SUB.bak" "$ST_SUB.map" "$ST_SUB.map.jt" "$ST_SUB_URL.happ" "$ST_SUB_NODES" "$ST_SUB_NODES.meta" "$ST_SUB_NODES.hp" "$ST_VDIR/sub.insecure" "$ST_SUB_INFO" "$ST_SUB_URL" "$ST_SUB_TITLE" "$ST_SUB_NODE" "$ST_SUB_FELL" "$ST_SUB_HOME" "$ST_SUB_PING" "$ST_SUB_ORDER" "$ST_SUB_GRP" "$ST_SUB_GRPS" "$ST_SUB_GRPS.chk" "$ST_SUB_GRPS.nojq" "$ST_SUB_GRPS.all" "$ST_SUB_GRPS.v2"
-	[ -n "$ST_SEC" ] || echo warp > "$ST_EXIT"
+	if [ -z "$ST_SEC" ]; then
+		case "$(cat "$ST_EXIT" 2>/dev/null)" in
+			masque) _st_masque_on || echo warp > "$ST_EXIT" ;;
+			iface) _st_tun_live "$(_st_main_iface)" || echo warp > "$ST_EXIT" ;;
+			*) echo warp > "$ST_EXIT" ;;
+		esac
+	fi
 	_st_vpn_zone off
 	[ -n "$(_st_sec_with main eval '[ -s "$ST_SUB_URL" ] && echo 1')$(_st_secs_url)" ] || _st_sub_auto_set off >/dev/null
 	_st_ping_cron
 	if [ -n "$ST_SEC" ]; then _rb_say "Подписка секции «$(_st_sec_name "$ST_SEC")» удалена — её сервисы идут напрямую, пока не добавите подписку или не смените подключение секции"
+	elif [ -z "$ST_SEC" ] && [ "$(cat "$ST_EXIT" 2>/dev/null)" = masque ]; then _rb_say "Подписка удалена — выбранные сервисы идут через MASQUE"
 	elif _st_warp_on; then _rb_say "Подписка удалена — выбранные сервисы идут через WARP"
 	else _rb_say "Подписка удалена — туннеля больше нет, сервисы идут напрямую"; fi
 	if [ "$was" = 1 ] && _st_installed; then _st_sub_apply || return 1; fi
@@ -39969,9 +40194,13 @@ steer_sub_action() {
 			fi
 			;;
 		sub_exit)
-			case "$mode" in warp|vpn|iface:?*) ;; *) echo '{"error":"неизвестный выход"}'; return 1 ;; esac
+			case "$mode" in warp|vpn|masque|iface:?*) ;; *) echo '{"error":"неизвестный выход"}'; return 1 ;; esac
 			[ "$mode" = vpn ] && [ ! -s "$ST_SUB" ] && { echo '{"error":"сначала добавьте подписку"}'; return 1; }
 			[ "$mode" = warp ] && ! _st_warp_on && { echo '{"error":"сначала подключите WARP"}'; return 1; }
+			if [ "$mode" = masque ] && ! _st_masque_on; then
+				_st_masque_have || { echo '{"error":"сначала получите ключи WARP (MASQUE)"}'; return 1; }
+				: > "$ST_MASQUE_ON"
+			fi
 			mkdir -p "$ST_VDIR"
 			case "$mode" in iface:*)
 				_st_sec_kind_check iface "${mode#iface:}" "" || return 1
@@ -40416,6 +40645,7 @@ _st_sec_out() {
 	case "$(_st_sec_kind "$1")" in
 		vpn) echo "zm_vpn${1#s}" ;;
 		iface) echo "zm_if${1#s}" ;;
+		masque) echo "$STL_MASQUE_OUT" ;;
 		*) echo "$STL_WARP_OUT" ;;
 	esac
 }
@@ -40975,7 +41205,7 @@ steer_sec_action() {
 				s[2-9])
 					[ "$k" != "$id" ] || { echo '{"error":"секция не может выходить через саму себя"}'; return 1; }
 					_st_sec_ok "$k" || { echo '{"error":"нет такой секции — обновите страницу"}'; return 1; }
-					case "$(_st_sec_kind "$k")" in vpn|iface) ;; *) echo '{"error":"выходить можно только через VPN-секцию, туннель или WARP"}'; return 1 ;; esac
+					case "$(_st_sec_kind "$k")" in vpn|iface|masque) ;; *) echo '{"error":"выходить можно только через VPN-секцию, туннель, WARP или MASQUE"}'; return 1 ;; esac
 					_st_over_loop "$id" "$k" && { printf '{"error":"%s"}\n' "$(esc "получится круг: «$(_st_sec_name "$k")» сама выходит через эту секцию или цепочка длиннее трёх звеньев")"; return 1; } ;;
 				*) echo '{"error":"неизвестное значение"}'; return 1 ;;
 			esac
@@ -41009,6 +41239,7 @@ _st_sec_kind_check() {
 			n="$(_st_sec_vpn_count)"
 			[ -n "$id" ] && [ "$(_st_sec_kind "$id")" = vpn ] && n=$((n - 1))
 			[ "$n" -lt "$ST_SEC_VPN_MAX" ] || { printf '{"error":"%s"}\n' "$(esc "VPN-секций может быть не больше $ST_SEC_VPN_MAX — каждая держит свой туннель и память роутера")"; return 1; } ;;
+		masque) _st_masque_on || { echo '{"error":"сначала получите ключи WARP (MASQUE)"}'; return 1 ;} ;;
 		iface)
 			printf '%s' "$i" | grep -qE '^[A-Za-z0-9_]{1,15}$' || { echo '{"error":"выберите туннель"}'; return 1; }
 			_awg_is_steer "$i" && { echo '{"error":"это туннель самого Steer — выберите свой туннель"}'; return 1; }
@@ -41446,10 +41677,12 @@ steer_explain() {
 				case "$(_st_sec_kind "$ssec")" in
 					vpn) STL_X_VERDICT=vpn; node="$(_st_sec_with "$ssec" _st_x_node)" ;;
 					iface) STL_X_VERDICT=iface; STL_X_DEV="$(_st_sec_iface "$ssec")" ;;
+					masque) STL_X_VERDICT=masque; STL_X_DEV="" ;;
 					*) STL_X_VERDICT=warp ;;
 				esac
 			elif _st_use_vpn; then STL_X_VERDICT=vpn; STL_X_DEV=""; node="$(cat "$ST_SUB_NODE" 2>/dev/null)"; stl_state vpn && [ "$STL_UP" = true ] && [ -n "$STL_NODE" ] && node="$(_st_active_key)" && node="${node:-$STL_NODE}"
 			elif [ "$(_st_exit)" = iface ]; then STL_X_VERDICT=iface; STL_X_DEV="$(_st_main_iface)"
+			elif [ "$(_st_exit)" = masque ]; then STL_X_VERDICT=masque; STL_X_DEV=""
 			else STL_X_VERDICT=warp; STL_X_DEV=""; fi ;;
 		esac
 	fi
@@ -41690,7 +41923,7 @@ do_awg_remove() {
 	_zm_rm_done "$rc" "AmneziaWG"
 }
 
-_awg_valid_ep() { _zm_re "$1" '^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}$'; }
+_awg_valid_ep() { _zm_re "$1" '^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}$' && [ "${1##*:}" -ge 1 ] && [ "${1##*:}" -le 65535 ]; }
 
 _awg_new_ok() { grep -q awg_random_trailers /lib/netifd/proto/amneziawg.sh 2>/dev/null; }
 
@@ -42674,6 +42907,7 @@ awg_action() {
 			name="${mode%%|*}"; mode="${mode#*|}"
 			route="${mode%%|*}"; mode="${mode#*|}"
 			fw="${mode%%|*}"; conf="${mode#*|}"
+			conf="$(_zm_paste_norm "$conf")"
 			_awg_check_name "$name" || return 1
 			case "$route$fw" in [01][01]) ;; *) echo '{"error":"неверные параметры"}'; return 1 ;; esac
 			if [ -n "$(uci -q get "network.$name")" ] && [ "$(uci -q get "network.$name.proto")" != amneziawg ]; then
@@ -42688,6 +42922,7 @@ awg_action() {
 			;;
 		replace)
 			i="${mode%%|*}"; conf="${mode#*|}"
+			conf="$(_zm_paste_norm "$conf")"
 			[ "$(uci -q get "network.$i.proto")" = amneziawg ] || { echo '{"error":"нет такого интерфейса"}'; return 1; }
 			if _awg_is_steer "$i"; then
 				printf '%s\n' "$conf" | grep -qi '^[[:space:]]*\[peer\]' || { echo '{"error":"в конфигурации нет секции [Peer]"}'; return 1; }
@@ -46535,7 +46770,13 @@ function net_info(c) {
 function valid_ip6(v) {
 	if (ml(v)) return false;
 	let m = match(v, /^([0-9A-Fa-f:]+)(\/([0-9]+))?$/);
-	return !!(m && index(m[1], ":") >= 0 && (m[3] == null || int(m[3]) <= 128));
+	if (!m || index(m[1], ":") < 0 || (m[3] != null && int(m[3]) > 128)) return false;
+	let a = m[1], dbl = split(a, "::"), groups = [];
+	if (length(dbl) > 2) return false;
+	for (let part in dbl)
+		if (part != "") for (let g in split(part, ":")) push(groups, g);
+	for (let g in groups) if (!match(g, /^[0-9A-Fa-f]{1,4}$/)) return false;
+	return length(dbl) == 2 ? length(groups) <= 7 : length(groups) == 8;
 }
 
 function valid_dev(v) { return !ml(v) && !!match(v, /^[A-Za-z0-9_.@-]{1,15}$/); }
@@ -56551,16 +56792,16 @@ return view.extend({
 		var keepCard = E('div', { 'class': 'zm-card' });
 		function renderKeep() {
 			keepCard.innerHTML = '';
-			var warpHas = !!(data.warp_on || data.warp_own_saved), vpnHas = !!data.has_sub, tunHas = data.exit_want === 'iface' && !!data.main_tun;
-			keepCard.style.display = data.installed && !data.blocker && (warpHas || vpnHas || tunHas) ? '' : 'none';
+			var warpHas = !!(data.warp_on || data.warp_own_saved), vpnHas = !!data.has_sub, tunHas = data.exit_want === 'iface' && !!data.main_tun, mqHas = !!(data.masque && data.masque.have);
+			keepCard.style.display = data.installed && !data.blocker && (warpHas || vpnHas || tunHas || mqHas) ? '' : 'none';
 			if (keepCard.style.display) return;
 			keepCard.appendChild(E('h3', {}, 'Подключения Steer'));
-			keepCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'WARP, VPN и туннель основной секции хранятся, даже когда сервисы идут через другое подключение. Ненужное можно убрать — сам Steer, сервисы и устройства останутся.'));
+			keepCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'WARP, MASQUE, VPN и туннель основной секции хранятся, даже когда сервисы идут через другое подключение. Ненужное можно убрать — сам Steer, сервисы и устройства останутся.'));
 			var mainExit = data.exit_want === 'iface' && !(data.main_tun && data.main_tun.kind) ? data.exit : data.exit_want || data.exit;
 			var useNames = function(ids) { return ids.map(function(id) { return id === 'main' ? (hasSecs() ? '«' + secName('main') + '»' : 'основная секция') : '«' + secName(id) + '»'; }); };
 			var items = [];
 			if (warpHas) {
-				var wu = warpUsers().filter(function(id) { return id !== 'main' || (mainExit !== 'vpn' && mainExit !== 'iface' && data.warp_on); });
+				var wu = warpUsers().filter(function(id) { return id !== 'main' || (mainExit !== 'vpn' && mainExit !== 'iface' && mainExit !== 'masque' && data.warp_on); });
 				items.push(E('div', { 'class': 'zm-sx-tile' }, [
 					E('div', { 'class': 'zm-sx-head' }, [ E('span', { 'class': 'zm-sx-title' }, 'WARP · ' + (data.warp_mode === 'iface' ? 'интерфейс ' + (data.warp_iface || '') : data.warp_mode === 'own' ? 'свой конфиг' : 'автоматический')),
 						wu.length ? badge('zm-ok', 'используется') : badge('zm-off', 'не используется') ]),
@@ -56609,6 +56850,19 @@ return view.extend({
 						zm.dialog({ title: 'Убрать туннель из Steer?', danger: true, okText: 'Убрать туннель', blocks: [ { type: 'list', title: 'Что произойдёт', items: what } ] })
 							.then(function(v) { if (v) act('iface_forget', '', 'Убираем туннель', null, true); });
 					} }, 'Убрать туннель') ])
+				]));
+			}
+			if (mqHas) {
+				var mq = data.masque || {}, mqu = [];
+				if (mainExit === 'masque' || data.exit === 'masque') mqu.push('main');
+				secIds().forEach(function(id) { if (id !== 'main' && (secObj(id) || {}).kind === 'masque') mqu.push(id); });
+				items.push(E('div', { 'class': 'zm-sx-tile' }, [
+					E('div', { 'class': 'zm-sx-head' }, [ E('span', { 'class': 'zm-sx-title' }, 'MASQUE · WARP через HTTP/3'), mqu.length ? badge('zm-ok', 'используется') : badge('zm-off', 'не используется') ]),
+					E('p', { 'class': 'zm-hint' }, (mqu.length ? 'Через MASQUE идут: ' + useNames(mqu).join(', ') + '. ' : 'Сейчас через MASQUE ничего не идёт. ') + 'Ключи ' + (mq.address ? mq.address + ' · ' : '') + (mq.server || '') + ':' + mq.port + ' общие для всех секций, где выбран MASQUE.'),
+					E('div', { 'class': 'zm-sx-fill' }),
+					E('div', { 'class': 'zm-sx-act' }, [ E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
+						zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
+					} }, 'Удалить ключи') ])
 				]));
 			}
 			keepCard.appendChild(E('div', { 'class': 'zm-sx-grid' }, items));
@@ -56815,7 +57069,7 @@ return view.extend({
 			}).then(function(v) { return v && v.v ? v.v : null; });
 		}
 
-		function warpUsers() { return secIds().filter(function(id) { return id === 'main' ? data.exit !== 'vpn' && data.exit !== 'iface' : (secObj(id) || {}).kind === 'warp'; }); }
+		function warpUsers() { return secIds().filter(function(id) { return id === 'main' ? data.exit !== 'vpn' && data.exit !== 'iface' && data.exit !== 'masque' : (secObj(id) || {}).kind === 'warp'; }); }
 		function warpName() { return data.warp_mode === 'iface' && data.warp_iface ? data.warp_iface : data.warp_mode === 'own' ? 'Свой WARP' : 'WARP'; }
 
 		var devCard = E('div', { 'class': 'zm-card' }), devList = null, devLoading = false, devPick = null;
@@ -57010,6 +57264,7 @@ return view.extend({
 		function outName(o) {
 			if (!o) return '';
 			if (o === 'zm_warp') return warpName();
+			if (o === 'zm_masque') return 'MASQUE' + (hasSecs() ? ' · ' + secName('main') : '');
 			if (o === 'zm_vpn' || /^zmv_/.test(o)) return 'VPN' + (hasSecs() ? ' · ' + secName('main') : '');
 			if (o === 'zm_if') return (tunName('main') || 'туннель') + (hasSecs() ? ' · ' + secName('main') : '');
 			var sm = /^(?:zm_vpn|zmv|zm_if)([2-9])(?:_|$)/.exec(o);
@@ -57068,6 +57323,10 @@ return view.extend({
 				return badge('zm-bad', 'не работает');
 			}
 			if (data.steer_running && data.failopen) return badge('zm-bad', 'туннель не принят — ' + failText());
+			if (data.exit === 'masque') {
+				if (data.steer_running && data.failopen) return badge('zm-bad', 'MASQUE не принят — ' + failText());
+				return data.steer_running ? badge('zm-ok', 'работает') : badge('zm-bad', 'не работает');
+			}
 			var t = data.tunnels || [], age = parseInt(data.warp_hs_age, 10);
 			var live = t.length ? t.filter(tunnelLive).length > 0 : (!isNaN(age) && age < 300);
 			if (data.steer_running && data.warp_up && live) return badge('zm-ok', 'работает');
@@ -57081,7 +57340,7 @@ return view.extend({
 			if (busy || data.running) return badge('zm-warn', 'работаем');
 			if (data.stopped) return badge('zm-off', 'Steer выключен');
 			if (secOff(id)) return badge('zm-off', 'секция выключена');
-			if (ex === 'none') return badge('zm-warn', s && s.kind === 'vpn' ? 'нет подписки' : s && s.kind === 'iface' ? 'нет туннеля' : s ? 'WARP не подключён' : 'нет подключения');
+			if (ex === 'none') return badge('zm-warn', s && s.kind === 'vpn' ? 'нет подписки' : s && s.kind === 'iface' ? 'нет туннеля' : s && s.kind === 'masque' ? 'MASQUE выключен' : s ? 'WARP не подключён' : 'нет подключения');
 			if (!secWork(id)) {
 				var iv = s && ex === 'vpn' && data.steer_running ? (s.vpn && s.vpn.state) || {} : null;
 				if (iv && !iv.up && (iv.failed || iv.why || (iv.probe && iv.probe.state && iv.probe.state !== 'probing'))) {
@@ -57102,6 +57361,7 @@ return view.extend({
 				return badge('zm-warn', 'подключаемся');
 			}
 			if (ex === 'iface') { var tst = tunState((tunOf(id) || {}).ifs); return badge(tst[1], tst[0]); }
+			if (ex === 'masque') return badge(data.steer_running ? (data.failopen ? 'zm-bad' : 'zm-ok') : 'zm-bad', data.steer_running ? (data.failopen ? 'MASQUE не принят' : 'работает') : 'не работает');
 			var ts = tunnelState();
 			return badge(ts[1], ts[0].split(' · ')[0]);
 		}
@@ -57122,6 +57382,7 @@ return view.extend({
 				var to = tunOf(id) || {}, f = to.ifs || {};
 				return [ 'Туннель ' + (to.iface || '—'), tunSub(f).slice(0, 2).join(' · ') + ' · ' + (!f.kind ? 'не найден' : f.up ? (f.hs_age !== '' ? 'связь ' + fmtAge(f.hs_age) : f.kind === 'awg' || f.kind === 'wg' ? 'связи ещё не было' : 'подключён') : 'не подключён') ];
 			}
+			if (kind === 'masque') return [ 'MASQUE · WARP', data.masque && data.masque.have ? (data.masque.address || 'HTTP/3') + ' · ' + data.masque.server + ':' + data.masque.port : 'ключей нет' ];
 			if (!data.warp_on) return [ 'WARP', s ? 'туннели WARP ещё не подключены' : 'выберите WARP или VPN' ];
 			var t = data.tunnels || [], colos = t.map(function(x) { return x.colo; }).filter(function(c, i, a) { return c && c !== '?' && a.indexOf(c) === i; });
 			return [ warpName() + (data.warp_colo ? ' · ' + data.warp_colo : ''), t.length > 1 ? 'общие туннели · ' + (colos.join(', ') || t.length + ' шт.') : 'общий туннель WARP' ];
@@ -57384,6 +57645,7 @@ return view.extend({
 						isVpn ? vpnBadge() : badge(ts[1], ts[0])
 					]));
 				} else if (data.exit === 'vpn') { var mvNode = (data.main_vpn && data.main_vpn.state && data.main_vpn.state.up && data.main_vpn.state.node) || (data.main_vpn && data.main_vpn.pinned) || ''; mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'VPN' + (data.sub_label ? ' · ' + data.sub_label : '') + (mvNode ? ' · ' + mvNode : '') + ' ', vpnBadge() ]))); }
+				else if (data.exit === 'masque') { var mqs = data.steer_running ? (data.failopen ? ['zm-bad', 'MASQUE не принят'] : ['zm-ok', 'работает']) : ['zm-bad', 'не работает']; mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'MASQUE · WARP через HTTP/3 ', badge(mqs[0], mqs[1]) ]))); }
 				else if (data.exit === 'warp') mainCard.appendChild(row('Сервисы идут через', badge(ts[1], warpName() + ' · ' + ts[0])));
 				else mainCard.appendChild(row('Сервисы идут через', badge('zm-warn', 'выберите VPN или WARP')));
 				var dAll = devAllCount();
@@ -58368,7 +58630,7 @@ return view.extend({
 			}).catch(function() { viewBusy = false; viewRes = { error: 'Роутер не ответил' }; renderCheck(); });
 		}
 
-		function mainCur() { var w = data.exit_want || ''; return w === 'iface' && data.main_tun ? 'iface' : w === 'vpn' && data.has_sub ? 'vpn' : w === 'warp' && data.warp_on ? 'warp' : data.exit === 'vpn' || (data.exit === 'none' && data.has_sub) ? 'vpn' : data.exit === 'iface' && data.main_tun ? 'iface' : 'warp'; }
+		function mainCur() { var w = data.exit_want || '', mq = data.masque && data.masque.on ? 'masque' : ''; return w === 'iface' && data.main_tun ? 'iface' : w === 'vpn' && data.has_sub ? 'vpn' : w === 'masque' && mq ? 'masque' : w === 'warp' && data.warp_on ? 'warp' : data.exit === 'vpn' || (data.exit === 'none' && data.has_sub) ? 'vpn' : data.exit === 'masque' && mq ? 'masque' : data.exit === 'iface' && data.main_tun ? 'iface' : 'warp'; }
 		function mainKind() {
 			if (connPick === 'iface' && !ifChoose) connPick = null;
 			if (connPick && connPick === mainCur() && (connPick !== 'warp' || data.warp_on) && (connPick !== 'vpn' || data.has_sub)) connPick = null;
@@ -59478,8 +59740,8 @@ return view.extend({
 			if (r.probe) lines.push([ 'Проверен', [ E('b', {}, r.probe), ' — у самого ' + r.target + ' нет адреса, а правило списка действует и на поддомены' ] ]);
 			if (r.addr) lines.push([ 'Адрес', r.fake ? [ r.addr, ' (подменный — домен есть в списках Steer)' ] : r.verdict === 'exclude' ? [ r.addr, ' (настоящий — домен в исключениях)' ] : [ r.addr, ' (настоящий — домена нет в списках Steer)' ] ]);
 			var wh = (r.where || []).map(function(x) { var y = {}; for (var k in x) y[k] = x[k]; return y; });
-			var winState = r.verdict === 'exclude' ? 'x' : (r.verdict === 'warp' || r.verdict === 'vpn' || r.verdict === 'iface' || r.verdict === 'other') ? 'on' : '';
-			var secLn = hasSecs() && (r.verdict === 'warp' || r.verdict === 'vpn' || r.verdict === 'iface') ? [ 'Секция', E('b', {}, r.sec_name || secName('main')) ] : null;
+			var winState = r.verdict === 'exclude' ? 'x' : (r.verdict === 'warp' || r.verdict === 'masque' || r.verdict === 'vpn' || r.verdict === 'iface' || r.verdict === 'other') ? 'on' : '';
+			var secLn = hasSecs() && (r.verdict === 'warp' || r.verdict === 'masque' || r.verdict === 'vpn' || r.verdict === 'iface') ? [ 'Секция', E('b', {}, r.sec_name || secName('main')) ] : null;
 			for (var wi = 0; winState && wi < wh.length; wi++) if (wh[wi].state === winState) { wh[wi].win = true; break; }
 			var whl = zm.routeWhere(wh, r.verdict === 'devbyp' ? { tags: { x: 'исключение', on: 'для других устройств', off: 'сервис не выбран' } } : null);
 			if (whl) lines.push([ 'Списки', whl ]);
@@ -59502,6 +59764,11 @@ return view.extend({
 				lines.push([ 'Сервер', r.node ? r.node : 'выбирается автоматически (первый рабочий)' ]);
 				if (r.dev) lines.push([ 'Интерфейс', r.dev ]);
 				return { tone: 'ok', cls: 'zm-ok', label: 'через VPN', title: r.src_mode === 'all' ? 'весь трафик устройства идёт через подписку' : 'идёт через подписку', lines: lines, raw: r.text };
+			}
+			if (r.verdict === 'masque') {
+				lines.push([ 'Выход', 'MASQUE · WARP через HTTP/3' + (data.masque && data.masque.have ? ' · ' + (data.masque.address || '') : '') ]);
+				if (r.dev) lines.push([ 'Интерфейс', r.dev ]);
+				return { tone: 'ok', cls: 'zm-ok', label: 'через MASQUE', title: r.src_mode === 'all' ? 'весь трафик устройства идёт через MASQUE' : 'идёт через MASQUE', lines: lines, raw: r.text };
 			}
 			if (r.verdict === 'warp') {
 				var act = data.warp_active && tl.length > 1 ? tl.filter(function(t) { return t.if === data.warp_active; })[0] : null;
@@ -59657,7 +59924,8 @@ return view.extend({
 						{ type: 'choice', id: 'kind', title: 'Куда пойдут её сервисы', value: vFull ? 'warp' : 'vpn', options: [
 							{ id: 'vpn', label: 'VPN', disabled: vFull, hint: vFull ? 'Уже ' + vmax + ' ' + plural(vmax, 'секция', 'секции', 'секций') + ' с VPN — больше нельзя: каждая держит свой туннель и память роутера.' : 'Своя подписка или свои серверы — отдельный туннель только для этой секции.' },
 							{ id: 'warp', label: 'WARP', hint: data.warp_on ? 'Общие туннели WARP Steer — через них уже идут другие секции с WARP.' : 'Общие туннели WARP Steer. Их ещё нет — подключите после создания секции, с подтверждением.' },
-							{ id: 'iface', label: 'Туннель', disabled: !ifs.length, hint: ifs.length ? 'Готовый туннель роутера: AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN, TrustTunnel или GRE.' : 'Туннелей пока нет — создайте AmneziaWG на вкладке AmneziaWG или VPN-подключение в Сеть → Интерфейсы.' }
+							{ id: 'iface', label: 'Туннель', disabled: !ifs.length, hint: ifs.length ? 'Готовый туннель роутера: AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN, TrustTunnel или GRE.' : 'Туннелей пока нет — создайте AmneziaWG на вкладке AmneziaWG или VPN-подключение в Сеть → Интерфейсы.' },
+							{ id: 'masque', label: 'MASQUE', disabled: !(data.masque && data.masque.on), hint: data.masque && data.masque.on ? 'Тот же туннель WARP через HTTP/3 — общий для всех секций, где он выбран.' : 'MASQUE ещё не включён — включите его в основной секции, у секций ключи общие.' }
 						] },
 						{ type: 'choice', id: 'iface', title: 'Туннель', value: best, show: function(v) { return v.kind === 'iface'; },
 							options: ifs.map(function(f) { return { id: f.name, label: f.name, hint: ifDesc(f) }; }) }
@@ -59774,9 +60042,9 @@ return view.extend({
 					: 'Секция — свои сервисы через своё подключение. Например, видео через VPN, нейросети через WARP, игры через туннель SSTP или AmneziaWG.'));
 			var tiles = ids.map(function(id) {
 				var s = secObj(id), ex = secExit(id), c = secSvc(id).length, w = secWork(id);
-				var foot = !s ? (ex === 'vpn' ? 'VPN' : ex === 'warp' ? warpName() : ex === 'iface' ? tunName('main') : 'не подключена')
+				var foot = !s ? (ex === 'vpn' ? 'VPN' : ex === 'masque' ? 'MASQUE' : ex === 'warp' ? warpName() : ex === 'iface' ? tunName('main') : 'не подключена')
 					: s.kind === 'vpn' ? (s.vpn && s.vpn.has ? 'VPN · ' + (s.vpn.label || 'подписка') : 'VPN · нет подписки')
-					: s.kind === 'iface' ? (s.iface || 'туннель') + (s.live ? '' : ' · нет') : 'WARP';
+					: s.kind === 'iface' ? (s.iface || 'туннель') + (s.live ? '' : ' · нет') : s.kind === 'masque' ? ('MASQUE' + (s.live ? '' : ' · выключен')) : 'WARP';
 				var right = c ? c + ' ' + plural(c, 'сервис', 'сервиса', 'сервисов') : w ? 'устройства' : 'пусто', so = secOff(id);
 				if (so) right = 'выключена';
 				var kids = [
@@ -59920,6 +60188,12 @@ return view.extend({
 				opt('iface', 'Туннель', function() {
 					if (mainCur() === 'iface' && data.main_tun && data.main_tun.kind) { mainBack(); return; }
 					connPick = 'iface'; ifChoose = true; ifSel = null; tunLoad(true); renderAll();
+				}),
+				opt('masque', 'MASQUE', function() {
+					ifChoose = false;
+					if (mainCur() === 'masque') { mainBack(); return; }
+					if (data.masque && data.masque.on) { act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE'); return; }
+					connPick = 'masque'; renderAll();
 				})
 			];
 			else opts = [
@@ -59938,10 +60212,22 @@ return view.extend({
 					}
 					secAct('sec_kind', target + '|warp', data.warp_on ? msg : 'Сохранено — выберите ниже, как подключить WARP');
 				}),
-				opt('iface', 'Туннель', function() { ifChoose = true; ifSel = null; tunLoad(true); renderConn(); })
+				opt('iface', 'Туннель', function() { ifChoose = true; ifSel = null; tunLoad(true); renderConn(); }),
+				opt('masque', 'MASQUE', function() {
+					var target = secCur, cs = secObj(target);
+					if (!(data.masque && data.masque.on)) { zm.toast('Сначала включите MASQUE в основной секции — ключи у секций общие', 'warning'); return; }
+					var msg = 'Секция «' + secName(target) + '» теперь идёт через MASQUE';
+					if (cs && cs.kind === 'vpn' && cs.vpn && cs.vpn.has) {
+						zm.ask('Секция «' + secName(target) + '» сейчас идёт через VPN. Переключить её на MASQUE? Подписка и выбор сервера сохранятся — вернуться можно этой же кнопкой.').then(function(ok) {
+							if (ok) secAct('sec_kind', target + '|masque', msg);
+						});
+						return;
+					}
+					secAct('sec_kind', target + '|masque', msg);
+				})
 			];
 			if (ifChoose) opts.forEach(function(o, k) { o.classList.toggle('zm-active', k === 2); });
-			connCard.appendChild(E('div', { 'class': 'zm-row zm-st-mode' }, [ E('span', { 'class': 'zm-label' }, 'Куда идут сервисы'), E('div', { 'class': 'zm-seg' + (opts.length === 3 ? ' zm-seg-3' : '') }, opts) ]));
+			connCard.appendChild(E('div', { 'class': 'zm-row zm-st-mode' }, [ E('span', { 'class': 'zm-label' }, 'Куда идут сервисы'), E('div', { 'class': 'zm-seg' + (opts.length === 3 ? ' zm-seg-3' : opts.length === 4 ? ' zm-seg-4' : '') }, opts) ]));
 
 			if (ifChoose) {
 				connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Сервисы ' + (main && !multi ? '' : 'секции ') + 'пойдут в готовый туннель роутера: AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN, TrustTunnel или GRE. Сам туннель Steer не меняет — он настраивается там, где создан.'));
@@ -59970,6 +60256,32 @@ return view.extend({
 					tunLink(f)
 				]));
 				connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Туннель живёт ' + tunWhere(f) + '. Steer только направляет в него сервисы' + (main && !multi ? '' : ' секции') + '. Если он упадёт — ' + (data.onfail === 'drop' ? 'они остановятся' : 'они пойдут напрямую') + '.'));
+			} else if (kind === 'masque') {
+				var mq = data.masque || {};
+				connCard.appendChild(row('MASQUE', E('span', { 'class': 'zm-st-line' }, [
+					badge(mq.on ? 'zm-ok' : mq.have ? 'zm-warn' : 'zm-off', mq.on ? 'включён' : mq.have ? 'выключен' : 'ключей нет'),
+					E('b', {}, 'WARP через HTTP/3'),
+					mq.have ? E('span', {}, [ mq.address || '', ' · ', (mq.server || '') + ':' + mq.port ]) : E([])
+				])));
+				connCard.appendChild(E('p', { 'class': 'zm-hint' }, mq.have
+					? 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP): работает там, где UDP закрыт. Ключи хранятся только на роутере.'
+					: 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP): работает там, где UDP закрыт. Панель сама получит у Cloudflare ключи P-256 и адрес туннеля.'));
+				if (main && mq.on && data.exit !== 'masque') connCard.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, 'MASQUE выбран, но сервисы пока идут другим путём — нажмите «Включить MASQUE».'));
+				if (main && mq.have && data.exit === 'masque' && data.steer_running && data.failopen) connCard.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, 'MASQUE не принят ядром steer — ' + failText()));
+				if (!main) connCard.appendChild(E('p', { 'class': 'zm-hint' }, mq.on ? 'MASQUE общий для всех секций: ключи и включение — в основной секции, здесь секция идёт через тот же туннель.' : 'MASQUE сейчас выключен — пока он не включён, сервисы секции идут напрямую. Включается он в основной секции.'));
+				if (main) connCard.appendChild(E('div', { 'class': 'zm-actions' }, [
+					E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
+						if (!mq.have) { act('masque_register', '', 'Получаем ключи WARP (MASQUE)'); return; }
+						if (mq.on && data.exit === 'masque') { mainBack(); return; }
+						act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE');
+					} }, !mq.have ? 'Получить ключи WARP' : (mq.on && data.exit === 'masque' ? 'MASQUE включён' : 'Включить MASQUE')),
+					mq.have ? E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
+						zm.ask('Пересоздать ключи WARP (MASQUE)? Старые перестанут работать, связь на пару секунд прервётся.').then(function(ok) { if (ok) act('masque_register', '', 'Получаем новые ключи WARP (MASQUE)'); });
+					} }, 'Пересоздать') : E([]),
+					mq.have ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
+						zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
+					} }, 'Удалить') : E([])
+				]));
 			} else if (kind === 'vpn') {
 				var vp = main ? null : s.vpn || {};
 				if (main ? !data.has_sub : !vp.has) connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Подписки ещё нет — добавьте её ниже. ' + (main ? 'После этого сервисы пойдут через VPN.' : 'У каждой VPN-секции своя подписка и свой выбор сервера.')));
@@ -69065,6 +69377,8 @@ html.zm-theme-dark .zm-wn-list li { background: rgba(255,255,255,.05); }
 	.zm-afix-row .zm-afix-st .zm-badge { white-space: normal; }
 }
 .zm-seg.zm-seg-3 { display: inline-grid; grid-template-columns: repeat(3, auto); }
+.zm-seg.zm-seg-4 { display: inline-grid; grid-template-columns: repeat(4, auto); }
+.zm-seg-4 .zm-seg-item { text-align: center; }
 .zm-seg.zm-seg-wrap { flex-wrap: wrap; max-width: 100%; }
 .zm-seg-3 .zm-seg-item { text-align: center; }
 .zm-st-ext-list { margin-top: 12px; }
@@ -69089,6 +69403,8 @@ html.zm-theme-dark .zm-wn-list li { background: rgba(255,255,255,.05); }
 #zmw-view .zm-swrow.zm-st-ext-row:focus-visible { box-shadow: 0 0 0 3px var(--ring); }
 @media (max-width: 600px) {
 	.zm-seg.zm-seg-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; }
+	.zm-seg.zm-seg-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; }
+	.zm-seg-4 .zm-seg-item { white-space: normal; line-height: 1.25; padding: 7px 4px; display: flex; align-items: center; justify-content: center; overflow: visible; }
 	.zm-seg-3 .zm-seg-item { white-space: normal; line-height: 1.25; padding: 7px 6px; display: flex; align-items: center; justify-content: center; overflow: visible; }
 	.zm-st-mode { flex-wrap: wrap; }
 }
