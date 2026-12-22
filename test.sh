@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.133
+# Version: 5.135
 ZM_VERSION_EOF
 set -e
 
@@ -1461,6 +1461,8 @@ _st_vpn_watch() { _zmL steer2 && _st_vpn_watch "$@"; }
 do_steer_sub_remove() { _zmL steer2 && do_steer_sub_remove "$@"; }
 steer_sub_action() { _zmL steer2 && steer_sub_action "$@"; }
 stl_masque_action() { _zmL steer1 && stl_masque_action "$@"; }
+_stl_hist_json() { _zmL steer1 && _stl_hist_json "$@"; }
+_stl_hist_restore() { _zmL steer1 && _stl_hist_restore "$@"; }
 _st_masque_on() { _zmL steer1 && _st_masque_on "$@"; }
 _st_sub_auto_set() { _zmL steer2 && _st_sub_auto_set "$@"; }
 do_steer_engine() { _zmL steer2 && do_steer_engine "$@"; }
@@ -7500,6 +7502,7 @@ _st_warp_zone() {
 		/etc/init.d/firewall reload >/dev/null 2>&1
 	fi
 	_zm_fwd_fix "${ST_WARP_ZONE}_fwd"
+	_st_fw_check $want
 }
 
 ST_EXT_FWD="zmwarp_ext"
@@ -7538,6 +7541,7 @@ _st_secs_fw() {
 		ch=1
 	done
 	[ "$ch" = 1 ] && { uci commit firewall; /etc/init.d/firewall reload >/dev/null 2>&1; }
+	_st_fw_check $(_st_tun_ifaces)
 	if [ -n "$zl" ] || [ "$(uci -q get "firewall.$ST_WARP_ZONE")" = zone ]; then _st_warp_zone; fi
 	_st_lan_fw
 	return 0
@@ -7560,6 +7564,30 @@ _zm_fwd_fix() {
 	/etc/init.d/firewall reload >/dev/null 2>&1
 }
 
+_st_fw_live() {
+	# Устройства выходов должны быть в живых правилах fw4 — иначе они не выйдут в туннель.
+	local chain d
+	command -v nft >/dev/null 2>&1 || return 0
+	chain="$(nft list chain inet fw4 input 2>/dev/null)" || return 0
+	[ -n "$chain" ] || return 0
+	for d in "$@"; do
+		[ -n "$d" ] || continue
+		case "$chain" in *"\"$d\""*) ;; *) return 1 ;; esac
+	done
+	return 0
+}
+_st_fw_check() {
+	# Как steer-ui-fw-zone: устройства нет в цепочках fw4 — перечитываем firewall.
+	_st_fw_live "$@" && return 0
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	sleep 1
+	_st_fw_live "$@" && return 0
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	sleep 1
+	_st_fw_live "$@" && return 0
+	_rb_warn "Устройства выходов не появились в правилах firewall — выполните /etc/init.d/firewall reload"
+	return 0
+}
 _st_warp_is_ru() { case " $ST_RU_COLOS " in *" $1 "*) return 0 ;; esac; [ "$2" = RU ] && return 0; return 1; }
 
 _st_wif() { [ "$1" = 1 ] && echo "$ST_WIF1" || echo "zmwarp$1"; }
@@ -9016,6 +9044,12 @@ steer_action() {
 		autorestart) _st_cron_set "$mode" ;;
 		lan_list) steer_lan_list ;;
 		masque_status|masque_register|masque_remove) stl_masque_action "$action" "$mode" ;;
+		spec_history) _stl_hist_json ;;
+		spec_restore) _stl_hist_restore "$mode" ;;
+		fw_check)
+			[ -n "$mode" ] || { printf '{"ok":true}\n'; return 0; }
+			_st_fw_check "$mode"
+			printf '{"ok":true}\n' ;;
 		tun_list) steer_tun_list ;;
 		tun_up)
 			printf '%s' "$mode" | grep -qE '^[A-Za-z0-9_]{1,15}$' || { echo '{"error":"неверное имя туннеля"}'; return 1; }
@@ -34601,7 +34635,8 @@ _stl_spec() {
 		[ -n "$xr" ] && drules="$xr${drules:+,}$drules"
 		byp=1
 	fi
-	[ -n "$byp" ] && outs="$outs${outs:+,}\"$ST_DIRECT_OUT\":{\"kind\":\"direct\"}"
+	# zm_direct в спеце всегда: по этой сигнатуре SteerUI (zm_source.uc) узнаёт спец Zapret Manager.
+	case "$outs" in *"\"$ST_DIRECT_OUT\":"*) ;; *) outs="$outs${outs:+,}\"$ST_DIRECT_OUT\":{\"kind\":\"direct\"}" ;; esac
 	[ -n "$drules" ] && [ -n "$rules" ] && drules="$drules,"
 	rules="$drules$rules"
 	if [ -n "$rules" ]; then
@@ -34679,6 +34714,40 @@ _stl_upd_hint() {
 	else echo "Заработает само в новой версии ядра steer"; fi
 }
 
+_stl_hist_push() {
+	# Копия спека перед «Применить»: последние 5, 0600, как history.uc у SteerUI.
+	local src="$STL_SPEC" d="$ST_DIR/spec-history" f last n
+	[ -s "$src" ] || return 0
+	[ "$(stl_spec_whose 2>/dev/null)" = zm ] || return 0
+	mkdir -p "$d" 2>/dev/null || return 0
+	last="$(ls -1t "$d" 2>/dev/null | head -n 1)"
+	if [ -n "$last" ] && [ -s "$d/$last" ] && cmp -s "$src" "$d/$last"; then return 0; fi
+	f="$d/$(date +%s)-$$.json"
+	( umask 077; cp -f "$src" "$f" ) 2>/dev/null || return 0
+	chmod 600 "$f" 2>/dev/null
+	for n in $(ls -1t "$d" 2>/dev/null | sed -n '6,$p'); do rm -f "$d/$n"; done
+	return 0
+}
+_stl_hist_json() {
+	local d="$ST_DIR/spec-history" n sep="" rules at
+	printf '{"items":['
+	for n in $(ls -1t "$d" 2>/dev/null | grep -E '^[0-9]+-[0-9]+\.json$'); do
+		at="${n%%-*}"; rules="$(grep -o '"out":' "$d/$n" 2>/dev/null | wc -l | tr -d ' ')"
+		printf '%s{"id":"%s","at":%s,"rules":%s}' "$sep" "${n%.json}" "$at" "${rules:-0}"; sep=","
+	done
+	printf ']}\n'
+}
+_stl_hist_restore() {
+	local id="$1" d="$ST_DIR/spec-history" f
+	case "$id" in ''|*[!0-9-]*) echo '{"error":"нужен идентификатор копии"}'; return 1 ;; esac
+	f="$d/$id.json"
+	[ -s "$f" ] || { echo '{"error":"копия не найдена"}'; return 1; }
+	_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+	[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас занято другим менеджером"}'; return 1; }
+	cp -f "$f" "$STL_SPEC.zm.hist" && mv -f "$STL_SPEC.zm.hist" "$STL_SPEC" || { echo '{"error":"не удалось вернуть копию"}'; return 1; }
+	if stl_running; then _stl_t 120 steer apply >/dev/null 2>&1; else "$STL_INIT" start >/dev/null 2>&1; fi
+	echo '{"ok":true}'
+}
 stl_apply() {
 	local new="$STL_SPEC.zm.$$" prev="$STL_TMP/spec.prev" err w=0 i=0 ck=0 fx="" again="" plg="" x
 	local ZM_STL_NOV6T="" ZM_STL_NOCTTL="" ZM_STL_NODNS="" ZM_STL_NOFO="" ZM_STL_NOTQ="" tqok=""
@@ -34729,6 +34798,7 @@ stl_apply() {
 	case "$fx" in *fo*) _stl_say "Ядро steer не приняло запасные пути секций — сервис, выбранный в нескольких секциях, идёт только через первую. $(_stl_upd_hint)" ;; esac
 	[ "$(stl_spec_whose)" = none ] && [ -s "$STL_SPEC" ] && [ ! -f "$STL_KEEP" ] && cp -f "$STL_SPEC" "$STL_KEEP"
 	rm -f "$prev"; [ -s "$STL_SPEC" ] && cp -f "$STL_SPEC" "$prev"
+	_stl_hist_push
 	mv -f "$new" "$STL_SPEC"
 	"$STL_INIT" enable >/dev/null 2>&1
 	if stl_running; then
@@ -35325,8 +35395,16 @@ _st_masque_status_json() {
 	printf '{"on":%s,"have":%s,"server":"%s","port":%s,"address":"%s"}' "$on" "$have" "$(esc "$(_st_masque_srv)")" "$(_st_masque_port)" "$(esc "$(_st_masque_val address)")"
 }
 
+_st_masque_b64f() {
+	# base64 из файла: busybox/coreutils, а если их нет — сам openssl.
+	local f="$1" t="$2" s=""
+	[ -s "$f" ] || return 0
+	if command -v base64 >/dev/null 2>&1; then s="$(base64 < "$f" 2>/dev/null | tr -d '\n\r ')" || s=""; fi
+	[ -n "$s" ] || s="$("$t" base64 -A -in "$f" 2>/dev/null | tr -d '\n\r ')" || s=""
+	printf '%s' "$s"
+}
 _st_masque_keygen() {
-	local tool pem
+	local tool pem der pder
 	tool="$(command -v openssl 2>/dev/null)"
 	if [ -z "$tool" ]; then
 		echo "   ставим openssl-util — им создаём ключ P-256"
@@ -35335,54 +35413,125 @@ _st_masque_keygen() {
 		tool="$(command -v openssl 2>/dev/null)"
 	fi
 	[ -n "$tool" ] || { echo "   нет openssl — ключ P-256 создать нечем"; return 1; }
-	pem="$ST_MASQUE_DIR/key.$$.pem"
-	( umask 077; "$tool" ecparam -name prime256v1 -genkey -noout -out "$pem" ) 2>/dev/null || { rm -f "$pem"; echo "   openssl не создал ключ P-256"; return 1; }
-	M_PRIV="$("$tool" ec -in "$pem" -outform DER 2>/dev/null | base64 2>/dev/null | tr -d '\n\r ')"
-	M_PUB="$("$tool" ec -in "$pem" -pubout -outform DER 2>/dev/null | base64 2>/dev/null | tr -d '\n\r ')"
-	rm -f "$pem"
-	[ -n "$M_PRIV" ] && [ -n "$M_PUB" ] || { echo "   openssl не отдал ключ P-256"; return 1; }
+	mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
+	pem="$ST_MASQUE_DIR/key.$$.pem"; der="$ST_MASQUE_DIR/key.$$.priv.der"; pder="$ST_MASQUE_DIR/key.$$.pub.der"
+	rm -f "$pem" "$der" "$pder"
+	( umask 077; "$tool" ecparam -name prime256v1 -genkey -noout -out "$pem" ) 2>/dev/null ||
+	( umask 077; "$tool" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$pem" ) 2>/dev/null ||
+	{ rm -f "$pem"; echo "   openssl не создал ключ P-256"; return 1; }
+	# Закрытый ключ — SEC1 DER (как x509.MarshalECPrivateKey у ядра steer), у P-256 это 121 байт.
+	( umask 077; "$tool" ec -in "$pem" -outform DER -out "$der" ) 2>/dev/null || rm -f "$der"
+	if [ ! -s "$der" ] || [ "$(wc -c < "$der" 2>/dev/null | tr -d ' ')" != 121 ]; then
+		rm -f "$der"
+		( umask 077; "$tool" pkey -in "$pem" -traditional -outform DER -out "$der" ) 2>/dev/null || true
+	fi
+	if [ ! -s "$der" ] || [ "$(wc -c < "$der" 2>/dev/null | tr -d ' ')" != 121 ]; then
+		rm -f "$der"
+		( umask 077; "$tool" pkey -in "$pem" -outform DER -out "$der" ) 2>/dev/null || true
+	fi
+	# Открытый ключ — SPKI DER (91 байт).
+	( umask 077; "$tool" ec -in "$pem" -pubout -outform DER -out "$pder" ) 2>/dev/null || rm -f "$pder"
+	if [ ! -s "$pder" ] || [ "$(wc -c < "$pder" 2>/dev/null | tr -d ' ')" != 91 ]; then
+		rm -f "$pder"
+		( umask 077; "$tool" pkey -in "$pem" -pubout -outform DER -out "$pder" ) 2>/dev/null || true
+	fi
+	M_PRIV="$(_st_masque_b64f "$der" "$tool")"
+	M_PUB="$(_st_masque_b64f "$pder" "$tool")"
+	rm -f "$pem" "$der" "$pder"
+	if [ -z "$M_PRIV" ] || [ -z "$M_PUB" ]; then
+		if command -v base64 >/dev/null 2>&1; then echo "   openssl не отдал ключ P-256"; else echo "   openssl не отдал ключ P-256 — на роутере нет base64, поставьте coreutils-base64"; fi
+		M_PRIV=""; M_PUB=""
+		return 1
+	fi
+	# Страховка: это должен быть именно P-256 в нужном виде (SEC1 121 Б, SPKI 91 Б).
+	case "${#M_PRIV}" in 164) ;; *) echo "   неожиданный формат закрытого ключа P-256 (openssl $( "$tool" version 2>/dev/null | cut -d' ' -f2 ))"; M_PRIV=""; M_PUB=""; return 1 ;; esac
+	case "${#M_PUB}" in 124) ;; *) echo "   неожиданный формат открытого ключа P-256 (openssl $( "$tool" version 2>/dev/null | cut -d' ' -f2 ))"; M_PRIV=""; M_PUB=""; return 1 ;; esac
 	return 0
 }
 
+_st_masque_api_list() {
+	# Пары «путь API|CF-Client-Version»: Cloudflare принимает не все версии сразу,
+	# перебираем как в Zapret Manager (warp-keys.sh: WK_API / WK_CF_VER).
+	local saved scfv p
+	saved="$(_st_masque_val api)"; scfv="$(_st_masque_val cfv)"
+	if [ -n "$saved" ]; then printf '%s|%s\n' "$saved" "${scfv:-$STL_MASQUE_CFV}"; fi
+	for p in ${STL_MASQUE_APIS:-v0a4471|a-6.35-4471 v0a4005|a-6.11-2223 v0a2158|a-6.11-2223 v0a1922|a-6.11-2223 v0i1909051800|a-6.11-2223}; do
+		[ "$p" = "$saved|${scfv:-$STL_MASQUE_CFV}" ] && continue
+		printf '%s\n' "$p"
+	done
+}
+_st_masque_via() {
+	# Живой туннель AmneziaWG, через который отвечает API Cloudflare (когда WAN душат).
+	local i hs now code all
+	command -v awg >/dev/null 2>&1 || return 1
+	command -v uci >/dev/null 2>&1 || return 1
+	all="$(uci -q show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.proto='*amneziawg'*\$/\1/p")"
+	now="$(date +%s)"
+	for i in $all; do
+		[ -d "/sys/class/net/$i" ] || continue
+		hs="$(awg show "$i" latest-handshakes 2>/dev/null | awk '{ print $2; exit }')"
+		[ "${hs:-0}" -gt 0 ] 2>/dev/null && [ $((now - hs)) -lt 300 ] || continue
+		code="$(curl -s --interface "$i" --connect-timeout 4 --max-time 6 -o /dev/null -w '%{http_code}' "https://api.cloudflareclient.com/v0a4471/reg/" 2>/dev/null)"
+		if [ -n "$code" ] && [ "$code" != 000 ]; then printf '%s' "$i"; return 0; fi
+	done
+	return 1
+}
 _st_masque_register() {
-	local reg="$ST_MASQUE_DIR/reg.$$.json" code id tok pre wg tos ser pk v4 v6 ep epp eph
+	local reg="$ST_MASQUE_DIR/reg.$$.json" code id tok wg ser tos pk v4 v6 ep epp eph via pair api cfv ok="" tool pre
+	tool="$(command -v openssl 2>/dev/null)"
 	mkdir -p "$ST_MASQUE_DIR"
 	_st_masque_keygen || return 1
-	wg="$(openssl rand -base64 32 2>/dev/null | tr -d '\n\r ')"
+	via="$(_st_masque_via 2>/dev/null || true)"
+	wg="$("${tool:-openssl}" rand -base64 32 2>/dev/null | tr -d '\n\r ')"
 	[ -n "$wg" ] || wg="$M_PUB"
 	ser="$(tr -d '-' < /proc/sys/kernel/random/uuid 2>/dev/null | cut -c1-16)"
 	[ -n "$ser" ] || ser="$(date +%s)"
 	tos="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-	rm -f "$reg"
-	code="$(curl -s --connect-timeout 6 --max-time 25 -X POST \
-		-H 'Content-Type: application/json; charset=UTF-8' \
-		-H 'User-Agent: WARP for Android' -H "CF-Client-Version: $STL_MASQUE_CFV" \
-		-H 'Accept-Encoding: identity' \
-		-d "{\"key\":\"$wg\",\"key_type\":\"curve25519\",\"tunnel_type\":\"wireguard\",\"fcm_token\":\"\",\"install_id\":\"\",\"locale\":\"en_US\",\"model\":\"PC\",\"os_version\":\"\",\"serial_number\":\"$ser\",\"tos\":\"$tos\"}" \
-		-o "$reg" -w '%{http_code}' "$STL_MASQUE_API" 2>/dev/null)"
-	case "$code" in
-		200|201) ;;
-		429) echo "   Cloudflare: слишком много запросов (HTTP 429) — попробуйте позже"; rm -f "$reg"; return 1 ;;
-		*) echo "   Cloudflare: ответ ${code:-нет связи}"; rm -f "$reg"; return 1 ;;
-	esac
-	id=""; tok=""
-	for pre in '@.result' '@'; do
-		id="$(jsonfilter -i "$reg" -e "$pre.id" 2>/dev/null)"
-		tok="$(jsonfilter -i "$reg" -e "$pre.token" 2>/dev/null)"
-		[ -n "$id" ] && [ -n "$tok" ] && break
+	for pair in $(_st_masque_api_list); do
+		api="${pair%%|*}"; cfv="${pair#*|}"
+		[ -n "$api" ] || continue
+		[ -n "$cfv" ] || cfv="$STL_MASQUE_CFV"
+		rm -f "$reg"
+		code="$(curl -s ${via:+--interface "$via"} --connect-timeout 6 --max-time 25 -X POST \
+			-H 'Content-Type: application/json; charset=UTF-8' \
+			-H 'User-Agent: WARP for Android' -H "CF-Client-Version: $cfv" \
+			-H 'Accept-Encoding: identity' \
+			-d "{\"key\":\"$wg\",\"key_type\":\"curve25519\",\"tunnel_type\":\"wireguard\",\"fcm_token\":\"\",\"install_id\":\"\",\"locale\":\"en_US\",\"model\":\"PC\",\"os_version\":\"\",\"serial_number\":\"$ser\",\"tos\":\"$tos\"}" \
+			-o "$reg" -w '%{http_code}' "https://api.cloudflareclient.com/$api" 2>/dev/null)"
+		case "$code" in
+			200|201) ;;
+			429) echo "   Cloudflare: слишком много запросов (HTTP 429) — попробуйте позже"; rm -f "$reg"; return 1 ;;
+			*) rm -f "$reg"; continue ;;
+		esac
+		id=""; tok=""
+		for pre in '@.result' '@'; do
+			id="$(jsonfilter -i "$reg" -e "$pre.id" 2>/dev/null)"
+			tok="$(jsonfilter -i "$reg" -e "$pre.token" 2>/dev/null)"
+			[ -n "$id" ] && [ -n "$tok" ] && break
+		done
+		[ -n "$id" ] && [ -n "$tok" ] || { rm -f "$reg"; continue; }
+		rm -f "$reg"
+		code="$(curl -s ${via:+--interface "$via"} --connect-timeout 6 --max-time 25 -X PATCH \
+			-H 'Content-Type: application/json; charset=UTF-8' \
+			-H 'User-Agent: WARP for Android' -H "CF-Client-Version: $cfv" \
+			-H 'Accept-Encoding: identity' -H "Authorization: Bearer $tok" \
+			-d "{\"key\":\"$M_PUB\",\"key_type\":\"secp256r1\",\"tunnel_type\":\"masque\"}" \
+			-o "$reg" -w '%{http_code}' "https://api.cloudflareclient.com/$api/$id" 2>/dev/null)"
+		case "$code" in
+			200|201) ok=1 ;;
+			*) rm -f "$reg"; continue ;;
+		esac
+		# Как warp-keys.sh: без warp_enabled туннель не пускает трафик.
+		curl -s ${via:+--interface "$via"} --connect-timeout 6 --max-time 15 -X PATCH \
+			-H 'Content-Type: application/json' -H 'User-Agent: WARP for Android' -H "CF-Client-Version: $cfv" \
+			-H 'Accept-Encoding: identity' -H "Authorization: Bearer $tok" \
+			-d '{"warp_enabled":true}' -o /dev/null "https://api.cloudflareclient.com/$api/$id" 2>/dev/null
+		STL_MASQUE_API="https://api.cloudflareclient.com/$api/reg"
+		STL_MASQUE_CFV="$cfv"
+		STL_MASQUE_PATH="$api"
+		break
 	done
-	[ -n "$id" ] && [ -n "$tok" ] || { echo "   Cloudflare не выдал id и токен устройства"; rm -f "$reg"; return 1; }
-	rm -f "$reg"
-	code="$(curl -s --connect-timeout 6 --max-time 25 -X PATCH \
-		-H 'Content-Type: application/json; charset=UTF-8' \
-		-H 'User-Agent: WARP for Android' -H "CF-Client-Version: $STL_MASQUE_CFV" \
-		-H 'Accept-Encoding: identity' -H "Authorization: Bearer $tok" \
-		-d "{\"key\":\"$M_PUB\",\"key_type\":\"secp256r1\",\"tunnel_type\":\"masque\"}" \
-		-o "$reg" -w '%{http_code}' "$STL_MASQUE_API/$id" 2>/dev/null)"
-	case "$code" in
-		200|201) ;;
-		*) echo "   Cloudflare не переключил устройство на MASQUE (ответ ${code:-нет связи})"; rm -f "$reg"; return 1 ;;
-	esac
+	[ -n "$ok" ] || { echo "   Cloudflare не выдал ключи ни через одну версию API — проверьте интернет"; rm -f "$reg"; return 1; }
 	pk=""; v4=""; v6=""
 	for pre in '@.result' '@'; do
 		pk="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].public_key" 2>/dev/null)"
@@ -35393,7 +35542,7 @@ _st_masque_register() {
 		[ -n "$ep" ] || ep="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.host" 2>/dev/null)"
 		epp="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.ports[0]" 2>/dev/null)"
 		[ -n "$epp" ] || epp="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.ports" 2>/dev/null | tr -cd '0-9' | cut -c1-5)"
-		[ -n "$pk" ] && [ -n "$v4" ] && break
+		if [ -n "$pk" ] && [ -n "$v4" ]; then break; fi
 	done
 	rm -f "$reg"
 	pk="$(printf '%s' "$pk" | sed 's/\r//g; /-----BEGIN PUBLIC KEY-----/d; /-----END PUBLIC KEY-----/d' | tr -d '[:space:]')"
@@ -35409,6 +35558,8 @@ _st_masque_register() {
 			case "$epp" in ''|*[!0-9]*) epp="$STL_MASQUE_PORT" ;; esac
 			printf 'port=%s\n' "$epp"
 			printf 'device_id=%s\n' "$id"
+			if [ -n "${STL_MASQUE_PATH:-}" ]; then printf 'api=%s\n' "$STL_MASQUE_PATH"; fi
+			if [ -n "${STL_MASQUE_CFV:-}" ]; then printf 'cfv=%s\n' "$STL_MASQUE_CFV"; fi
 		} > "$ST_MASQUE_CRED"
 	) || { echo "   не удалось сохранить ключи в $ST_MASQUE_CRED"; return 1; }
 	chmod 600 "$ST_MASQUE_CRED" 2>/dev/null
@@ -39435,6 +39586,7 @@ _st_vpn_zone() {
 			done
 			[ "$ch" = 1 ] && { uci commit firewall; /etc/init.d/firewall reload >/dev/null 2>&1; }
 			_zm_fwd_fix "${ST_VPN_ZONE}_fwd"
+			_st_fw_check $(_st_vpn_devs_all)
 			return 0
 		fi
 		uci set "firewall.$ST_VPN_ZONE=zone"
@@ -39451,6 +39603,7 @@ _st_vpn_zone() {
 		uci commit firewall
 		_st_own "fw $ST_VPN_ZONE"
 		/etc/init.d/firewall reload >/dev/null 2>&1
+		_st_fw_check $(_st_vpn_devs_all)
 	else
 		_st_owns "fw $ST_VPN_ZONE" || return 0
 		_st_vpn_any && return 0
@@ -40720,8 +40873,8 @@ _st_tun_hook() {
 	for i in $({ [ "$(cat "$ST_DIR/exit" 2>/dev/null)" = iface ] && _st_main_iface && echo; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = iface ] && ! _st_sec_off "$s" && _st_sec_iface "$s" && echo; done; } | grep . | awk '!x[$0]++'); do
 		case "$(_zm_tun_kind "$i")" in ''|awg|wg) ;; *) w="$w $i" ;; esac
 	done
-	if [ -z "$w" ]; then rm -f "$ST_DIR/tun.watch" "$ST_TUN_HOOK"; return 0; fi
-	mkdir -p "$ST_DIR" "${ST_TUN_HOOK%/*}"
+	if [ -z "$w" ]; then rm -f "$ST_DIR/tun.watch" "$ST_TUN_HOOK" /etc/hotplug.d/net/95-zm-steer-net; return 0; fi
+	mkdir -p "$ST_DIR" "${ST_TUN_HOOK%/*}" /etc/hotplug.d/net
 	printf '%s\n' $w > "$ST_DIR/tun.watch"
 	[ -s "$ST_TUN_HOOK" ] && grep -q 'tun_up' "$ST_TUN_HOOK" && return 0
 	cat > "$ST_TUN_HOOK" <<'ZM_TUN_HOOK_EOF'
@@ -40732,6 +40885,16 @@ _st_tun_hook() {
 ( sleep 5; /opt/zapret-manager-luci/backend.sh steer_action tun_up "$INTERFACE" ) >/dev/null 2>&1 &
 ZM_TUN_HOOK_EOF
 	chmod 755 "$ST_TUN_HOOK"
+	# Устройство выхода появилось/исчезло (net add|remove|move) — проверить живые правила fw4.
+	cat > /etc/hotplug.d/net/95-zm-steer-net <<'ZM_NET_HOOK_EOF'
+#!/bin/sh
+case "$ACTION" in add|remove|move) ;; *) exit 0 ;; esac
+[ -n "$DEVICE" ] || exit 0
+grep -qx "$DEVICE" /etc/zm-steer/tun.watch 2>/dev/null || exit 0
+[ -x /opt/zapret-manager-luci/backend.sh ] || exit 0
+( sleep 3; /opt/zapret-manager-luci/backend.sh steer_action fw_check "$DEVICE" ) >/dev/null 2>&1 &
+ZM_NET_HOOK_EOF
+	chmod 755 /etc/hotplug.d/net/95-zm-steer-net
 }
 
 do_steer_tunup() {
