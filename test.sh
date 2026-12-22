@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.137
+# Version: 5.138
 ZM_VERSION_EOF
 set -e
 
@@ -256,6 +256,29 @@ ZAPRET_VER="72.20260307"
 JOBS_DIR="/tmp/zapret-manager-luci"
 ZM_STATE_DIR="/opt/zapret-manager-luci/state"
 CRON_FILE="/etc/crontabs/root"
+_zm_lock_dir() { [ -d /var/run ] && [ -w /var/run ] && echo /var/run || echo /tmp; }
+_zm_cron_add() {
+	# flock на время записи: cron и мы пишем в /etc/crontabs/root одновременно
+	local lk; lk="$(_zm_lock_dir)/zm-cron.lock"
+	if : >> "$lk" 2>/dev/null; then
+		( command -v flock >/dev/null 2>&1 && flock -x 9
+		  [ -s "$CRON_FILE" ] && [ -n "$(tail -c1 "$CRON_FILE" 2>/dev/null)" ] && echo >> "$CRON_FILE"
+		  printf '%s\n' "$1" >> "$CRON_FILE" ) 9>"$lk" 2>/dev/null
+	else
+		# lock-файл не открылся — пишем без блокировки, как раньше
+		[ -s "$CRON_FILE" ] && [ -n "$(tail -c1 "$CRON_FILE" 2>/dev/null)" ] && echo >> "$CRON_FILE"
+		printf '%s\n' "$1" >> "$CRON_FILE"
+	fi
+}
+_zm_fw_reload() {
+	local lk; lk="$(_zm_lock_dir)/zm-fw.lock"
+	if : >> "$lk" 2>/dev/null; then
+		( command -v flock >/dev/null 2>&1 && flock -x 8
+		  /etc/init.d/firewall reload ) 8>"$lk" 2>/dev/null
+	else
+		/etc/init.d/firewall reload >/dev/null 2>&1
+	fi
+}
 ZM_EV_FILE="$ZM_STATE_DIR/events.log"
 ZM_EV_MAX=300
 ZM_OOM_FILE="$ZM_STATE_DIR/oom.last"
@@ -1987,8 +2010,11 @@ _zm_cron_drop() {
 	local pat="$1" what="$2"
 	grep -qiE "$pat" "$CRON_FILE" 2>/dev/null || return 0
 	echo "   → Убираем задания $what из расписания (cron)"
-	grep -viE "$pat" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null
-	if [ $? -le 1 ] && [ -f "$CRON_FILE.zm" ]; then cat "$CRON_FILE.zm" > "$CRON_FILE"; fi
+	(
+		command -v flock >/dev/null 2>&1 && flock -x 9
+		grep -viE "$pat" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null
+		if [ $? -le 1 ] && [ -f "$CRON_FILE.zm" ]; then cat "$CRON_FILE.zm" > "$CRON_FILE"; fi
+	) 9>/var/run/zm-cron.lock 2>/dev/null
 	rm -f "$CRON_FILE.zm"
 	/etc/init.d/cron restart >/dev/null 2>&1
 	echo "   ✓ Расписание очищено"
@@ -3906,7 +3932,7 @@ _ft_steer_sync() {
 	fi
 	_fw4_offload_set "$want" keep || return 0
 	logger -t zapret-manager "Flow Offloading: соединения Steer $([ "$want" = 1 ] && echo "исключены из выгрузки потоков" || echo "снова выгружаются")"
-	_fw4_offload_on && /etc/init.d/firewall reload >/dev/null 2>&1
+	_fw4_offload_on && _zm_fw_reload >/dev/null 2>&1
 	return 0
 }
 
@@ -6073,7 +6099,7 @@ do_bytetube_uninstall() {
 		/etc/bytetube /lib/upgrade/keep.d/bytetube || rc=1
 	_zm_cron_drop 'bytetube' "ByeTube"
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
 	/etc/init.d/rpcd reload >/dev/null 2>&1
 	[ "$ZM_NO_AFTER" = 1 ] && return "$rc"
@@ -7561,7 +7587,7 @@ _st_warp_zone() {
 		uci -q delete "firewall.$ST_WARP_ZONE.network"
 		for i in $want; do uci add_list "firewall.$ST_WARP_ZONE.network=$i"; done
 		_fw_commit
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 	fi
 	if [ "$(uci -q get "firewall.$ST_WARP_ZONE")" != "zone" ]; then
 		uci set "firewall.$ST_WARP_ZONE=zone"
@@ -7577,7 +7603,7 @@ _st_warp_zone() {
 		uci set "firewall.${ST_WARP_ZONE}_fwd.dest=$ST_WARP_ZONE"
 		_fw_commit
 		_st_own "fw $ST_WARP_ZONE"
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 	fi
 	_zm_fwd_fix "${ST_WARP_ZONE}_fwd"
 	_st_fw_check $want
@@ -7618,7 +7644,7 @@ _st_secs_fw() {
 		sed -i "\\|^fw $r\$|d" "$ST_OWNED" 2>/dev/null
 		ch=1
 	done
-	[ "$ch" = 1 ] && { _fw_commit; /etc/init.d/firewall reload >/dev/null 2>&1; }
+	[ "$ch" = 1 ] && { _fw_commit; _zm_fw_reload >/dev/null 2>&1; }
 	_st_fw_check $(_st_tun_ifaces)
 	if [ -n "$zl" ] || [ "$(uci -q get "firewall.$ST_WARP_ZONE")" = zone ]; then _st_warp_zone; fi
 	_st_lan_fw
@@ -7639,7 +7665,7 @@ _zm_fwd_fix() {
 	[ "$(uci -q get "firewall.$1.src")" = "$lz" ] && return 0
 	uci set "firewall.$1.src=$lz"
 	_fw_commit
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 }
 
 _st_fw_live() {
@@ -7657,10 +7683,10 @@ _st_fw_live() {
 _st_fw_check() {
 	# Как steer-ui-fw-zone: устройства нет в цепочках fw4 — перечитываем firewall.
 	_st_fw_live "$@" && return 0
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	sleep 1
 	_st_fw_live "$@" && return 0
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	sleep 1
 	_st_fw_live "$@" && return 0
 	_rb_warn "Устройства выходов не появились в правилах firewall — выполните /etc/init.d/firewall reload"
@@ -9499,7 +9525,7 @@ _st_lan_fw_drop() {
 	for r in $(sed -n 's/^fw \(zmlan_[A-Za-z0-9_]*\)$/\1/p' "$ST_OWNED" 2>/dev/null); do
 		uci -q delete "firewall.$r"; sed -i "\\|^fw $r\$|d" "$ST_OWNED" 2>/dev/null; ch=1
 	done
-	[ "$ch" = 1 ] && { _fw_commit; /etc/init.d/firewall reload >/dev/null 2>&1; }
+	[ "$ch" = 1 ] && { _fw_commit; _zm_fw_reload >/dev/null 2>&1; }
 	return 0
 }
 
@@ -11211,7 +11237,7 @@ _tg_fw_set() {
 		uci delete "firewall.$s"
 	fi
 	_fw_commit
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	return 0
 }
 
@@ -11427,7 +11453,7 @@ tg_auto_set() {
 	mkdir -p "$(dirname "$CRON_FILE")"
 	touch "$CRON_FILE"
 	sed -i "\\|$TG_AUTO_TAG-$id=|d" "$CRON_FILE"
-	[ -n "$spec" ] && echo "$spec /opt/zapret-manager-luci/backend.sh tg_auto_tick $id >/dev/null 2>&1 $TG_AUTO_TAG-$id=$v" >> "$CRON_FILE"
+	[ -n "$spec" ] && _zm_cron_add "$spec /opt/zapret-manager-luci/backend.sh tg_auto_tick $id >/dev/null 2>&1 $TG_AUTO_TAG-$id=$v"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	printf '{"ok":true,"auto":%s}\n' "$(_tg_auto_json)"
@@ -11975,7 +12001,7 @@ system_toggle_steer_offload_fix() {
 		_ft_steer_applied || { echo '{"error":"в шаблоне firewall4 нет ожидаемой строки flow offload — поправка не применилась, ничего не изменено"}'; return 1; }
 		logger -t zapret-manager "Flow Offloading: поправка для Steer применена"
 	fi
-	_fw4_offload_on && /etc/init.d/firewall reload >/dev/null 2>&1
+	_fw4_offload_on && _zm_fw_reload >/dev/null 2>&1
 	printf '{"ok":true,"steer_offload_fix":%s,"native":%s}\n' "$(_ft_steer_applied && echo true || echo false)" "$(_stl_fo_native && echo true || echo false)"
 }
 
@@ -12487,7 +12513,7 @@ _zm_ac_cron() {
 	mkdir -p "$(dirname "$CRON_FILE")"
 	touch "$CRON_FILE"
 	sed -i "\\|$ZM_AC_TAG|d" "$CRON_FILE"
-	[ -n "$want" ] && echo "$want" >> "$CRON_FILE"
+	[ -n "$want" ] && _zm_cron_add "$want"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
@@ -12989,7 +13015,7 @@ do_purge() {
 	echo ""
 	[ -n "$PG_CRON" ] && /etc/init.d/cron restart >/dev/null 2>&1
 	if [ "$total" -gt 0 ]; then
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 		/etc/init.d/dnsmasq restart >/dev/null 2>&1
 		rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
 		_zm_net_recover || rc=1
@@ -19226,12 +19252,12 @@ _ow_flow_set() {
 			_fw4_offload_set 1 keep && logger -t zapret-manager "Flow Offloading: поправка для Steer применена"
 		fi
 	fi
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	if [ -f "$FW4_TPL" ] && command -v nft >/dev/null 2>&1 && ! nft list table inet fw4 >/dev/null 2>&1; then
 		if [ -n "$o1" ]; then uci -q set firewall.@defaults[0].flow_offloading="$o1"; else uci -q delete firewall.@defaults[0].flow_offloading; fi
 		if [ -n "$o2" ]; then uci -q set firewall.@defaults[0].flow_offloading_hw="$o2"; else uci -q delete firewall.@defaults[0].flow_offloading_hw; fi
 		_fw_commit
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 		echo '{"error":"файрвол не принял этот режим — возвращён прежний"}'
 		return 1
 	fi
@@ -19997,7 +20023,7 @@ _pc_offload_off() {
 	if [ "$sw" = 1 ]; then uci -q set firewall.@defaults[0].flow_offloading='0'; ch=1; fi
 	[ -n "$ch" ] || return 0
 	_fw_commit
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	logger -t zapret-manager "Родительский контроль: аппаратное ускорение потока выключено — без этого уже открытые соединения обходят блокировку"
 	return 0
 }
@@ -20012,7 +20038,7 @@ _pc_offload_restore() {
 		[ "$hw" = 1 ] && uci -q set firewall.@defaults[0].flow_offloading_hw='1'
 		[ "$sw" = 1 ] && uci -q set firewall.@defaults[0].flow_offloading='1'
 		_fw_commit
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 		logger -t zapret-manager "Родительский контроль: ускорение потока снова включено"
 		{ [ -x /etc/init.d/zapret ] || [ -x /etc/init.d/zapret2 ]; } && _ft_zapret_sync >/dev/null 2>&1
 	fi
@@ -21172,11 +21198,11 @@ _tsc_setup() {
 	if cmp -s "$t" "$TSC_NFT"; then rm -f "$t"; else mv -f "$t" "$TSC_NFT"; ch=1; echo "   ✓ IPv6 из Tailscale отклоняется сразу, размер пакетов подогнан под туннель"; fi
 	if [ "$ch" = 1 ]; then
 		if fw4 check >/dev/null 2>&1 || ! command -v fw4 >/dev/null 2>&1; then
-			/etc/init.d/firewall reload >/dev/null 2>&1
+			_zm_fw_reload >/dev/null 2>&1
 		else
 			rm -f "$TSC_NFT"
 			echo "!! firewall не принял правила IPv6 и MSS — они отключены, остальное работает"
-			/etc/init.d/firewall reload >/dev/null 2>&1
+			_zm_fw_reload >/dev/null 2>&1
 		fi
 	fi
 	if [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" != 1 ]; then
@@ -21218,7 +21244,7 @@ _tsc_unsetup() {
 	uci -q get "firewall.$TSC_FW_RULE" >/dev/null && { uci delete "firewall.$TSC_FW_RULE"; ch=1; }
 	[ "$ch" = 1 ] && _fw_commit
 	[ -f "$TSC_NFT" ] && { rm -f "$TSC_NFT"; ch=1; }
-	[ "$ch" = 1 ] && /etc/init.d/firewall reload >/dev/null 2>&1
+	[ "$ch" = 1 ] && _zm_fw_reload >/dev/null 2>&1
 	if uci -q get "network.$TSC_NET" >/dev/null; then
 		uci delete "network.$TSC_NET"; uci commit network
 		ubus call network reload >/dev/null 2>&1
@@ -21327,7 +21353,7 @@ _tsc_cron() {
 		grep -qF "$TSC_CRON_TAG" "$CRON_FILE" 2>/dev/null || return 0
 	fi
 	sed -i "\\|$TSC_CRON_TAG|d" "$CRON_FILE" 2>/dev/null
-	[ "$1" = on ] && echo "$l" >> "$CRON_FILE"
+	[ "$1" = on ] && _zm_cron_add "$l"
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
 }
@@ -22220,7 +22246,7 @@ do_remove_zapret() {
 	_ft_zapret_gone
 	echo "   ✓ Задания Zapret убраны из расписания"
 	_zm_rm_listed zapret || rc=1
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	_zm_rm_done "$rc" "Zapret"
 }
 
@@ -22841,7 +22867,7 @@ do_remove_zapret2() {
 		echo "   ✓ Файлы удалены, остатков нет" || rc=1
 	_zm_cron_drop 'zapret2' 'Zapret2'
 	_zm_rm_listed zapret2 || rc=1
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	_ft_zapret_gone
 	_zm_rm_done "$rc" "Zapret2"
 }
@@ -24296,7 +24322,7 @@ _hosts_auto_cron() {
 	mkdir -p /etc/crontabs 2>/dev/null
 	[ -f "$CRON_FILE" ] || : > "$CRON_FILE"
 	sed -i "/$HOSTS_AUTO_TAG\$/d" "$CRON_FILE"
-	[ "$1" = on ] && echo "$(( $(date +%s) / 7 % 50 + 5 )) 4 * * * /opt/zapret-manager-luci/backend.sh hosts_auto_tick >/dev/null 2>&1 $HOSTS_AUTO_TAG" >> "$CRON_FILE"
+	[ "$1" = on ] && _zm_cron_add "$(( $(date +%s) / 7 % 50 + 5 )) 4 * * * /opt/zapret-manager-luci/backend.sh hosts_auto_tick >/dev/null 2>&1 $HOSTS_AUTO_TAG"
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
 }
@@ -24782,7 +24808,7 @@ _ft_zapret_sync() {
 	[ "$(_flow_offloading_fix_applied)" = true ] && return 0
 	_fw4_offload_set keep 1 || return 0
 	logger -t zapret-manager "Flow Offloading: включён — поправка для Zapret применена сама"
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	return 0
 }
 
@@ -24792,7 +24818,7 @@ _ft_zapret_gone() {
 	[ "$(_flow_offloading_fix_applied)" = true ] || return 0
 	_fw4_offload_set keep 0 || return 0
 	echo "   ✓ Поправка Flow Offloading для Zapret убрана — Zapret на роутере больше нет"
-	_fw4_offload_on && /etc/init.d/firewall reload >/dev/null 2>&1
+	_fw4_offload_on && _zm_fw_reload >/dev/null 2>&1
 	return 0
 }
 
@@ -24849,7 +24875,7 @@ zapret_excl_auto_set() {
 	mkdir -p "$(dirname "$CRON_FILE")"
 	touch "$CRON_FILE"
 	sed -i "\\|$ZX_AUTO_TAG=|d" "$CRON_FILE"
-	[ -n "$spec" ] && echo "$spec /opt/zapret-manager-luci/backend.sh zapret_excl_tick >/dev/null 2>&1 $ZX_AUTO_TAG=$v" >> "$CRON_FILE"
+	[ -n "$spec" ] && _zm_cron_add "$spec /opt/zapret-manager-luci/backend.sh zapret_excl_tick >/dev/null 2>&1 $ZX_AUTO_TAG=$v"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	printf '{"ok":true,"info":%s}\n' "$(_zl_info exclude)"
@@ -29239,7 +29265,7 @@ test_auto_set() {
 	mkdir -p "$(dirname "$CRON_FILE")"; touch "$CRON_FILE"
 	sed -i "\\|$ZA_TAG|d" "$CRON_FILE"
 	if [ "$when" != off ]; then
-		echo "${m:-0} ${h:-0} * * * /opt/zapret-manager-luci/backend.sh test_action auto_tick x >/dev/null 2>&1 $ZA_TAG" >> "$CRON_FILE"
+		_zm_cron_add "${m:-0} ${h:-0} * * * /opt/zapret-manager-luci/backend.sh test_action auto_tick x >/dev/null 2>&1 $ZA_TAG"
 		printf '%02d:%02d\n' "${h:-0}" "${m:-0}" > "$ZA_TIME_FILE"
 	fi
 	/etc/init.d/cron enable >/dev/null 2>&1
@@ -29548,7 +29574,7 @@ _ver_cron_sync() {
 		line="$(_ver_hm | awk '{ print $2 }') $(_ver_hours) * * * /opt/zapret-manager-luci/backend.sh versions_cron >/dev/null 2>&1 $VER_CRON_TAG"
 		grep -qxF "$line" "$CRON_FILE" 2>/dev/null && return 0
 		grep -vF "$VER_CRON_TAG" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
-		echo "$line" >> "$CRON_FILE"
+		_zm_cron_add "$line"
 	else
 		grep -qF "$VER_CRON_TAG" "$CRON_FILE" 2>/dev/null || return 0
 		grep -vF "$VER_CRON_TAG" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
@@ -30753,7 +30779,7 @@ mixomo_autorestart_set() {
 	esac
 	mkdir -p "$(dirname "$CRON_FILE")"
 	sed -i "\\|$MIXOMO_CRON_CMD|d" "$CRON_FILE" 2>/dev/null
-	[ -n "$line" ] && echo "$line" >> "$CRON_FILE"
+	[ -n "$line" ] && _zm_cron_add "$line"
 	/etc/init.d/cron restart >/dev/null 2>&1
 	printf '{"ok":true}\n'
 }
@@ -31239,7 +31265,7 @@ ensure_fw4_include() {
 	nft list chain inet fw4 forward 2>/dev/null | grep -q "bytetube" && return 0
 	[ -f /usr/share/nftables.d/chain-pre/forward/50-bytetube.nft ] || return 0
 	log "перезагружаю firewall, чтобы подхватить правило forward"
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 }
 
 start_service() {
@@ -32093,7 +32119,7 @@ auto_set() {
 	grep -vF "$AUTO_TAG" "$CRON_FILE" > "$CRON_FILE.bt" 2>/dev/null
 	cat "$CRON_FILE.bt" > "$CRON_FILE"
 	rm -f "$CRON_FILE.bt"
-	[ "$when" = off ] || echo "${m:-0} ${h:-0} * * * /usr/libexec/bytetube/test.sh auto-tick >/dev/null 2>&1 $AUTO_TAG" >> "$CRON_FILE"
+	[ "$when" = off ] || _zm_cron_add "${m:-0} ${h:-0} * * * /usr/libexec/bytetube/test.sh auto-tick >/dev/null 2>&1 $AUTO_TAG"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	auto_json
@@ -32746,7 +32772,7 @@ do_doh_remove() {
 	_dn_canary_fix norestart
 	for r in $(uci -q -X show firewall | sed -n "s/^firewall\.\([^.=]*\)\.name='[^']*[Hh]ttps[-_ ]dns[-_ ]proxy[^']*'\$/\1/p" | sort -u); do uci -q delete "firewall.$r"; done
 	_fw_commit
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	_zm_cron_drop 'https-dns-proxy' "DoH"
 	_zm_rm_listed doh || rc=1
 	if [ "$(_dn_get ru off)" != off ]; then
@@ -33578,7 +33604,7 @@ _doh_fo_cron() {
 		grep -qxF "$line" "$CRON_FILE" 2>/dev/null && return 0
 		mkdir -p "$(dirname "$CRON_FILE")"; touch "$CRON_FILE"
 		grep -vF "$DOH_FO_CRON" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
-		echo "$line" >> "$CRON_FILE"
+		_zm_cron_add "$line"
 	else
 		grep -qF "$DOH_FO_CRON" "$CRON_FILE" 2>/dev/null || return 0
 		grep -vF "$DOH_FO_CRON" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
@@ -35608,8 +35634,97 @@ _st_masque_via() {
 	done
 	return 1
 }
+_st_mq_curl_err() {
+	case "$1" in
+		6) echo "не удалось найти адрес (DNS)" ;;
+		7) echo "соединение отклонено или заблокировано" ;;
+		28) echo "таймаут — api.cloudflareclient.com не отвечает с этой сети" ;;
+		35|51|58|60|77) echo "ошибка TLS/сертификата — поставьте ca-bundle (apk add ca-bundle / opkg install ca-bundle)" ;;
+		*) echo "curl код $1" ;;
+	esac
+}
+
+# Запрос к API Cloudflare с обходом: напрямую, только IPv4, через прокси, через живые туннели
+# $1 метод, $2 URL, $3 тело, $4 файл ответа, $5 токен (необязательно). Итог: MQ_CODE, MQ_VIA
+_st_mq_http() {
+	local meth="$1" url="$2" body="$3" out="$4" tok="$5" cfv="${6:-$STL_MASQUE_CFV}" route px rc ifs i n=0 dead=0 errf="$ST_MASQUE_DIR/curl.$$.err"
+	px="$(cat "$ST_MASQUE_DIR/proxy" 2>/dev/null | head -n 1)"; [ -n "$px" ] || px="${STL_MASQUE_PROXY:-}"
+	ifs="$(uci -q show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.proto='*\(amneziawg\|wireguard\)'*\$/\1/p")"
+	MQ_CODE=""; MQ_VIA=""; MQ_NET=0
+	for route in ${MQ_PREFER:-} direct v4 ${px:+proxy} $ifs; do
+		set --
+		case "$route" in
+			direct) ;;
+			v4) set -- -4 ;;
+			proxy) set -- --proxy "$px" ;;
+			*) [ -d "/sys/class/net/$route" ] || continue; set -- --interface "$route" ;;
+		esac
+		n=$((n+1)); rm -f "$out" "$errf"
+		MQ_CODE="$(curl -sS "$@" --connect-timeout 6 --max-time 25 -X "$meth" \
+			-H 'Content-Type: application/json; charset=UTF-8' \
+			-H 'User-Agent: WARP for Android' -H "CF-Client-Version: $cfv" \
+			-H 'Connection: Keep-Alive' -H 'Accept-Encoding: identity' \
+			${tok:+-H "Authorization: Bearer $tok"} \
+			-d "$body" -o "$out" -w '%{http_code}' "$url" 2>"$errf")"; rc=$?
+		case "$MQ_CODE" in
+			200|201) MQ_VIA="$route"; rm -f "$errf"; return 0 ;;
+			429|401|403)
+				if [ -z "${MQ_QUIET:-}" ] && { [ "$MQ_CODE" = 403 ] || [ "$MQ_CODE" = 401 ]; }; then echo "   Cloudflare: ответ $MQ_CODE ($route)"; fi
+				[ "$MQ_CODE" = 429 ] && { echo "   Cloudflare: слишком много запросов (HTTP 429) — подождите и повторите"; rm -f "$errf"; return 1; } ;;
+			''|000) dead=$((dead+1)); [ -n "${MQ_QUIET:-}" ] || echo "   путь $route: $(_st_mq_curl_err "$rc")" ;;
+			*) [ -n "${MQ_QUIET:-}" ] || echo "   путь $route: ответ $MQ_CODE" ;;
+		esac
+	done
+	rm -f "$errf"
+	[ "$n" -gt 0 ] && [ "$dead" -eq "$n" ] && MQ_NET=1
+	return 1
+}
+
+_st_masque_from_usque() {
+	local f="$1" pk pubpem id v4 v6 ep dev
+	[ -s "$f" ] || return 1
+	M_PRIV="$(jsonfilter -i "$f" -e '@.private_key' 2>/dev/null)"
+	pk="$(jsonfilter -i "$f" -e '@.endpoint_pub_key' 2>/dev/null)"
+	v4="$(jsonfilter -i "$f" -e '@.ipv4' 2>/dev/null)"; v6="$(jsonfilter -i "$f" -e '@.ipv6' 2>/dev/null)"
+	ep="$(jsonfilter -i "$f" -e '@.endpoint_v4' 2>/dev/null)"; id="$(jsonfilter -i "$f" -e '@.id' 2>/dev/null)"
+	pk="$(printf '%s' "$pk" | sed 's/\\n//g; /-----BEGIN PUBLIC KEY-----/d; /-----END PUBLIC KEY-----/d' | tr -d '[:space:]')"
+	v4="${v4%/*}"
+	[ -n "$M_PRIV" ] && [ -n "$pk" ] && [ -n "$v4" ] || { echo "   конфиг usque неполный: нужны private_key, endpoint_pub_key, ipv4"; return 1; }
+	_st_masque_b64ok "$pk" || { echo "   endpoint_pub_key в конфиге usque не похож на ключ P-256"; return 1; }
+	_st_masque_v4ok "$v4" || { echo "   ipv4 в конфиге usque некорректен: $v4"; return 1; }
+	( umask 077
+		{
+			printf 'private_key=%s\n' "$M_PRIV"
+			printf 'public_key=%s\n' "$pk"
+			printf 'address=%s\n' "$v4"
+			printf 'address6=%s\n' "${v6%/*}"
+			printf 'server=%s\n' "${ep%%:*}"
+			ep="${ep#*:}"
+			case "$ep" in ''|*[!0-9]*) ep="$STL_MASQUE_PORT" ;; esac
+			printf 'port=%s\n' "$ep"
+			printf 'device_id=%s\n' "$id"
+		} > "$ST_MASQUE_CRED"
+	) || return 1
+	chmod 600 "$ST_MASQUE_CRED" 2>/dev/null
+	echo "   ключи MASQUE взяты из конфига usque: адрес $v4"
+	return 0
+}
+
+_st_masque_usque_try() {
+	local ub cfg="$ST_MASQUE_DIR/usque.json"
+	# 1) положили готовый config.json от usque
+	[ -s "$ST_MASQUE_DIR/usque-config.json" ] && _st_masque_from_usque "$ST_MASQUE_DIR/usque-config.json" && return 0
+	# 2) usque стоит на роутере — регистрируем им
+	ub="$(command -v usque 2>/dev/null)"; [ -x "$ub" ] || ub=/usr/bin/usque
+	[ -x "$ub" ] || return 1
+	echo "   пробуем регистрацию через usque"
+	rm -f "$cfg"
+	( cd "$ST_MASQUE_DIR" && echo y | _zm_run 60 "$ub" register -c "$cfg" ) >/dev/null 2>&1
+	_st_masque_from_usque "$cfg"
+}
+
 _st_masque_register() {
-	local reg="$ST_MASQUE_DIR/reg.$$.json" code id tok wg ser tos pk v4 v6 ep epp eph via pair api cfv ok="" tool pre msg base
+	local reg="$ST_MASQUE_DIR/reg.$$.json" code id tok wg ser tos pk v4 v6 ep epp eph via pair api cfv ok="" tool pre msg base net=""
 	tool="$(command -v openssl 2>/dev/null)"
 	mkdir -p "$ST_MASQUE_DIR"
 	_st_masque_keygen || return 1
@@ -35625,12 +35740,10 @@ _st_masque_register() {
 		[ -n "$cfv" ] || cfv="$STL_MASQUE_CFV"
 		api="${api%/reg}"; base="$(_st_masque_base "$api")"
 		rm -f "$reg"
-		code="$(curl -s ${via:+--interface "$via"} --connect-timeout 6 --max-time 25 -X POST \
-			-H 'Content-Type: application/json; charset=UTF-8' \
-			-H 'User-Agent: WARP for Android' -H "CF-Client-Version: $cfv" \
-			-H 'Accept-Encoding: identity' \
-			-d "{\"key\":\"$wg\",\"key_type\":\"curve25519\",\"tunnel_type\":\"wireguard\",\"fcm_token\":\"\",\"install_id\":\"\",\"locale\":\"en_US\",\"model\":\"PC\",\"os_version\":\"\",\"serial_number\":\"$ser\",\"tos\":\"$tos\"}" \
-			-o "$reg" -w '%{http_code}' "$base" 2>/dev/null)"
+		MQ_PREFER="$via"; MQ_QUIET=1
+		if _st_mq_http POST "$base" "{\"key\":\"$wg\",\"key_type\":\"curve25519\",\"tunnel_type\":\"wireguard\",\"fcm_token\":\"\",\"install_id\":\"\",\"locale\":\"en_US\",\"model\":\"PC\",\"os_version\":\"\",\"serial_number\":\"$ser\",\"tos\":\"$tos\"}" "$reg" "" "$cfv"; then code=200; else code="${MQ_CODE:-000}"; fi
+		MQ_PREFER=""; MQ_QUIET=""
+		[ "$MQ_NET" = 1 ] && { net=1; echo "   api.cloudflareclient.com недоступен ни напрямую, ни через IPv4, прокси и туннели (проверьте DNS, ca-bundle, блокировку провайдера)"; rm -f "$reg"; break; }
 		case "$code" in
 			200|201) ;;
 			429) echo "   Cloudflare: слишком много запросов (HTTP 429) — попробуйте позже"; rm -f "$reg"; return 1 ;;
@@ -35646,12 +35759,9 @@ _st_masque_register() {
 		[ -n "$id" ] && [ -n "$tok" ] || { rm -f "$reg"; continue; }
 		[ "${#id}" -le 64 ] && [ "${#tok}" -le 128 ] || { rm -f "$reg"; continue; }
 		rm -f "$reg"
-		code="$(curl -s ${via:+--interface "$via"} --connect-timeout 6 --max-time 25 -X PATCH \
-			-H 'Content-Type: application/json; charset=UTF-8' \
-			-H 'User-Agent: WARP for Android' -H "CF-Client-Version: $cfv" \
-			-H 'Accept-Encoding: identity' -H "Authorization: Bearer $tok" \
-			-d "{\"key\":\"$M_PUB\",\"key_type\":\"secp256r1\",\"tunnel_type\":\"masque\"}" \
-			-o "$reg" -w '%{http_code}' "$base/$id" 2>/dev/null)"
+		MQ_PREFER="$via"; MQ_QUIET=1
+		if _st_mq_http PATCH "$base/$id" "{\"key\":\"$M_PUB\",\"key_type\":\"secp256r1\",\"tunnel_type\":\"masque\"}" "$reg" "$tok" "$cfv"; then code=200; else code="${MQ_CODE:-000}"; fi
+		MQ_PREFER=""; MQ_QUIET=""
 		case "$code" in
 			200|201) ok=1 ;;
 			*) msg="$(jsonfilter -i "$reg" -e '@.errors[0].message' 2>/dev/null)"; echo "   PATCH $api/$id: HTTP ${code:-000}${msg:+ — $msg}"; rm -f "$reg"; continue ;;
@@ -35666,7 +35776,13 @@ _st_masque_register() {
 		STL_MASQUE_PATH="$api"
 		break
 	done
-	[ -n "$ok" ] || { echo "   Cloudflare не выдал ключи ни через одну версию API — смотрите ответы выше"; rm -f "$reg"; return 1; }
+	if [ -z "$ok" ]; then
+		rm -f "$reg"
+		_st_masque_usque_try && return 0
+		if [ -n "$net" ]; then echo "   Выход: положите $ST_MASQUE_DIR/usque-config.json (config.json от «usque register» с ПК/через VPN) или адрес прокси одной строкой в $ST_MASQUE_DIR/proxy (socks5h://host:port)"
+		else echo "   Cloudflare не выдал ключи ни через одну версию API — смотрите ответы выше"; fi
+		return 1
+	fi
 	pk=""; v4=""; v6=""
 	for pre in '@.result' '@'; do
 		pk="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].public_key" 2>/dev/null)"
@@ -35825,7 +35941,7 @@ _st_ext_fwd() {
 		uci set "firewall.$ST_EXT_FWD.dest=$z"
 		_fw_commit
 		_st_own "fw $ST_EXT_FWD"
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 		_rb_say "Разрешаем устройствам сети ходить в зону «$z» интерфейса $i"
 	fi
 	[ -n "$s" ] && [ "$(uci -q get "firewall.$s.masq")" != 1 ] && _rb_warn "В зоне «$z» выключен маскарадинг (NAT) — без него сайты через $i не откроются. Включите его в Сеть → Межсетевой экран"
@@ -35837,7 +35953,7 @@ _st_ext_release_fwd() {
 	uci -q delete "firewall.$ST_EXT_FWD"
 	_fw_commit
 	sed -i "\|^fw $ST_EXT_FWD\$|d" "$ST_OWNED" 2>/dev/null
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	return 0
 }
 
@@ -37273,7 +37389,7 @@ _st_cron_set() {
 	mkdir -p "$(dirname "$CRON_FILE")"
 	touch "$CRON_FILE"
 	sed -i "\\|$ST_CRON_TAG|d" "$CRON_FILE"
-	[ -n "$spec" ] && echo "$spec $ST_CRON_CMD $ST_CRON_TAG" >> "$CRON_FILE"
+	[ -n "$spec" ] && _zm_cron_add "$spec $ST_CRON_CMD $ST_CRON_TAG"
 	if [ -n "$spec" ] && [ -d "$ST_DIR" ]; then echo "$keep" > "$ST_CRON_KEEP"; else rm -f "$ST_CRON_KEEP"; fi
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
@@ -37852,7 +37968,7 @@ do_steer_warp_remove() {
 			for wi in $z; do uci add_list "firewall.$ST_WARP_ZONE.network=$wi"; done
 		fi
 		_fw_commit
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 	fi
 	_st_wfix_set off >/dev/null 2>&1; _st_wfix_cron
 	e="$(cat "$ST_EXIT" 2>/dev/null)"
@@ -38049,7 +38165,7 @@ _st_wfix_cron() {
 	mkdir -p "$(dirname "$CRON_FILE")"
 	touch "$CRON_FILE"
 	sed -i "\\|$ST_WFIX_TAG|d" "$CRON_FILE"
-	[ -n "$want" ] && echo "$want" >> "$CRON_FILE"
+	[ -n "$want" ] && _zm_cron_add "$want"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
@@ -38273,7 +38389,7 @@ _st_lists_cron_sync() {
 		[ -n "$cur" ] || return 0
 	fi
 	grep -vF "$ST_LISTS_TAG" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
-	[ -n "$line" ] && echo "$line" >> "$CRON_FILE"
+	[ -n "$line" ] && _zm_cron_add "$line"
 	[ -n "$ZM_NO_CRON_RESTART" ] && return 0
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
@@ -38522,7 +38638,7 @@ _do_steer_remove_core() {
 		uci -q delete "firewall.$ST_WARP_ZONE"
 		uci -q delete "firewall.${ST_WARP_ZONE}_fwd"
 		_fw_commit
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 		echo "   ✓ Зона файрвола туннеля убрана"
 	fi
 	if grep -qF "$ST_CRON_TAG" "$CRON_FILE" 2>/dev/null || grep -qF "# zm-subupd" "$CRON_FILE" 2>/dev/null || grep -qF "$ST_WFIX_TAG" "$CRON_FILE" 2>/dev/null || grep -qF "$ST_PING_TAG" "$CRON_FILE" 2>/dev/null || grep -qF "$ST_LISTS_TAG" "$CRON_FILE" 2>/dev/null; then
@@ -38535,7 +38651,7 @@ _do_steer_remove_core() {
 		uci -q delete "firewall.$ST_VPN_ZONE"
 		uci -q delete "firewall.${ST_VPN_ZONE}_fwd"
 		_fw_commit
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 		sed -i "/^fw $ST_VPN_ZONE\$/d" "$ST_OWNED" 2>/dev/null
 	fi
 	for p in $(sed -n 's/^pkg \(steer[a-z0-9-]*\)$/\1/p' "$ST_OWNED" 2>/dev/null); do pkgs="$pkgs $p"; done
@@ -39723,7 +39839,7 @@ _st_vpn_zone() {
 			for d in $(_st_vpn_devs_all); do
 				case "$have" in *" $d "*) ;; *) uci add_list "firewall.$ST_VPN_ZONE.device=$d"; ch=1 ;; esac
 			done
-			[ "$ch" = 1 ] && { _fw_commit; /etc/init.d/firewall reload >/dev/null 2>&1; }
+			[ "$ch" = 1 ] && { _fw_commit; _zm_fw_reload >/dev/null 2>&1; }
 			_zm_fwd_fix "${ST_VPN_ZONE}_fwd"
 			_st_fw_check $(_st_vpn_devs_all)
 			return 0
@@ -39741,7 +39857,7 @@ _st_vpn_zone() {
 		uci set "firewall.${ST_VPN_ZONE}_fwd.dest=$ST_VPN_ZONE"
 		_fw_commit
 		_st_own "fw $ST_VPN_ZONE"
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 		_st_fw_check $(_st_vpn_devs_all)
 	else
 		_st_owns "fw $ST_VPN_ZONE" || return 0
@@ -39749,7 +39865,7 @@ _st_vpn_zone() {
 		uci -q delete "firewall.$ST_VPN_ZONE"
 		uci -q delete "firewall.${ST_VPN_ZONE}_fwd"
 		_fw_commit
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 		sed -i "/^fw $ST_VPN_ZONE\$/d" "$ST_OWNED" 2>/dev/null
 	fi
 }
@@ -40691,7 +40807,7 @@ _st_sub_auto_set() {
 	mkdir -p "$(dirname "$CRON_FILE")"
 	touch "$CRON_FILE"
 	sed -i "\\|$ST_SUB_TAG|d" "$CRON_FILE"
-	[ -n "$spec" ] && echo "$spec /opt/zapret-manager-luci/backend.sh steer_action sub_refresh x >/dev/null 2>&1 $ST_SUB_TAG" >> "$CRON_FILE"
+	[ -n "$spec" ] && _zm_cron_add "$spec /opt/zapret-manager-luci/backend.sh steer_action sub_refresh x >/dev/null 2>&1 $ST_SUB_TAG"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	printf '{"ok":true}\n'
@@ -41128,7 +41244,7 @@ _st_ping_cron() {
 	[ -z "$want" ] && [ -z "$had" ] && return 0
 	mkdir -p "$(dirname "$CRON_FILE")"; touch "$CRON_FILE"
 	sed -i "\\|$ST_PING_TAG|d" "$CRON_FILE"
-	[ -n "$want" ] && echo "$want" >> "$CRON_FILE"
+	[ -n "$want" ] && _zm_cron_add "$want"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
@@ -41643,7 +41759,7 @@ _st_lan_fw() {
 		sed -i "\\|^fw $r\$|d" "$ST_OWNED" 2>/dev/null
 		ch=1
 	done
-	[ "$ch" = 1 ] && { _fw_commit; /etc/init.d/firewall reload >/dev/null 2>&1; }
+	[ "$ch" = 1 ] && { _fw_commit; _zm_fw_reload >/dev/null 2>&1; }
 	return 0
 }
 
@@ -42299,7 +42415,7 @@ _awf_cron() {
 	fi
 	mkdir -p "$(dirname "$CRON_FILE")"; touch "$CRON_FILE"
 	sed -i "\\|$AWF_TAG|d" "$CRON_FILE"
-	[ -n "$want" ] && echo "$want" >> "$CRON_FILE"
+	[ -n "$want" ] && _zm_cron_add "$want"
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
 }
@@ -42943,7 +43059,7 @@ do_awg_create() {
 		uci set "firewall.zmawg_${name}_fwd.src=$(_zm_lan_zone)"
 		uci set "firewall.zmawg_${name}_fwd.dest=$zone"
 		_fw_commit
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 	fi
 	[ "$route" = 1 ] && echo "!! Весь трафик роутера пойдёт через $name. Упадёт туннель — пропадёт интернет"
 	_awg_say "Поднимаем $name"
@@ -43144,7 +43260,7 @@ _awg_delete() {
 		done
 	fi
 	_fw_commit
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	ubus call network reload >/dev/null 2>&1
 	sed -i "/^$i\$/d" "$AWG_DIR/owned" 2>/dev/null
 }
@@ -43464,7 +43580,7 @@ _watch_cron() {
 	mkdir -p /etc/crontabs 2>/dev/null
 	[ -f "$CRON_FILE" ] || : > "$CRON_FILE"
 	sed -i '/# zm-rpcd-watch$/d' "$CRON_FILE"
-	[ "$1" = on ] && _watch_line >> "$CRON_FILE"
+	[ "$1" = on ] && _zm_cron_add "$(_watch_line)"
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
 }
@@ -44701,7 +44817,7 @@ _ab_stats_cron() {
 		grep -qxF "$line" "$CRON_FILE" 2>/dev/null && return 0
 		mkdir -p "$(dirname "$CRON_FILE")"; touch "$CRON_FILE"
 		grep -vF "$AB_STATS_CRON" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
-		echo "$line" >> "$CRON_FILE"
+		_zm_cron_add "$line"
 	else
 		grep -qF "$AB_STATS_CRON" "$CRON_FILE" 2>/dev/null || return 0
 		grep -vF "$AB_STATS_CRON" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
@@ -45311,7 +45427,7 @@ _ab_cron_sync() {
 		grep -qxF "$line" "$CRON_FILE" 2>/dev/null && return 0
 		mkdir -p "$(dirname "$CRON_FILE")"; touch "$CRON_FILE"
 		grep -vF "$AB_CRON_TAG" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
-		echo "$line" >> "$CRON_FILE"
+		_zm_cron_add "$line"
 		/etc/init.d/cron restart >/dev/null 2>&1
 	else
 		grep -qF "$AB_CRON_TAG" "$CRON_FILE" 2>/dev/null || return 0
