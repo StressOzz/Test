@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.140
+# Version: 5.141
 ZM_VERSION_EOF
 set -e
 
@@ -6762,6 +6762,11 @@ STL_MASQUE_PORT=443
 ST_MASQUE_DIR="$ST_DIR/masque"
 ST_MASQUE_CRED="$ST_MASQUE_DIR/creds"
 ST_MASQUE_ON="$ST_MASQUE_DIR/on"
+# Настройки MASQUE (порт входа, точка входа, SNI рукопожатия, проверка рукопожатия) — отдельно от creds:
+# там ключи и адреса, выданные Cloudflare, и перезапись creds не должна терять выбор пользователя.
+ST_MASQUE_SET="$ST_MASQUE_DIR/settings"
+# Порты, которые Cloudflare слушает для MASQUE. 443 провайдеры режут чаще всего (QUIC), 500/1701/4500 — запасные.
+STL_MASQUE_PORTS="443 500 1701 4500 4443 8443 8095"
 # Устройство туннеля MASQUE создаёт ядро steer, а не netifd: имя = имя выхода (zm_masque).
 # В firewall его добавляем списком device в свою зону (как туннели VPN), с masq=1: у вида masque
 # нет умения self-nat (см. caps), без маскарадинга ответы из туннеля не вернутся — ядро steer
@@ -8295,6 +8300,7 @@ do_steer_apply() {
 	_st_phase check
 	sleep 2
 	_st_selfcheck
+	_st_masque_heal
 	_rb_say "Готово"
 }
 
@@ -9155,7 +9161,7 @@ steer_action() {
 			;;
 		autorestart) _st_cron_set "$mode" ;;
 		lan_list) steer_lan_list ;;
-		masque_status|masque_register|masque_remove) stl_masque_action "$action" "$mode" ;;
+		masque_status|masque_register|masque_remove|masque_set|masque_autoport) stl_masque_action "$action" "$mode" ;;
 		spec_history) _stl_hist_json ;;
 		spec_restore) _stl_hist_restore "$mode" ;;
 		fw_check)
@@ -35539,26 +35545,49 @@ _st_masque_b64ok() {
 _st_masque_v4ok() { printf '%s' "$1" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; }
 _st_masque_have() { [ -s "$ST_MASQUE_CRED" ] && [ -n "$(_st_masque_val private_key)" ] && [ -n "$(_st_masque_val public_key)" ] && [ -n "$(_st_masque_val address)" ]; }
 _st_masque_on() { [ -f "$ST_MASQUE_ON" ] && _st_masque_have; }
-_st_masque_srv() { local v; v="$(_st_masque_val server)"; [ -n "$v" ] || v="$STL_MASQUE_SRV"; printf '%s' "$v"; }
-_st_masque_port() { local v; v="$(_st_masque_val port)"; case "$v" in ''|*[!0-9]*) v="$STL_MASQUE_PORT" ;; esac; printf '%s' "$v"; }
+_st_masque_setv() { sed -n "s/^$1=//p" "$ST_MASQUE_SET" 2>/dev/null | head -n 1; }
+_st_masque_srv() {
+	local v; v="$(_st_masque_setv server)"
+	[ -n "$v" ] || v="$(_st_masque_val server)"
+	[ -n "$v" ] || v="$STL_MASQUE_SRV"
+	printf '%s' "$v"
+}
+_st_masque_port() {
+	# port=auto в настройках — «подбирать»: берём последний удачный (port_ok).
+	# Настроек нет или порт не задан — порт, который выдала Cloudflare (creds), иначе 443.
+	local v; v="$(_st_masque_setv port)"
+	case "$v" in auto) v="$(_st_masque_setv port_ok)" ;; esac
+	case "$v" in ''|*[!0-9]*) v="$(_st_masque_val port)" ;; esac
+	case "$v" in ''|*[!0-9]*) v="$STL_MASQUE_PORT" ;; esac
+	printf '%s' "$v"
+}
+_st_masque_sni() { _st_masque_setv sni; }
+_st_masque_autoport() { case "$(_st_masque_setv port)" in auto) echo 1 ;; *) echo 0 ;; esac; }
+_st_masque_probe() { case "$(_st_masque_setv probe)" in 0|off|no) echo 0 ;; *) echo 1 ;; esac; }
 
 _st_masque_json() {
-	local priv pub a4 a6 srv port t
+	local priv pub a4 a6 srv port sni t
 	_st_masque_on || return 0
 	priv="$(_st_masque_val private_key)"; pub="$(_st_masque_val public_key)"
 	a4="$(_st_masque_val address)"; a6="$(_st_masque_val address6)"
-	srv="$(_st_masque_srv)"; port="$(_st_masque_port)"
+	srv="$(_st_masque_srv)"; port="$(_st_masque_port)"; sni="$(_st_masque_sni)"
 	t="\"$STL_MASQUE_OUT\":{\"kind\":\"tunnel\",\"protocol\":\"masque\",\"private_key\":$(_stl_js "$priv"),\"public_key\":$(_stl_js "$pub"),\"address\":$(_stl_js "$a4")"
 	[ -n "$a6" ] && t="$t,\"address6\":$(_stl_js "$a6")"
-	t="$t,\"server\":$(_stl_js "$srv"),\"port\":$port,\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"$(_stl_tq "" "$STL_MASQUE_OUT")}"
+	t="$t,\"server\":$(_stl_js "$srv"),\"port\":$port"
+	[ -n "$sni" ] && t="$t,\"sni\":$(_stl_js "$sni")"
+	t="$t,\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"$(_stl_tq "" "$STL_MASQUE_OUT")}"
 	printf '%s' "$t"
 }
 
 _st_masque_status_json() {
-	local on=false have=false
+	local on=false have=false auto=false probe=false
 	_st_masque_have && have=true
 	_st_masque_on && on=true
-	printf '{"on":%s,"have":%s,"server":"%s","port":%s,"address":"%s"}' "$on" "$have" "$(esc "$(_st_masque_srv)")" "$(_st_masque_port)" "$(esc "$(_st_masque_val address)")"
+	[ "$(_st_masque_autoport)" = 1 ] && auto=true
+	[ "$(_st_masque_probe)" = 1 ] && probe=true
+	printf '{"on":%s,"have":%s,"server":"%s","port":%s,"address":"%s","sni":"%s","auto":%s,"probe":%s,"ports":"%s"}' \
+		"$on" "$have" "$(esc "$(_st_masque_srv)")" "$(_st_masque_port)" "$(esc "$(_st_masque_val address)")" \
+		"$(esc "$(_st_masque_sni)")" "$auto" "$probe" "$STL_MASQUE_PORTS"
 }
 
 _st_masque_zone() {
@@ -35893,7 +35922,14 @@ do_steer_masque_register() {
 	[ -f "$ST_OFF" ] && { _rb_say "Ключи MASQUE сохранены — Steer выключен, MASQUE включится вместе с ним"; return 0; }
 	[ -z "$(_st_blocker)" ] || { _rb_say "Ключи MASQUE сохранены — применим, когда ядро steer освободится"; return 0; }
 	_st_work || { _rb_say "Ключи MASQUE сохранены — выберите сервисы, чтобы пустить их через MASQUE"; return 0; }
-	_st_apply
+	_st_apply || return 1
+	# Порт, который выдал Cloudflare, может не пройти: провайдеры режут UDP/443 (QUIC).
+	# Тогда сразу подбираем рабочий порт — без ручной правки spec.json.
+	[ "$(_st_masque_probe)" = 1 ] || return 0
+	_st_masque_in_spec || return 0
+	_st_masque_wait_up 14 && return 0
+	_rb_say "MASQUE не поднялся на порту $(_st_masque_port) — подбираем рабочий порт"
+	_st_masque_autoport_run
 }
 
 do_steer_masque_remove() {
@@ -35912,6 +35948,133 @@ do_steer_masque_remove() {
 	_st_apply
 }
 
+# ---- настройки MASQUE: порт входа, точка входа, SNI рукопожатия -----------------------------
+# Файл $ST_MASQUE_SET (0600), строки key=value:
+#   port=auto|1..65535   порт входа; auto — подбирать перебором (результат в port_ok)
+#   port_ok=1..65535     последний порт, где рукопожатие прошло (нужен только при port=auto)
+#   server=              точка входа; пусто — 162.159.198.1 (или выданная Cloudflare при регистрации)
+#   sni=                 SNI рукопожатия; пусто — consumer-masque.cloudflareclient.com
+#   probe=0|1            после применения проверять, что туннель поднялся (1 — по умолчанию)
+_st_masque_port_ok() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+_st_masque_host_ok() {
+	case "$1" in ''|*[!A-Za-z0-9.-]*) return 1 ;; esac
+	printf '%s' "$1" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' || return 1
+	printf '%s' "$1" | grep -q '\.\.' && return 1
+	[ "${#1}" -le 253 ]
+}
+_st_masque_set_write() {    # $1=port(auto|N) $2=server $3=sni $4=probe(0|1) $5=port_ok
+	local d="$ST_MASQUE_DIR" f
+	mkdir -p "$d" 2>/dev/null || return 1
+	f="$ST_MASQUE_SET.$$"
+	( umask 077
+		{
+			printf 'port=%s\n' "$1"
+			printf 'port_ok=%s\n' "$5"
+			printf 'server=%s\n' "$2"
+			printf 'sni=%s\n' "$3"
+			printf 'probe=%s\n' "$4"
+		} > "$f" ) || { rm -f "$f"; return 1; }
+	mv -f "$f" "$ST_MASQUE_SET" || { rm -f "$f"; return 1; }
+	chmod 600 "$ST_MASQUE_SET" 2>/dev/null
+	return 0
+}
+_st_masque_ports_order() {   # текущий порт первым, дальше остальные из списка; $1 — порт, который уже не подошёл
+	local cur p seen=" " skip="${1:-}"
+	cur="$(_st_masque_port)"
+	for p in $cur $STL_MASQUE_PORTS; do
+		[ -n "$skip" ] && [ "$p" = "$skip" ] && continue
+		case "$seen" in *" $p "*) continue ;; esac
+		seen="$seen$p "
+		printf '%s ' "$p"
+	done
+}
+_st_masque_wait_up() {       # $1 — сколько секунд ждать; 0 — выход MASQUE есть и он поднят
+	local n="${1:-14}" i=0
+	while [ "$i" -lt "$n" ]; do
+		if stl_state masque && [ "$STL_UP" = true ]; then return 0; fi
+		sleep 1; i=$((i + 1))
+	done
+	return 1
+}
+_st_masque_in_spec() { grep -q "\"$STL_MASQUE_OUT\":" "$STL_SPEC" 2>/dev/null; }
+_st_masque_apply() { _st_spec_quick || _st_apply; }
+_st_masque_autoport_run() {
+	local p ok="" probe srv sni prev skip="${1:-}"
+	probe="$(_st_masque_probe)"; srv="$(_st_masque_setv server)"; sni="$(_st_masque_setv sni)"
+	prev="$(_st_masque_setv port_ok)"
+	[ "$skip" = "$prev" ] && skip=""
+	_rb_say "Подбираем порт MASQUE — перебираем: $STL_MASQUE_PORTS"
+	for p in $(_st_masque_ports_order "$skip"); do
+		_st_masque_set_write auto "$srv" "$sni" "$probe" "$p" || { echo "ОШИБКА: не удалось сохранить настройки в $ST_MASQUE_SET"; return 1; }
+		_rb_say "Порт $p: проверяем рукопожатие…"
+		if _st_masque_apply && _st_masque_wait_up 14; then ok="$p"; break; fi
+		_rb_say "Порт $p: рукопожатие не прошло"
+	done
+	if [ -z "$ok" ]; then
+		# ничего не нашли — возвращаем прежний выбор, чтобы не оставить заведомо нерабочий порт
+		_st_masque_set_write auto "$srv" "$sni" "$probe" "$prev"
+		[ -n "$prev" ] && _st_masque_apply
+		echo "ОШИБКА: ни один порт не подошёл ($STL_MASQUE_PORTS) — рукопожатие MASQUE не проходит. Проверьте точку входа, SNI и сеть."
+		return 1
+	fi
+	_rb_say "MASQUE поднят на порту $ok — порт запомнен"
+	return 0
+}
+
+_st_masque_heal() {          # после apply/перезапуска: порт «авто», а туннель не поднялся — подобрать рабочий
+	_st_masque_on || return 0
+	[ "$(_st_masque_autoport)" = 1 ] || return 0
+	_st_masque_in_spec || return 0
+	_st_masque_wait_up 14 && return 0
+	_rb_say "MASQUE не поднялся на порту $(_st_masque_port) — подбираем рабочий порт"
+	_st_masque_autoport_run "$(_st_masque_port)"
+}
+
+do_steer_masque_set() {
+	local arg="$1" port="" srv="" sni="" probe="" kv pv
+	_st_phase rules
+	mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
+	for kv in $(printf '%s' "$arg" | tr '|' ' '); do
+		case "$kv" in
+			port=*) port="${kv#port=}" ;;
+			server=*) srv="${kv#server=}" ;;
+			sni=*) sni="${kv#sni=}" ;;
+			probe=*) probe="${kv#probe=}" ;;
+		esac
+	done
+	case "$port" in
+		auto) ;;
+		'') echo "ОШИБКА: настройки MASQUE не переданы"; return 1 ;;
+		*) _st_masque_port_ok "$port" || { echo "ОШИБКА: порт «$port» — нужно число от 1 до 65535 или «авто»"; return 1; } ;;
+	esac
+	[ -z "$srv" ] || _st_masque_host_ok "$srv" || { echo "ОШИБКА: точка входа «$srv» не похожа на адрес или имя"; return 1; }
+	[ -z "$sni" ] || _st_masque_host_ok "$sni" || { echo "ОШИБКА: SNI «$sni» не похож на имя"; return 1; }
+	case "$probe" in 0|off|no) probe=0 ;; *) probe=1 ;; esac
+	pv=""; [ "$port" = auto ] && pv="$(_st_masque_setv port_ok)"
+	_st_masque_set_write "$port" "$srv" "$sni" "$probe" "$pv" || { echo "ОШИБКА: не удалось сохранить настройки в $ST_MASQUE_SET"; return 1; }
+	_rb_say "Настройки MASQUE сохранены: порт $([ "$port" = auto ] && echo «подбирать» || echo "$port")$([ -n "$srv" ] && echo ", точка входа $srv")$([ -n "$sni" ] && echo ", SNI $sni")"
+	_st_masque_on || return 0
+	_st_installed && [ ! -f "$ST_OFF" ] && [ -z "$(_st_blocker)" ] || { _rb_say "MASQUE сейчас не запущен — настройки применятся, когда он заработает"; return 0; }
+	_st_masque_in_spec || { _rb_say "MASQUE сейчас не выбран выходом — настройки применятся при включении"; return 0; }
+	if [ "$port" = auto ]; then _st_masque_autoport_run; return $?; fi
+	_st_masque_apply || { echo "ОШИБКА: правила не применились"; return 1; }
+	[ "$probe" = 1 ] || return 0
+	if _st_masque_wait_up 14; then
+		_rb_say "MASQUE поднят: $(_st_masque_srv):$(_st_masque_port)"
+		return 0
+	fi
+	echo "ОШИБКА: MASQUE не поднялся за 14 с на порту $port — рукопожатие не прошло. Нажмите «Подобрать порт» или выберите другой порт."
+	return 1
+}
+
+do_steer_masque_autoport() {
+	_st_phase rules
+	_st_masque_on || { echo "ОШИБКА: ключи MASQUE ещё не получены — сначала «Получить ключи WARP»"; return 1; }
+	_st_installed && [ ! -f "$ST_OFF" ] && [ -z "$(_st_blocker)" ] || { echo "ОШИБКА: Steer не запущен — подбирать порт нечего"; return 1; }
+	_st_masque_in_spec || { echo "ОШИБКА: MASQUE сейчас не выбран выходом — включите MASQUE и повторите"; return 1; }
+	_st_masque_autoport_run
+}
+
 stl_masque_action() {
 	local a="$1"
 	case "$a" in
@@ -35925,6 +36088,14 @@ stl_masque_action() {
 		masque_remove)
 			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
 			job_start steer do_steer_masque_remove ;;
+		masque_set)
+			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
+			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+			job_start steer do_steer_masque_set "$2" ;;
+		masque_autoport)
+			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
+			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+			job_start steer do_steer_masque_autoport ;;
 		*) echo '{"error":"неизвестное действие"}'; return 1 ;;
 	esac
 }
@@ -37405,6 +37576,7 @@ _st_cron_restart() {
 	for i in $(awk '{print $1}' "$ST_WARP_UP" 2>/dev/null); do ifup "$i"; done
 	sleep 15
 	stl_restart
+	_st_masque_heal
 }
 
 _st_cron_refresh() {
@@ -60747,7 +60919,7 @@ return view.extend({
 				connCard.appendChild(row('MASQUE', E('span', { 'class': 'zm-st-line' }, [
 					badge(mq.on ? 'zm-ok' : mq.have ? 'zm-warn' : 'zm-off', mq.on ? 'включён' : mq.have ? 'выключен' : 'ключей нет'),
 					E('b', {}, 'WARP через HTTP/3'),
-					mq.have ? E('span', {}, [ mq.address || '', ' · ', (mq.server || '') + ':' + mq.port ]) : E([])
+					mq.have ? E('span', {}, [ mq.address || '', ' · ', (mq.server || '') + ':' + mq.port + (mq.auto ? ' · порт подбирается' : '') + (mq.sni ? ' · SNI ' + mq.sni : '') ]) : E([])
 				])));
 				connCard.appendChild(E('p', { 'class': 'zm-hint' }, mq.have
 					? 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP): работает там, где UDP закрыт. Ключи хранятся только на роутере.'
@@ -60766,8 +60938,36 @@ return view.extend({
 					} }, 'Пересоздать') : E([]),
 					mq.have ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
 						zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
-					} }, 'Удалить') : E([])
-				]));
+					} }, 'Удалить') : E([]),
+						mq.have ? E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
+							var pm0 = mq.auto ? 'auto' : 'fixed', curPort = String(mq.port || '443');
+							zm.dialog({ title: 'Настройки MASQUE', okText: 'Сохранить',
+								intro: 'Порт и точка входа, по которым идёт рукопожатие MASQUE. Если провайдер режет UDP (чаще всего это 443), выберите «подбирать автоматически» — панель переберёт порты Cloudflare и оставит рабочий.',
+								blocks: [
+									{ type: 'choice', id: 'pm', title: 'Порт входа', value: pm0, options: [
+										{ id: 'auto', label: 'Подбирать автоматически', hint: 'Перебрать ' + String(mq.ports || '443 500 1701 4500 4443 8443 8095').split(' ').join(', ') + ' и оставить тот, где рукопожатие прошло' },
+										{ id: 'fixed', label: 'Указать порт', hint: 'Жёстко заданный порт — например 500 или 1701, если 443 у вас закрыт' }
+									] },
+									{ type: 'input', id: 'port', title: 'Порт', value: curPort, placeholder: '443', show: function(v) { return v.pm === 'fixed'; } },
+									{ type: 'input', id: 'server', title: 'Точка входа', value: mq.server || '', placeholder: '162.159.198.1', hint: 'Пусто — 162.159.198.1. Cloudflare для MASQUE: 162.159.198.1 и 162.159.198.2' },
+									{ type: 'input', id: 'sni', title: 'SNI рукопожатия', value: mq.sni || '', placeholder: 'consumer-masque.cloudflareclient.com', hint: 'Пусто — по умолчанию. Меняют, если рукопожатие режут по имени' },
+									{ type: 'switch', id: 'probe', label: 'Проверять рукопожатие', hint: 'После сохранения убедиться, что туннель поднялся, и если нет — подобрать рабочий порт', value: mq.probe !== false }
+								],
+								canOk: function(v) {
+									if (v.pm === 'fixed') { var p = String(v.port || '').replace(/\s+/g, ''); if (!/^[0-9]+$/.test(p) || +p < 1 || +p > 65535) return false; }
+									return true;
+								}
+							}).then(function(v) {
+								if (!v) return;
+								var p = v.pm === 'auto' ? 'auto' : String(v.port || '').replace(/\s+/g, '');
+								var arg = 'port=' + p + '|server=' + String(v.server || '').replace(/[^A-Za-z0-9.-]/g, '') + '|sni=' + String(v.sni || '').replace(/[^A-Za-z0-9.-]/g, '') + '|probe=' + (v.probe ? '1' : '0');
+								act('masque_set', arg, 'Применяем настройки MASQUE');
+							});
+						} }, 'Настройки') : E([]),
+						mq.have ? E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
+							act('masque_autoport', '', 'Подбираем порт MASQUE — перебираем порты Cloudflare');
+						} }, 'Подобрать порт') : E([])
+					]));
 			} else if (kind === 'vpn') {
 				var vp = main ? null : s.vpn || {};
 				if (main ? !data.has_sub : !vp.has) connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Подписки ещё нет — добавьте её ниже. ' + (main ? 'После этого сервисы пойдут через VPN.' : 'У каждой VPN-секции своя подписка и свой выбор сервера.')));
