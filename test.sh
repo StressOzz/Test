@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.150
+# Version: 5.151
 ZM_VERSION_EOF
 set -e
 
@@ -3162,7 +3162,24 @@ _zc_drop() {
 _nfq_names() {
 	_nfq_opt_body | awk -v S="$ZC_START_RX" -v E="$ZC_END_RX" 'tolower($0) ~ S { c = 1; next } c { if (tolower($0) ~ E) c = 0; next } /^#/ { print }'
 }
-_udp443_on() { case "$ZM_UDP" in 1) return 0 ;; 0) return 1 ;; esac; _nfq_opt_body | grep -qx -- '--filter-udp=443'; }
+# «блок QUIC для YouTube» — отдельный профиль UDP 443 без метки MASQUE.
+# У блока MASQUE свой UDP-профиль на 443 (и альтернативных портах), его считать нельзя.
+_udp443_on() {
+	case "$ZM_UDP" in 1) return 0 ;; 0) return 1 ;; esac
+	[ -n "${ZO_MASQUE_MK:-}" ] || ZO_MASQUE_MK='^#[ \t]*MASQUE[ \t]*$'
+	[ -n "${ZO_MASQUE_API:-}" ] || ZO_MASQUE_API='^--hostlist-domains=api[.]cloudflareclient[.]com,cloudflareclient[.]com$'
+	[ -n "${ZO_MASQUE_MQ:-}" ] || ZO_MASQUE_MQ='^--hostlist-domains=consumer-masque[.]cloudflareclient[.]com$'
+	_nfq_opt_body | awk -v MK="$ZO_MASQUE_MK" -v API="$ZO_MASQUE_API" -v MQ="$ZO_MASQUE_MQ" '
+		function flush() { if (udp && !mq) hit = 1; udp = 0; mq = 0 }
+		$0 ~ MK || $0 ~ API || $0 ~ MQ { mq = 1 }
+		/^[ \t]*--filter-udp=/ {
+			v = $0; sub(/^[ \t]*--filter-udp=/, "", v); sub(/[ \t\r]+$/, "", v)
+			n = split(v, t, ",")
+			for (i = 1; i <= n; i++) if (t[i] == "443") udp = 1
+		}
+		$0 == "--new" { flush() }
+		END { flush(); exit !hit }'
+}
 
 youtube_quic_set() {
 	local mode="$1"
@@ -4507,20 +4524,22 @@ _zs2_x() {
 	case "$(_zs2_kv "$D" masque)" in
 		on)
 			grep -qx '#MASQUE' "$f" || {
-				printf '%s\n' '--new' '#MASQUE' \
-					'--filter-tcp=443' \
+				# блок MASQUE — всегда в самое начало стратегии секции, перед её профилями
+				{ printf '%s\n' '#MASQUE' \
+					"--filter-tcp=${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}" \
 					'--hostlist-domains=api.cloudflareclient.com,cloudflareclient.com' \
 					'--payload=tls_client_hello' \
 					'--blob=mq_stun:@/opt/zapret/files/fake/stun.bin' \
 					'--lua-desync=fake:blob=mq_stun:badsum:tcp_ack=-66000:repeats=8' \
 					'--lua-desync=multisplit:pos=1:seqovl=654:seqovl_pattern=mq_stun' \
 					'--new' \
-					'--filter-udp=443' \
+					"--filter-udp=${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}" \
 					'--hostlist-domains=consumer-masque.cloudflareclient.com' \
 					'--ipset-ip=162.159.198.1,162.159.198.2' \
 					'--payload=quic_initial' \
 					'--blob=mq_quic:@/opt/zapret/files/fake/quic_initial_www_google_com.bin' \
-					'--lua-desync=fake:blob=mq_quic:repeats=8' >> "$f"
+					'--lua-desync=fake:blob=mq_quic:repeats=8' \
+					'--new'; cat "$f"; } > "$f.n" && mv -f "$f.n" "$f"
 			} ;;
 	esac
 	return 0
@@ -5216,6 +5235,9 @@ ZO_MASQUE_FLAG="$ZM_STATE_DIR/zapret_masque"
 ZO_MASQUE_MK='^#[ \t]*MASQUE[ \t]*$'
 ZO_MASQUE_API='^--hostlist-domains=api[.]cloudflareclient[.]com,cloudflareclient[.]com$'
 ZO_MASQUE_MQ='^--hostlist-domains=consumer-masque[.]cloudflareclient[.]com$'
+# Порты, на которых Cloudflare принимает MASQUE: 443 и альтернативные (как в usque/warpscout).
+# Они же должны стоять в NFQWS_PORTS_TCP/NFQWS_PORTS_UDP — nfqws смотрит только на эти списки.
+ZO_MASQUE_PORTS="443,500,1701,4500,4443,8443,8095"
 # шаблоны профилей MASQUE: пометка #MASQUE и TCP-профиль ключей api.cloudflareclient.com
 _zo_masque_rx() {
 	[ -n "${ZO_MASQUE_MK:-}" ] || ZO_MASQUE_MK='^#[ \t]*MASQUE[ \t]*$'
@@ -5225,11 +5247,12 @@ _zo_masque_rx() {
 }
 _zo_masque_on() { _zo_masque_rx; _nfq_opt_body | awk -v MK="$ZO_MASQUE_MK" -v API="$ZO_MASQUE_API" -v MQ="$ZO_MASQUE_MQ" '$0 ~ MK || $0 ~ API || $0 ~ MQ { f = 1 } END { exit !f }'; }
 _zo_masque_rx_all() { _zo_masque_rx; printf '%s|%s|%s' "$ZO_MASQUE_MK" "$ZO_MASQUE_API" "$ZO_MASQUE_MQ"; }
-# профили MASQUE: #MASQUE одной строкой в начале, TCP 443 (ключи), --new, UDP 443 (туннель)
+# профили MASQUE: #MASQUE одной строкой в начале, TCP на портах MASQUE (ключи), --new,
+# UDP на тех же портах (туннель)
 _zo_masque_body() {
 	printf '%s\n' \
 		'#MASQUE' \
-		'--filter-tcp=443' \
+		"--filter-tcp=${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}" \
 		'--hostlist-domains=api.cloudflareclient.com,cloudflareclient.com' \
 		'--dpi-desync=fake,multisplit' \
 		'--dpi-desync-split-seqovl=654' \
@@ -5240,29 +5263,36 @@ _zo_masque_body() {
 		'--dpi-desync-fake-tls=/opt/zapret/files/fake/stun.bin' \
 		'--dpi-desync-badseq-increment=0' \
 		'--new' \
-		'--filter-udp=443' \
+		"--filter-udp=${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}" \
 		'--hostlist-domains=consumer-masque.cloudflareclient.com' \
 		'--ipset-ip=162.159.198.1,162.159.198.2' \
 		'--dpi-desync=fake' \
 		'--dpi-desync-repeats=8' \
 		'--dpi-desync-fake-quic=/opt/zapret/files/fake/quic_initial_www_google_com.bin'
 }
-# $1=append (дописать в конец) | only (заменить всё содержимое NFQWS_OPT)
+# $1=prepend (в самое начало NFQWS_OPT, перед стратегией) | only (заменить всё содержимое NFQWS_OPT)
 _zo_masque_put() {
-	local f="$CONF.zmq" b="$CONF.zmqb" zl="" only=""
+	local f="$CONF.zmq" b="$CONF.zmqb" zl="" only="" pre=""
 	grep -q "^[[:space:]]*option NFQWS_OPT '[[:space:]]*$" "$CONF" 2>/dev/null || return 1
 	grep -q "^[[:space:]]*'[[:space:]]*$" "$CONF" 2>/dev/null || return 1
-	[ "$1" = only ] && only=1
+	case "$1" in only) only=1 ;; *) pre=1 ;; esac
 	if [ -n "$only" ]; then
 		[ -s "$ZC_FILE" ] || ! _zc_has || { _zc_lift; zl=1; }
 	fi
 	_zo_masque_body > "$b" || { rm -f "$b"; return 1; }
-	awk -v B="$b" -v ONLY="$only" '
-		/^[[:space:]]*option NFQWS_OPT \047[[:space:]]*$/ { print; inb = 1; have = 0; next }
+	awk -v B="$b" -v ONLY="$only" -v PRE="$pre" '
+		/^[[:space:]]*option NFQWS_OPT \047[[:space:]]*$/ {
+			print; inb = 1; have = 0
+			if (PRE != "") {
+				while ((getline l < B) > 0) print l
+				close(B)
+				if (ONLY == "") print "--new"
+			}
+			next
+		}
 		inb && /^[[:space:]]*\047[[:space:]]*$/ {
-			if (ONLY == "" && have) print "--new"
-			while ((getline l < B) > 0) print l
-			close(B)
+			if (ONLY == "" && PRE == "" && have) print "--new"
+			if (PRE == "") { while ((getline l < B) > 0) print l; close(B) }
 			print
 			inb = 0
 			next
@@ -5277,9 +5307,34 @@ _zo_masque_put() {
 	[ -n "$only" ] || return 0
 	_zo_masque_only_on
 }
+# порты MASQUE должны быть в NFQWS_PORTS_TCP/NFQWS_PORTS_UDP, иначе nfqws их не увидит
+_zo_masque_ports_add() {
+	[ -f "$CONF" ] || return 0
+	_add_ports_if_missing NFQWS_PORTS_UDP "${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}"
+	_add_ports_if_missing NFQWS_PORTS_TCP "${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}"
+	return 0
+}
+# убрать из NFQWS_PORTS_* порты MASQUE, которые больше не нужны ни одному профилю стратегии
+_zo_masque_ports_del() {
+	local p usedt usedu
+	[ -f "$CONF" ] || return 0
+	usedt=" $( ( ZM_NFQ_BODY=""; _nfq_opt_body ) | sed -n 's/^[[:space:]]*--filter-tcp=//p' | tr '\n,' '  ' ) "
+	usedu=" $( ( ZM_NFQ_BODY=""; _nfq_opt_body ) | sed -n 's/^[[:space:]]*--filter-udp=//p' | tr '\n,' '  ' ) "
+	for p in $(echo "${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}" | tr ',' ' '); do
+		# 443 — штатный порт zapret, его не трогаем; остальные убираем, если стратегия их не использует
+		[ "$p" = 443 ] && continue
+		case "$usedu" in *" $p "*) ;; *) _remove_ports_if_present NFQWS_PORTS_UDP "$p" ;; esac
+		case "$usedt" in *" $p "*) ;; *) _remove_ports_if_present NFQWS_PORTS_TCP "$p" ;; esac
+	done
+	return 0
+}
 _zo_masque_add() {
-	_zo_masque_on && return 0
-	_zo_masque_put append
+	if _zo_masque_on; then
+		_zo_masque_ports_add
+		return 0
+	fi
+	_zo_masque_put prepend
+	_zo_masque_ports_add
 	_zo_masque_on
 }
 # в NFQWS_OPT остались только профили MASQUE
@@ -5314,7 +5369,7 @@ _zo_masque_del() {
 	_zo_masque_rx
 	_zo_masque_on || return 0
 	_nfq_drop_profiles "$(_zo_masque_rx_all)"
-	case $? in 0|3) return 0 ;; esac
+	case $? in 0|3) _zo_masque_ports_del; return 0 ;; esac
 	return 1
 }
 
@@ -25472,6 +25527,24 @@ _zs2_info() {
 	_zs2_xinfo "$o"
 }
 
+# «блок QUIC для YouTube» в секции — профиль UDP 443 без метки MASQUE
+_zs2_quic_yt() {
+	printf '%s\n' "$1" | awk '
+		BEGIN {
+			MK = "^#[ \t]*MASQUE[ \t]*$"
+			API = "^--hostlist-domains=api[.]cloudflareclient[.]com,cloudflareclient[.]com$"
+			MQ = "^--hostlist-domains=consumer-masque[.]cloudflareclient[.]com$"
+		}
+		function flush() { if (udp && !mq) hit = 1; udp = 0; mq = 0 }
+		$0 ~ MK || $0 ~ API || $0 ~ MQ { mq = 1 }
+		/^[ \t]*--filter-udp=/ {
+			v = $0; sub(/^[ \t]*--filter-udp=/, "", v); sub(/[ \t\r]+$/, "", v)
+			n = split(v, t, ",")
+			for (i = 1; i <= n; i++) if (t[i] == "443") udp = 1
+		}
+		$0 == "--new" { flush() }
+		END { flush(); exit !hit }' && printf true || printf false
+}
 _zs2_xinfo() {
 	local o="$1" k sep="" yt=false
 	_zs2_has() { if printf '%s\n' "$o" | grep -q "$@"; then printf true; else printf false; fi; }
@@ -25481,7 +25554,7 @@ _zs2_xinfo() {
 		"$(_zs2_has -E "$ZO_DOH_MK")" "$(_zs2_has -xF -- "--hostlist=$ZO_RKN_FILE")" \
 		"$(if [ "$(_zs2_kv "$ZS2_DIR" ul)" = on ] && printf '%s\n' "$o" | grep -qxF -- "$ZO_USER_HL" && ! printf '%s\n' "$o" | grep -qxF -- "$ZO_EXCL_HL"; then printf true; else printf false; fi)" \
 		"$(if printf '%s\n' "$o" | grep -qxF -e "$ZO_EXCL_HL" -e "--hostlist=$ZO_RKN_FILE"; then printf true; else printf false; fi)" \
-		"$(_zs2_has -xF -- "$ZO_WSS")" "$(_zs2_has -x -- '--filter-udp=443')" "$(_zs2_has -xF -- "$ZO_IPID")" "$(_zs2_has '^#Gv[0-9]\+Xtreme$')" "$(_zs2_has -xF -- "$ZO_YT_HL")" "$(_zs2_has -xF -- '#MASQUE')"
+		"$(_zs2_has -xF -- "$ZO_WSS")" "$(_zs2_quic_yt "$o")" "$(_zs2_has -xF -- "$ZO_IPID")" "$(_zs2_has '^#Gv[0-9]\+Xtreme$')" "$(_zs2_has -xF -- "$ZO_YT_HL")" "$(_zs2_has -xF -- '#MASQUE')"
 	printf ',"doh_doms":"%s","quic_blocked":%s,"rkn_count":%s,"ul_count":%s' "$(esc "$(_zo_doh_doms | sed 's/,/, /g')")" "$(_quic_blocked)" \
 		"$(n="$(grep -c '^[A-Za-z0-9*]' "$ZO_RKN_FILE" 2>/dev/null)"; echo "${n:-0}")" "$(_zo_user_count)"
 }
@@ -25628,8 +25701,12 @@ _zs2_stage() {
 					masque)
 						_zs2_build "$D" > "$D/cur" || { echo "не удалось собрать стратегию секции"; return 1; }
 						grep -qx '#MASQUE' "$D/cur" || { rm -f "$D/cur"; echo "не удалось добавить стратегию MASQUE"; return 1; }
-						rm -f "$D/cur" ;;
+						rm -f "$D/cur"
+						_zo_masque_ports_add ;;
 				esac
+			fi
+			if [ "$out" = off ] && [ "$f" = masque ] && ! _zo_masque_on; then
+				_zo_masque_ports_del
 			fi ;;
 		*) echo "неизвестное действие"; return 1 ;;
 	esac
@@ -63759,7 +63836,7 @@ return view.extend({
 					if (d.zdoh_on) on.push(zcMark('zm-off', 'обход DoH', 'Zapret пробивает блокировку DNS over HTTPS'));
 					if (on.length) rows.push(E('div', { 'class': 'zm-zc-row' }, [ E('span', { 'class': 'zm-zc-label' }, 'Включено'), E('div', { 'class': 'zm-zc-vals' }, on) ]));
 				}
-				zCardWrap.appendChild(E('div', { 'class': 'zm-card zm-zc', 'style': 'margin-bottom:10px' }, [ E('div', { 'class': 'zm-zc-head' }, [ E('h3', {}, 'Zapret'), E('div', { 'class': 'zm-actions zm-zc-acts' }, zActions) ]) ].concat(rows)));
+				zCardWrap.appendChild(E('div', { 'class': 'zm-card zm-zc', 'style': 'margin-bottom:10px' }, [ E('div', { 'class': 'zm-zc-head' }, [ E('h3', {}, 'Zapret') ]) ].concat(rows).concat(zActions.length ? [ E('div', { 'class': 'zm-actions zm-zc-foot' }, zActions) ] : [])));
 			}
 			var Z_PEND = { start: 'запускается…', stop: 'останавливается…', restart: 'перезапускается…' };
 			var zBoot = false;
@@ -64061,7 +64138,7 @@ return view.extend({
 					: 'Основная стратегия будет обходить блокировку только для сайтов из вашего списка /opt/zapret/ipset/zapret-hosts-user.txt' + (status.ulist_on ? ' (' + (ulN ? ulN + ' ' + (ulN % 10 === 1 && ulN % 100 !== 11 ? 'домен' : ulN % 10 >= 2 && ulN % 10 <= 4 && (ulN % 100 < 12 || ulN % 100 > 14) ? 'домена' : 'доменов') : 'список пуст') + ')' : '') + ', а не для всех сайтов, кроме исключений. Список правится на вкладке «Редактор списков». Включается что-то одно: со списками РКН ваш список уже учитывается.';
 				extraCard.appendChild(zm.swRow(!!status.ulist, extraBusy === 'userlist' ? 'Обход по пользовательским спискам — применяем…' : 'Обход по пользовательским спискам', ulHint, function() { toggleExtra('userlist', !status.ulist); }, !!extraBusy || (!!status.main_off && !status.ulist)));
 				if (status.ulist_on && !ulN) extraCard.appendChild(E('p', { 'class': 'zm-hint zm-ab-warn', 'style': 'margin:-4px 0 10px 52px' }, 'Список пуст — основная стратегия сейчас не применяется ни к одному сайту. Добавьте домены на вкладке «Редактор списков».'));
-				extraCard.appendChild(zm.swRow(!!status.zmasque, extraBusy === 'masque' ? 'Стратегия MASQUE — применяем…' : 'Стратегия MASQUE', 'Добавляет в конец стратегии два блока: TCP 443 для api.cloudflareclient.com (получение ключей) и UDP 443 для consumer-masque.cloudflareclient.com и 162.159.198.1–2 (сам туннель MASQUE). Нужно, чтобы Zapret не мешал Steer получить ключи и поднять туннель. Сохраняется при смене стратегии. Добавляется даже в пустую стратегию; пометка #MASQUE одна — самой первой строкой стратегии, перед TCP-профилем.', function() { toggleExtra('masque', !status.zmasque); }, !!extraBusy));
+				extraCard.appendChild(zm.swRow(!!status.zmasque, extraBusy === 'masque' ? 'Стратегия MASQUE — применяем…' : 'Стратегия MASQUE', 'Добавляет в самое начало стратегии два блока: TCP на портах 443, 500, 1701, 4500, 4443, 8443, 8095 для api.cloudflareclient.com (получение ключей) и UDP на тех же портах для consumer-masque.cloudflareclient.com и 162.159.198.1–2 (сам туннель MASQUE). Нужно, чтобы Zapret не мешал Steer получить ключи и поднять туннель. Сохраняется при смене стратегии. Добавляется даже в пустую стратегию; пометка #MASQUE одна — самой первой строкой стратегии, перед TCP-профилем.', function() { toggleExtra('masque', !status.zmasque); }, !!extraBusy));
 				if (status.zmasque) extraCard.appendChild(zm.swRow(!!status.zmasqueonly, extraBusy === 'masqueonly' ? 'Оставляем только стратегию MASQUE — применяем…' : 'Оставить только стратегию MASQUE', 'Удаляет из стратегии всё остальное и оставляет только два блока MASQUE: TCP 443 для api.cloudflareclient.com и UDP 443 для consumer-masque.cloudflareclient.com. Выключить нельзя — стратегию выбирают заново в списке стратегий.', function() { toggleExtra('masqueonly', !status.zmasqueonly); }, !!extraBusy));
 				extraCard.appendChild(zm.swRow(!!status.wssize, extraBusy === 'wssize' ? 'Блок --wssize 1:6 — применяем…' : 'Блок --wssize 1:6', 'Отдельный блок в конце стратегии: для HTTPS уменьшает окно TCP в начале соединения. Помогает с некоторыми блокировками, но может снизить скорость и стабильность. Сохраняется при смене стратегии.', function() { toggleExtra('wssize', !status.wssize); }, !!extraBusy));
 				extraCard.appendChild(zm.swRow(!!status.hdrezka, extraBusy === 'hdrezka' ? 'Исключить домены HDRezka — применяем…' : 'Исключить домены HDRezka', 'Приложение HDRezka может не работать, пока его трафик обрабатывает Zapret. Сайты HDRezka в браузере после этого могут не открываться. Домены сохраняются при обновлении списка исключений.', function() { toggleExtra('hdrezka', !status.hdrezka); }, !!extraBusy));
@@ -66443,7 +66520,7 @@ return view.extend({
 				kids.push(xRow('ul', ul, 'Обход по пользовательским спискам', ul && !H('ul')
 					? '⚠ Стратегия секции не подходит для обхода по своему списку — он включится сам, когда вы выберете подходящую.'
 					: 'Стратегия секции будет обходить блокировку только для сайтов из /opt/zapret/ipset/zapret-hosts-user.txt' + (ul ? ' (' + (un ? un + ' ' + plural(un, 'домен', 'домена', 'доменов') : 'список пуст') + ')' : '') + '. Список общий с основной.'));
-				kids.push(xRow('masque', H('masque'), 'Стратегия MASQUE', 'Два отдельных профиля в конце стратегии секции: TCP 443 для api.cloudflareclient.com и UDP 443 (QUIC) для consumer-masque.cloudflareclient.com и 162.159.198.1–2 — чтобы Zapret2 не мешал Steer получить ключи и поднять туннель MASQUE.'));
+				kids.push(xRow('masque', H('masque'), 'Стратегия MASQUE', 'Два отдельных профиля в самом начале стратегии секции: TCP на портах 443, 500, 1701, 4500, 4443, 8443, 8095 для api.cloudflareclient.com и UDP на тех же портах (QUIC) для consumer-masque.cloudflareclient.com и 162.159.198.1–2 — чтобы Zapret2 не мешал Steer получить ключи и поднять туннель MASQUE.'));
 				kids.push(xRow('wss', H('wss'), 'Блок --wssize 1:6', 'Отдельный блок в конце стратегии секции: для HTTPS уменьшает окно TCP в начале соединения. Помогает с некоторыми провайдерами.'));
 				if (!V().has || !V().has.fits) kids.push(hint('Списки РКН и свой список работают только со стратегиями, где есть список исключений (--hostlist-exclude).'));
 				subWrap.appendChild(card('Дополнения к стратегии секции', [ hint('Как у основной, но только для устройств секции. Сохраняются при смене стратегии секции. «Скопировать основную» берёт стратегию вместе с её дополнениями.') ].concat(kids)));
@@ -68319,6 +68396,8 @@ html.zm-theme-dark .zm-card {
 .zm-zr-set .zm-seg { flex-wrap: wrap; }
 .zm-zc-vals { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
 .zm-zc-acts { margin: 0 !important; justify-content: flex-end; }
+/* Кнопки главной карточки Zapret — под строками состояния, как у Zapret2 */
+.zm-zc-foot { margin: 14px 0 0 !important; row-gap: 8px; }
 .zm-zc-part { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; max-width: 100%; padding: 4px 10px; border-radius: 9px; border: 1px solid rgba(127,127,127,.25); background: rgba(127,127,127,.07); font-weight: 600; overflow-wrap: anywhere; }
 
 /* Главная карточка Zapret2: та же сетка, что у карточки Zapret — подписи в одну колонку. */
