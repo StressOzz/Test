@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.142
+# Version: 5.146
 ZM_VERSION_EOF
 set -e
 
@@ -2611,7 +2611,7 @@ _zp_rsp_sync() {
 
 _strat_label() {
 	local s g
-	s=$(_nfq_names | sed 's/^#[[:space:]]*//; s/[[:space:]]*$//; /^udp443$/d; /^DoH$/d; /^gvideo[0-9][0-9]*$/d; /^[Nn][Oo][Cc][Hh][Aa][Nn][Gg][Ee]$/d' | tr '\n' ' ' | sed 's/ $//')
+	s=$(_nfq_names | sed 's/^#[[:space:]]*//; s/[[:space:]]*$//; /^udp443$/d; /^DoH$/d; /^MASQUE$/d; /^gvideo[0-9][0-9]*$/d; /^[Nn][Oo][Cc][Hh][Aa][Nn][Gg][Ee]$/d' | awk '!s[$0]++ { printf "%s%s", (n++ ? " " : ""), $0 }')
 	_yv_ipid_on && s="$(printf '%s' "$s" | sed -E 's/(^| )(Yv[0-9]+)( |$)/\1\2z\3/')"
 	_udp443_on && s="${s:+$s }QUIC"
 	_zo_doh_on && s="${s:+$s }DoH"
@@ -2620,6 +2620,7 @@ _strat_label() {
 	{ _zc_has || [ -s "$ZC_FILE" ]; } && s="${s:+$s }Custom"
 	[ -z "$s" ] && _nfq_opt_body | grep -q -- '^[[:space:]]*--' && s="своя"
 	_zo_wss_on && s="${s:+$s }wssize"
+	_zo_masque_on && s="${s:+$s }MASQUE"
 	printf '%s' "$s"
 }
 
@@ -2784,7 +2785,7 @@ status() {
 		fi
 	fi
 
-	local zs_yv=false zs_qy=false zs_ex=false zs_rk=false zs_rko=false zs_rkf=false zs_ws=false zs_ul=false zs_ulo=false zs_ip=false zs_yt=false zs_zd=false zs_zdon=false zs_s2=false zs_pd=false zs_pw="" zs_hz=false zs_hzu=false zs_gv=""
+	local zs_yv=false zs_qy=false zs_ex=false zs_rk=false zs_rko=false zs_rkf=false zs_ws=false zs_ul=false zs_ulo=false zs_ip=false zs_yt=false zs_zd=false zs_zdon=false zs_s2=false zs_pd=false zs_pw="" zs_hz=false zs_hzu=false zs_gv="" zs_mq=false
 	[ -f /opt/zapret-manager-luci/yv_off ] && zs_yv=true
 	local zs_mo=false zs_mf=""
 	if [ -f "$MAIN_OFF_FLAG" ]; then
@@ -2803,6 +2804,7 @@ status() {
 		_zo_rkn_on && zs_rko=true
 		{ _zo_rkn_fits || _zo_rkn_on; } && zs_rkf=true
 		_zo_wss_on && zs_ws=true
+		_zo_masque_on && zs_mq=true
 		_zo_user_on && zs_ulo=true
 		_yv_ipid_on && zs_ip=true
 		[ "${ZM_YS%% *}" -gt 0 ] 2>/dev/null && zs_yt=true
@@ -2810,7 +2812,7 @@ status() {
 		_zl_used exclude && zs_hzu=true
 		zs_gv="$(_zo_gv_cur)"
 	fi
-	printf '{"pkg":"%s","zapret":"%s","zapret_running":%s,"zapret_version":"%s","zapret2":"%s","zapret2_running":%s,"strategy":"%s","flowseal":"%s","yv_off":%s,"quic_yt":%s,"expert":%s,"rkn":%s,"rkn_on":%s,"rkn_fits":%s,"rkn_count":%s,"rkn_src":"%s","wssize":%s,"ulist":%s,"ulist_on":%s,"ulist_count":%s,"testing":%s,"test_now":"%s","ipid":%s,"ipid_want":"%s","gv":"%s","gv_want":"%s","gv_list":"%s","yt_tcp":%s,"z2_luci":"%s","zdoh":%s,"zdoh_on":%s,"zdoh_doms":"%s","zdoh_own":%s,"s2":%s,"pending":%s,"pending_was":"%s","hdrezka":%s,"hdrezka_used":%s,"main_off":%s,"main_fam":"%s","vpnskip":%s,"vpnskip_ifs":"%s","zapret_boot":%s,"zapret2_boot":%s,"zapret2_ver":"%s","zapret2_latest":"%s","zapret2_upd":%s}\n' \
+	printf '{"pkg":"%s","zapret":"%s","zapret_running":%s,"zapret_version":"%s","zapret2":"%s","zapret2_running":%s,"strategy":"%s","flowseal":"%s","yv_off":%s,"quic_yt":%s,"expert":%s,"rkn":%s,"rkn_on":%s,"rkn_fits":%s,"rkn_count":%s,"rkn_src":"%s","wssize":%s,"ulist":%s,"ulist_on":%s,"ulist_count":%s,"testing":%s,"test_now":"%s","ipid":%s,"ipid_want":"%s","gv":"%s","gv_want":"%s","gv_list":"%s","yt_tcp":%s,"z2_luci":"%s","zdoh":%s,"zdoh_on":%s,"zdoh_doms":"%s","zdoh_own":%s,"s2":%s,"pending":%s,"pending_was":"%s","hdrezka":%s,"hdrezka_used":%s,"main_off":%s,"main_fam":"%s","vpnskip":%s,"vpnskip_ifs":"%s","zapret_boot":%s,"zapret2_boot":%s,"zapret2_ver":"%s","zapret2_latest":"%s","zapret2_upd":%s,"zmasque":%s}\n' \
 		"$PKG" "$zr" "$zr_running" "$(esc "$zr_ver")" "$zr2" "$zr2_running" "$(esc "$strat")" "$(esc "$fs_marker")" \
 		"$zs_yv" "$zs_qy" "$zs_ex" "$zs_rk" "$zs_rko" "$zs_rkf" \
 		"$(_zo_rkn_count)" "$(_zo_rkn_src)" \
@@ -2819,7 +2821,7 @@ status() {
 		"$zs_yt" "$(esc "$zr2_luci")" "$zs_zd" "$zs_zdon" "$(esc "$zdd")" "$zdo" "$zs_s2" "$zs_pd" "$zs_pw" "$zs_hz" "$zs_hzu" "$zs_mo" "$zs_mf" \
 		"$(_zm_zskip_on && echo true || echo false)" "$(_zm_zskip_on && [ -f "$ZSKIP_NFT" ] && sed -n 's/^.*oifname "\([^"]*\)".*$/\1/p' "$ZSKIP_NFT" | tr '\n' ' ' | sed 's/ $//')" \
 		"$(_zm_boot zapret && echo true || echo false)" "$(_zm_boot zapret2 && echo true || echo false)" \
-		"$(esc "$(_z2_inst_ver)")" "$(esc "$(_z2_latest_cache)")" "$(_z2_upd_avail && echo true || echo false)"
+		"$(esc "$(_z2_inst_ver)")" "$(esc "$(_z2_latest_cache)")" "$(_z2_upd_avail && echo true || echo false)" "$zs_mq"
 }
 _zm_boot() {
 	local f
@@ -2992,7 +2994,7 @@ _nfq_has_prof() { [ -s "$ZC_FILE" ] || _nfq_opt_body | sed '1d;$d' | grep -q '^-
 DISCORD_RX='^--filter-l7=discord,stun$|^--filter-udp=19294-19344,50000-50100$|^--filter-tcp=2053,2083,2087,2096,8443$|^--hostlist-domains=discord[.]media$|^#[ \t]*Dv[0-9]+$'
 
 YV_RX='^#[ \t]*Yv[0-9]+$|^--hostlist=/opt/zapret/ipset/zapret-hosts-google[.]txt$'
-NFQ_MARK_RX='^[ \t]*#[ \t]*((Yv|Dv|Gv)[0-9]|udp443[ \t]*$|DoH[ \t]*$|gvideo[0-9]+[ \t]*$)'
+NFQ_MARK_RX='^[ \t]*#[ \t]*((Yv|Dv|Gv)[0-9]|udp443[ \t]*$|DoH[ \t]*$|MASQUE[ \t]*$|gvideo[0-9]+[ \t]*$)'
 UDP443_MARK_RX='^[ \t]*#[ \t]*udp443[ \t]*$'
 
 _nfq_drop_profiles() {
@@ -3022,6 +3024,10 @@ _nfq_drop_profiles_raw() {
 			if (drop && KP != "") {
 				for (i = 1; i <= np; i++) if (pc[i] ~ KP) drop = 0
 				for (i = 1; i <= n; i++) if (b[i] ~ KP) drop = 0
+			}
+			if (drop && RX != "^#MASQUE$") {
+				for (i = 1; i <= np; i++) if (pc[i] ~ /^#[ \t]*MASQUE[ \t]*$/) drop = 0
+				for (i = 1; i <= n; i++) if (b[i] ~ /^#[ \t]*MASQUE[ \t]*$/) drop = 0
 			}
 			if (drop) removed = 1
 			else if (real > 0) {
@@ -4423,7 +4429,7 @@ _zs2_build() {
 	rm -f "$D/w" "$D/w2" "$D/w3"
 }
 
-ZS2_XKEYS="doh rkn ul wss quic ipid xt"
+ZS2_XKEYS="doh rkn ul wss quic ipid xt masque"
 _zs2_tx() {
 	local f="$1" t
 	shift
@@ -4496,6 +4502,25 @@ _zs2_x() {
 			_zs2_tx "$f" _zs2_doh_conf "$v" || return 1
 			_zs2_kset "$D" dohd "$v" ;;
 		off) _zs2_tx "$f" _zo_doh_cut || return 1 ;;
+	esac
+	case "$(_zs2_kv "$D" masque)" in
+		on)
+			grep -qx '#MASQUE' "$f" || {
+				printf '%s\n' '--new' '#MASQUE' \
+					'--filter-tcp=443' \
+					'--hostlist-domains=api.cloudflareclient.com,cloudflareclient.com' \
+					'--payload=tls_client_hello' \
+					'--blob=mq_stun:@/opt/zapret/files/fake/stun.bin' \
+					'--lua-desync=fake:blob=mq_stun:badsum:tcp_ack=-66000:repeats=8' \
+					'--lua-desync=multisplit:pos=1:seqovl=654:seqovl_pattern=mq_stun' \
+					'--new' \
+					'--filter-udp=443' \
+					'--hostlist-domains=consumer-masque.cloudflareclient.com' \
+					'--ipset-ip=162.159.198.1,162.159.198.2' \
+					'--payload=quic_initial' \
+					'--blob=mq_quic:@/opt/zapret/files/fake/quic_initial_www_google_com.bin' \
+					'--lua-desync=fake:blob=mq_quic:repeats=8' >> "$f"
+			} ;;
 	esac
 	return 0
 }
@@ -5186,6 +5211,45 @@ _zo_user_on() { [ -f "$ZO_USER_FLAG" ] && ! _zo_rkn_on && ! _zo_rkn_fits && _nfq
 _zo_user_count() { sed 's/#.*//' "$ZO_USER_FILE" 2>/dev/null | awk 'NF { n++ } END { print n + 0 }'; }
 
 _zo_wss_on() { _nfq_opt_body | grep -qxF -- "$ZO_WSS"; }
+ZO_MASQUE_FLAG="$ZM_STATE_DIR/zapret_masque"
+_zo_masque_on() { _nfq_opt_body | grep -qxF -- '#MASQUE'; }
+_zo_masque_add() {
+	_zo_masque_on && return 0
+	_nfq_opt_body | sed '1d;$d' | grep -q '^--' || return 1
+	awk '
+		/^[[:space:]]*option NFQWS_OPT \047[[:space:]]*$/ { inb = 1; print; next }
+		inb && /^[[:space:]]*\047[[:space:]]*$/ {
+			print "--new"
+			print "#MASQUE"
+			print "--filter-tcp=443"
+			print "--hostlist-domains=api.cloudflareclient.com,cloudflareclient.com"
+			print "--dpi-desync=fake,multisplit"
+			print "--dpi-desync-split-seqovl=654"
+			print "--dpi-desync-split-pos=1"
+			print "--dpi-desync-fooling=badseq,badsum"
+			print "--dpi-desync-repeats=8"
+			print "--dpi-desync-split-seqovl-pattern=/opt/zapret/files/fake/stun.bin"
+			print "--dpi-desync-fake-tls=/opt/zapret/files/fake/stun.bin"
+			print "--dpi-desync-badseq-increment=0"
+			print "--new"
+			print "#MASQUE"
+			print "--filter-udp=443"
+			print "--hostlist-domains=consumer-masque.cloudflareclient.com"
+			print "--ipset-ip=162.159.198.1,162.159.198.2"
+			print "--dpi-desync=fake"
+			print "--dpi-desync-repeats=8"
+			print "--dpi-desync-fake-quic=/opt/zapret/files/fake/quic_initial_www_google_com.bin"
+			inb = 0
+		}
+		{ print }' "$CONF" > "$CONF.zo" && mv -f "$CONF.zo" "$CONF"
+	_zo_masque_on
+}
+_zo_masque_del() {
+	_zo_masque_on || return 0
+	_nfq_drop_profiles '^#MASQUE$'
+	case $? in 0|3) return 0 ;; esac
+	return 1
+}
 
 ZO_DOH_FLAG="$ZM_STATE_DIR/zapret_doh"
 ZO_DOH_DEF="cloudflare-dns.com,dns.google,dns.comss.one,dns.quad9.net"
@@ -7189,11 +7253,11 @@ _st_diag_hjson() {
 _stl_explain_run() {
 	local t="" x="$STL_ETC/.zm-explain.$$.json"
 	if [ -s "$STL_SPEC" ] && grep -q '"scope":"device"' "$STL_SPEC" 2>/dev/null; then
-		sed 's/"scope":"device"/"scope":"device","enabled":false/g' "$STL_SPEC" > "$x" 2>/dev/null && t="$(_stl_t 20 steer explain --spec "$x" "$1" 2>&1)"
+		sed 's/"scope":"device"/"scope":"device","enabled":false/g' "$STL_SPEC" > "$x" 2>/dev/null && t="$(_stl_t 30 steer explain --spec "$x" "$1" 2>&1)"
 		rm -f "$x"
 		case "$t" in *' -> '*) printf '%s\n' "$t"; return 0 ;; esac
 	fi
-	_stl_steer_explain 20 "$1"
+	_stl_steer_explain 30 "$1"
 }
 
 stl_explain() {
@@ -7208,7 +7272,7 @@ stl_explain() {
 		STL_X_OUT="$(printf '%s' "$line" | sed -n 's/.*-> output "\([^"]*\)".*/\1/p')"
 		STL_X_SET="$(printf '%s' "$line" | sed -n 's/.*"\([^"]*\)" -> output ".*/\1/p')"
 		STL_X_DEV="$(printf '%s' "$line" | sed -n 's/.*-> dev \([^ ]*\).*/\1/p')"
-		case "$STL_X_OUT" in "$STL_WARP_OUT") STL_X_VERDICT=warp ;; "$STL_MASQUE_OUT") STL_X_VERDICT=masque ;; zm_vpn|zm_vpn[2-9]|zmv_*|zmv[2-9]_*) STL_X_VERDICT=vpn ;; zm_if|zm_if[2-9]) STL_X_VERDICT=iface ;; "$ST_DIRECT_OUT") STL_X_VERDICT=direct ;;
+		case "$STL_X_OUT" in "$STL_WARP_OUT") STL_X_VERDICT=warp ;; "$STL_MASQUE_OUT"|"$STL_MASQUE_OUT"[~0-9_]*) STL_X_VERDICT=masque ;; zm_vpn|zm_vpn[2-9]|zmv_*|zmv[2-9]_*) STL_X_VERDICT=vpn ;; zm_if|zm_if[2-9]) STL_X_VERDICT=iface ;; "$ST_DIRECT_OUT") STL_X_VERDICT=direct ;;
 			zm_fo[0-9]*) case "$STL_X_DEV" in zmwarp*) STL_X_VERDICT=warp ;; zm_vpn*|zmv*) STL_X_VERDICT=vpn ;; '') STL_X_VERDICT=other ;; *) STL_X_VERDICT=iface ;; esac ;;
 			*) STL_X_VERDICT=other ;; esac
 		[ -z "$STL_X_DEV" ] && printf '%s' "$line" | grep -q -- '-> direct' && STL_X_VERDICT=direct
@@ -10309,7 +10373,7 @@ case "$cmd" in
 		[ "$1" = apply ] && [ -f "$CONF" ] && { _nochange_guard || exit 1; }
 		[ "$1" = auto_run ] && [ -f "$CONF" ] && { _nochange_guard || exit 1; } ;;
 	zapret_opt_set)
-		case "$1" in rkn:*|wssize:*|ipid:*) [ -f "$CONF" ] && { _nochange_guard || exit 1; } ;; esac ;;
+		case "$1" in rkn:*|wssize:*|ipid:*|masque:*) [ -f "$CONF" ] && { _nochange_guard || exit 1; } ;; esac ;;
 esac
 case "$cmd:$1" in
 	zapret_opt_set:hdrezka:*|zapret_opt_set:vpnskip:*) ;;
@@ -25126,6 +25190,7 @@ _zo_reapply() {
 	[ -f "$ZO_RKN_FLAG" ] && _zo_rkn_patch
 	[ -f "$ZO_USER_FLAG" ] && [ ! -f "$ZO_RKN_FLAG" ] && _zo_user_patch
 	[ -n "$1" ] && _zo_wss_add
+	[ -f "$ZO_MASQUE_FLAG" ] && _zo_masque_add
 	return 0
 }
 
@@ -25238,6 +25303,17 @@ zapret_opt_set() {
 				off) _zo_wss_del || { echo '{"error":"блок стратегий Zapret (NFQWS_OPT) записан не так, как его пишет панель, — блок --wssize не тронут"}'; return 1; } ;;
 				*) echo '{"error":"неизвестное значение"}'; return 1 ;;
 			esac ;;
+		masque)
+			case "$val" in
+				on)
+					mkdir -p "$ZM_STATE_DIR"
+					: > "$ZO_MASQUE_FLAG"
+					_zo_masque_add || { rm -f "$ZO_MASQUE_FLAG"; echo '{"error":"не удалось добавить стратегию MASQUE: в стратегии нет ни одного профиля"}'; return 1; } ;;
+				off)
+					rm -f "$ZO_MASQUE_FLAG"
+					_zo_masque_del || { echo '{"error":"блок стратегий Zapret (NFQWS_OPT) записан не так, как его пишет панель, — блок MASQUE не тронут"}'; return 1; } ;;
+				*) echo '{"error":"неизвестное значение"}'; return 1 ;;
+			esac ;;
 		script)
 			case "$val" in
 				off) rm -f "$ZO_SCRIPT" ;;
@@ -25302,7 +25378,7 @@ _zs2_info() {
 	k="$(_zs2_kind)"
 	yv="$(_zs2_kv "$ZS2_DIR" yv)"; dv="$(_zs2_kv "$ZS2_DIR" dv)"; gv="$(_zs2_kv "$ZS2_DIR" gv)"
 	[ "$k" = v ] && [ ! -f "$ZS2_DIR/base" ] && { yv=off; dv=off; }
-	lab="$(printf '%s\n' "$o" | sed -n 's/^#[[:space:]]*//p' | sed 's/[[:space:]]*$//' | grep -viE '^(Gv0|nochange|customstart|customend|udp443|DoH)$' | awk '!s[$0]++' | tr '\n' ' ' | sed 's/ *$//')"
+	lab="$(printf '%s\n' "$o" | sed -n 's/^#[[:space:]]*//p' | sed 's/[[:space:]]*$//' | grep -viE '^(Gv0|nochange|customstart|customend|udp443|DoH|MASQUE)$' | awk '!s[$0]++' | tr '\n' ' ' | sed 's/ *$//')"
 	[ -z "$lab" ] && printf '%s\n' "$o" | grep -q '^[[:space:]]*--' && lab="своя"
 	vv="$(printf '%s\n' "$o" | sed -n 's/^#[[:space:]]*\(v[0-9]\+\)[[:space:]]*$/\1/p' | grep -xE 'v[0-9]+' | head -n1)"
 	[ "$k" = fs ] && fs="$(sed -n 's/^Flowseal //p' "$ZS2_SRC" 2>/dev/null | head -n1)"
@@ -25323,11 +25399,11 @@ _zs2_xinfo() {
 	_zs2_has() { if printf '%s\n' "$o" | grep -q "$@"; then printf true; else printf false; fi; }
 	printf '"x":{'
 	for k in $ZS2_XKEYS; do printf '%s"%s":"%s"' "$sep" "$k" "$(_zs2_kv "$ZS2_DIR" "$k")"; sep=","; done
-	printf '},"has":{"doh":%s,"rkn":%s,"ul":%s,"fits":%s,"wss":%s,"quic":%s,"ipid":%s,"xt":%s,"yt":%s}' \
+	printf '},"has":{"doh":%s,"rkn":%s,"ul":%s,"fits":%s,"wss":%s,"quic":%s,"ipid":%s,"xt":%s,"yt":%s,"masque":%s}' \
 		"$(_zs2_has -E "$ZO_DOH_MK")" "$(_zs2_has -xF -- "--hostlist=$ZO_RKN_FILE")" \
 		"$(if [ "$(_zs2_kv "$ZS2_DIR" ul)" = on ] && printf '%s\n' "$o" | grep -qxF -- "$ZO_USER_HL" && ! printf '%s\n' "$o" | grep -qxF -- "$ZO_EXCL_HL"; then printf true; else printf false; fi)" \
 		"$(if printf '%s\n' "$o" | grep -qxF -e "$ZO_EXCL_HL" -e "--hostlist=$ZO_RKN_FILE"; then printf true; else printf false; fi)" \
-		"$(_zs2_has -xF -- "$ZO_WSS")" "$(_zs2_has -x -- '--filter-udp=443')" "$(_zs2_has -xF -- "$ZO_IPID")" "$(_zs2_has '^#Gv[0-9]\+Xtreme$')" "$(_zs2_has -xF -- "$ZO_YT_HL")"
+		"$(_zs2_has -xF -- "$ZO_WSS")" "$(_zs2_has -x -- '--filter-udp=443')" "$(_zs2_has -xF -- "$ZO_IPID")" "$(_zs2_has '^#Gv[0-9]\+Xtreme$')" "$(_zs2_has -xF -- "$ZO_YT_HL")" "$(_zs2_has -xF -- '#MASQUE')"
 	printf ',"doh_doms":"%s","quic_blocked":%s,"rkn_count":%s,"ul_count":%s' "$(esc "$(_zo_doh_doms | sed 's/,/, /g')")" "$(_quic_blocked)" \
 		"$(n="$(grep -c '^[A-Za-z0-9*]' "$ZO_RKN_FILE" 2>/dev/null)"; echo "${n:-0}")" "$(_zo_user_count)"
 }
@@ -25470,6 +25546,10 @@ _zs2_stage() {
 							echo "стратегия секции не подходит для $([ "$f" = rkn ] && echo "списков РКН" || echo "обхода по своему списку") — выберите другую (подходят стратегии со списком исключений)"
 							return 1
 						}
+						rm -f "$D/cur" ;;
+					masque)
+						_zs2_build "$D" > "$D/cur" || { echo "не удалось собрать стратегию секции"; return 1; }
+						grep -qx '#MASQUE' "$D/cur" || { rm -f "$D/cur"; echo "не удалось добавить стратегию MASQUE"; return 1; }
 						rm -f "$D/cur" ;;
 				esac
 			fi ;;
@@ -42327,6 +42407,21 @@ steer_explain() {
 	[ -z "$ip" ] && [ "$STL_X_FAKE" != true ] && printf '%s' "$STL_X_ADDR" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' && ip="$STL_X_ADDR"
 	where="$(_st_where "$host" "$ip")"
 	[ "$STL_X_VERDICT" = direct ] && [ "$STL_X_OUT" = "$ST_DIRECT_OUT" ] && case "$where" in *'"state":"x"'*) STL_X_VERDICT=exclude ;; esac
+	# Ядро не назвало выход (оборвалось по таймауту, не нашло набор, не ответило) — решаем по своим
+	# же правилам: действующий список -> текущий выход, исключение -> мимо, ни одного правила -> напрямую.
+	if [ "$STL_X_VERDICT" = unknown ]; then
+		case "$where" in
+			*'"state":"x"'*) STL_X_VERDICT=exclude ;;
+			*'"state":"on"'*)
+				case "$(_st_exit)" in
+					masque) STL_X_VERDICT=masque; STL_X_DEV="" ;;
+					iface) STL_X_VERDICT=iface; STL_X_DEV="$(_st_main_iface)" ;;
+					vpn) STL_X_VERDICT=vpn; STL_X_DEV="" ;;
+					warp) STL_X_VERDICT=warp; STL_X_DEV="" ;;
+				esac ;;
+			*) if ! grep -q '"srs":' "${STL_SPEC:-}" 2>/dev/null || command -v sing-box >/dev/null 2>&1; then STL_X_VERDICT=direct; fi ;;  # со .srs без sing-box адрес мог остаться невидимым
+		esac
+	fi
 	if [ "$smode" = byp ]; then STL_X_VERDICT=devbyp
 	elif [ "$smode" = all ]; then
 		case "$where" in *'"state":"x"'*) STL_X_VERDICT=exclude ;; *)
@@ -53637,6 +53732,7 @@ function routeCheck(o) {
 		]);
 		(v.lines || []).forEach(function(l) { if (l && l[1]) box.appendChild(E('div', { 'class': 'zm-route-line' }, [ E('span', { 'class': 'zm-route-k' }, l[0]), E('span', { 'class': 'zm-route-v' }, [].concat(l[1])) ])); });
 		if (v.note) box.appendChild(E('div', { 'class': 'zm-hint zm-route-note' }, [].concat(v.note)));
+		if (v.rawShow && v.raw) box.appendChild(E('pre', { 'class': 'zm-route-raw' }, String(v.raw).trim()));
 		out.appendChild(box);
 	}
 	el.appendChild(E('div', { 'class': 'zm-route-form' }, [ inp, btn ]));
@@ -60454,7 +60550,7 @@ return view.extend({
 				note: 'Нажмите «Применить» в карточке Steer — служба перезапустится. Если не поможет, загляните в системный журнал.', raw: r.text };
 			if (r.verdict === 'nodomains') return { tone: 'off', cls: 'zm-off', label: 'нет правил по доменам', title: 'имена Steer сейчас не разбирает', lines: lines,
 				note: 'Выберите сервис или добавьте домен в «Свой список» — либо проверьте IP-адрес вместо имени.', raw: r.text };
-			return { tone: 'bad', cls: 'zm-bad', label: 'не удалось определить', title: 'смотрите ответ роутера', lines: lines, raw: r.text };
+			return { tone: 'bad', cls: 'zm-bad', label: 'не удалось определить', title: 'смотрите ответ роутера', lines: lines, raw: r.text, rawShow: true };
 		}
 
 		var routeDev = false, routeSource = '', routeDevSig = '';
@@ -60920,30 +61016,29 @@ return view.extend({
 				connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Туннель живёт ' + tunWhere(f) + '. Steer только направляет в него сервисы' + (main && !multi ? '' : ' секции') + '. Если он упадёт — ' + (data.onfail === 'drop' ? 'они остановятся' : 'они пойдут напрямую') + '.'));
 			} else if (kind === 'masque') {
 				var mq = data.masque || {};
-				connCard.appendChild(row('MASQUE', E('span', { 'class': 'zm-st-line' }, [
-					badge(mq.on ? 'zm-ok' : mq.have ? 'zm-warn' : 'zm-off', mq.on ? 'включён' : mq.have ? 'выключен' : 'ключей нет'),
-					E('b', {}, 'WARP через HTTP/3'),
-					mq.have ? E('span', {}, [ mq.address || '', ' · ', (mq.server || '') + ':' + mq.port + (mq.auto ? ' · порт подбирается' : '') + (mq.sni ? ' · SNI ' + mq.sni : '') ]) : E([])
-				])));
-				connCard.appendChild(E('p', { 'class': 'zm-hint' }, mq.have
-					? 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP): работает там, где UDP закрыт. Ключи хранятся только на роутере.'
-					: 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP): работает там, где UDP закрыт. Панель сама получит у Cloudflare ключи P-256 и адрес туннеля.'));
-				if (main && mq.on && data.exit !== 'masque') connCard.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, 'MASQUE выбран, но сервисы пока идут другим путём — нажмите «Включить MASQUE».'));
+				if (main && mq.on && data.exit !== 'masque') connCard.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, 'MASQUE включён, но сервисы пока идут другим путём — нажмите «Применить MASQUE».'));
 				if (main && mq.have && data.exit === 'masque' && data.steer_running && data.failopen) connCard.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, 'MASQUE не принят ядром steer — ' + failText()));
 				if (!main) connCard.appendChild(E('p', { 'class': 'zm-hint' }, mq.on ? 'MASQUE общий для всех секций: ключи и включение — в основной секции, здесь секция идёт через тот же туннель.' : 'MASQUE сейчас выключен — пока он не включён, сервисы секции идут напрямую. Включается он в основной секции.'));
-				if (main) connCard.appendChild(E('div', { 'class': 'zm-actions' }, [
-					E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
-						if (!mq.have) { act('masque_register', '', 'Получаем ключи WARP (MASQUE)'); return; }
-						if (mq.on && data.exit === 'masque') { mainBack(); return; }
+				if (main) {
+					var mqBtn = E([]);
+					if (!mq.have) mqBtn = E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
+						if (busy) return;
+						act('masque_register', '', 'Получаем ключи WARP (MASQUE)');
+					} }, 'Получить ключи WARP');
+					else if (!mq.on || data.exit !== 'masque') mqBtn = E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
+						if (busy) return;
 						act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE');
-					} }, !mq.have ? 'Получить ключи WARP' : (mq.on && data.exit === 'masque' ? 'MASQUE включён' : 'Включить MASQUE')),
-					mq.have ? E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
-						zm.ask('Пересоздать ключи WARP (MASQUE)? Старые перестанут работать, связь на пару секунд прервётся.').then(function(ok) { if (ok) act('masque_register', '', 'Получаем новые ключи WARP (MASQUE)'); });
-					} }, 'Пересоздать') : E([]),
-					mq.have ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
-						zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
-					} }, 'Удалить') : E([])
+					} }, mq.on ? 'Применить MASQUE' : 'Включить MASQUE');
+					connCard.appendChild(E('div', { 'class': 'zm-actions' }, [
+						mqBtn,
+						mq.have ? E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
+							zm.ask('Пересоздать ключи WARP (MASQUE)? Старые перестанут работать, связь на пару секунд прервётся.').then(function(ok) { if (ok) act('masque_register', '', 'Получаем новые ключи WARP (MASQUE)'); });
+						} }, 'Пересоздать') : E([]),
+						mq.have ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
+							zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
+						} }, 'Удалить') : E([])
 					]));
+				}
 			} else if (kind === 'vpn') {
 				var vp = main ? null : s.vpn || {};
 				if (main ? !data.has_sub : !vp.has) connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Подписки ещё нет — добавьте её ниже. ' + (main ? 'После этого сервисы пойдут через VPN.' : 'У каждой VPN-секции своя подписка и свой выбор сервера.')));
@@ -60966,13 +61061,27 @@ return view.extend({
 		function renderMq() {
 			mqCard.innerHTML = '';
 			var mq = data.masque || {};
-			var show = !!data.installed && !data.blocker && isMain();
+			var show = !!data.installed && !data.blocker && isMain() && mainKind() === 'masque';
 			mqCard.style.display = show ? '' : 'none';
 			if (!show) { mqDraft = null; return; }
 			if (mqCard.parentNode !== panes.conn || mqCard.previousSibling !== connCard) panes.conn.insertBefore(mqCard, connCard.nextSibling);
 			var d = mqDraft || (mqDraft = { pm: mq.auto ? 'auto' : 'fixed', port: String(mq.port || '443'), server: String(mq.srv_set || ''), sni: String(mq.sni || ''), probe: mq.probe !== false });
-			mqCard.appendChild(E('h3', {}, 'Настройки MASQUE'));
-			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Порт, точка входа и SNI, по которым идёт рукопожатие MASQUE. Провайдеры часто режут UDP/443 — тогда выберите «подбирать»: панель переберёт порты Cloudflare и запомнит рабочий. Настройки применяются, когда MASQUE включён.'));
+			var mqSt = mq.on ? [ 'zm-ok', 'включён' ] : mq.have ? [ 'zm-warn', 'выключен' ] : [ 'zm-off', 'ключей нет' ];
+			mqCard.appendChild(E('div', { 'class': 'zm-mq-hd' }, [
+				E('h3', {}, 'Настройки MASQUE'),
+				badge(mqSt[0], mqSt[1])
+			]));
+			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, mq.have
+				? 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP): работает там, где UDP закрыт. Ключи хранятся только на роутере.'
+				: 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP): работает там, где UDP закрыт. Панель сама получит у Cloudflare ключи P-256 и адрес туннеля.'));
+			if (mq.have) mqCard.appendChild(E('div', { 'class': 'zm-mq-info' }, [
+				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'Адрес в туннеле'), E('span', { 'class': 'zm-mq-v' }, mq.address || '—') ]),
+				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'Точка входа'), E('span', { 'class': 'zm-mq-v' }, (mq.server || '162.159.198.1') + ':' + String(mq.port || '443')) ]),
+				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'Порт'), E('span', { 'class': 'zm-mq-v' }, mq.auto ? 'подбирается' : 'фиксированный') ]),
+				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'SNI рукопожатия'), E('span', { 'class': 'zm-mq-v' }, mq.sni || 'по умолчанию') ])
+			]));
+			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Провайдеры часто режут UDP/443 — тогда выберите «подбирать»: панель переберёт порты Cloudflare и запомнит рабочий. Настройки применяются, когда MASQUE включён.'));
+
 
 			function current() {
 				var p = String(d.port || '').replace(/\s+/g, ''), srv = String(d.server || '').trim(), sni = String(d.sni || '').trim();
@@ -63869,6 +63978,7 @@ return view.extend({
 					: 'Основная стратегия будет обходить блокировку только для сайтов из вашего списка /opt/zapret/ipset/zapret-hosts-user.txt' + (status.ulist_on ? ' (' + (ulN ? ulN + ' ' + (ulN % 10 === 1 && ulN % 100 !== 11 ? 'домен' : ulN % 10 >= 2 && ulN % 10 <= 4 && (ulN % 100 < 12 || ulN % 100 > 14) ? 'домена' : 'доменов') : 'список пуст') + ')' : '') + ', а не для всех сайтов, кроме исключений. Список правится на вкладке «Редактор списков». Включается что-то одно: со списками РКН ваш список уже учитывается.';
 				extraCard.appendChild(zm.swRow(!!status.ulist, extraBusy === 'userlist' ? 'Обход по пользовательским спискам — применяем…' : 'Обход по пользовательским спискам', ulHint, function() { toggleExtra('userlist', !status.ulist); }, !!extraBusy || (!!status.main_off && !status.ulist)));
 				if (status.ulist_on && !ulN) extraCard.appendChild(E('p', { 'class': 'zm-hint zm-ab-warn', 'style': 'margin:-4px 0 10px 52px' }, 'Список пуст — основная стратегия сейчас не применяется ни к одному сайту. Добавьте домены на вкладке «Редактор списков».'));
+				extraCard.appendChild(zm.swRow(!!status.zmasque, extraBusy === 'masque' ? 'Стратегия MASQUE — применяем…' : 'Стратегия MASQUE', 'Добавляет в конец стратегии два блока: TCP 443 для api.cloudflareclient.com (получение ключей) и UDP 443 для consumer-masque.cloudflareclient.com и 162.159.198.1–2 (сам туннель MASQUE). Нужно, чтобы Zapret не мешал Steer получить ключи и поднять туннель. Сохраняется при смене стратегии.', function() { toggleExtra('masque', !status.zmasque); }, !!extraBusy));
 				extraCard.appendChild(zm.swRow(!!status.wssize, extraBusy === 'wssize' ? 'Блок --wssize 1:6 — применяем…' : 'Блок --wssize 1:6', 'Отдельный блок в конце стратегии: для HTTPS уменьшает окно TCP в начале соединения. Помогает с некоторыми блокировками, но может снизить скорость и стабильность. Сохраняется при смене стратегии.', function() { toggleExtra('wssize', !status.wssize); }, !!extraBusy));
 				extraCard.appendChild(zm.swRow(!!status.hdrezka, extraBusy === 'hdrezka' ? 'Исключить домены HDRezka — применяем…' : 'Исключить домены HDRezka', 'Приложение HDRezka может не работать, пока его трафик обрабатывает Zapret. Сайты HDRezka в браузере после этого могут не открываться. Домены сохраняются при обновлении списка исключений.', function() { toggleExtra('hdrezka', !status.hdrezka); }, !!extraBusy));
 				if (status.hdrezka && status.hdrezka_used === false) extraCard.appendChild(E('p', { 'class': 'zm-hint zm-ab-warn', 'style': 'margin:-4px 0 10px 52px' }, 'Текущая стратегия не использует список исключений — домены HDRezka в нём есть, но Zapret их пока обрабатывает. Выберите стратегию из списка панели или добавьте в свою --hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt.'));
@@ -63907,7 +64017,7 @@ return view.extend({
 			function toggleExtra(what, on) {
 				if (busy || extraBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
 				extraBusy = what; renderExtra();
-				zm.toast(what === 'hdrezka' ? (on ? 'Добавляем домены HDRezka в исключения и перезапускаем Zapret' : 'Убираем домены HDRezka из исключений и перезапускаем Zapret') : what === 'doh' ? (on ? 'Добавляем блок обхода DoH и перезапускаем Zapret' : 'Убираем блок обхода DoH') : what === 'rkn' ? (on ? 'Скачиваем список РКН и перезапускаем Zapret' : 'Выключаем списки РКН') : what === 'userlist' ? (on ? 'Переводим стратегию на ваш список и перезапускаем Zapret' : 'Возвращаем обход для всех сайтов, кроме исключений') : (on ? 'Добавляем блок --wssize' : 'Убираем блок --wssize'), 'warning');
+				zm.toast(what === 'hdrezka' ? (on ? 'Добавляем домены HDRezka в исключения и перезапускаем Zapret' : 'Убираем домены HDRezka из исключений и перезапускаем Zapret') : what === 'doh' ? (on ? 'Добавляем блок обхода DoH и перезапускаем Zapret' : 'Убираем блок обхода DoH') : what === 'rkn' ? (on ? 'Скачиваем список РКН и перезапускаем Zapret' : 'Выключаем списки РКН') : what === 'userlist' ? (on ? 'Переводим стратегию на ваш список и перезапускаем Zapret' : 'Возвращаем обход для всех сайтов, кроме исключений') : what === 'masque' ? (on ? 'Добавляем стратегию MASQUE и перезапускаем Zapret' : 'Убираем стратегию MASQUE') : (on ? 'Добавляем блок --wssize' : 'Убираем блок --wssize'), 'warning');
 				zm.zapretOptSet(what + ':' + (on ? 'on' : 'off')).then(function(res) {
 					extraBusy = '';
 					if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); renderExtra(); return; }
@@ -63917,7 +64027,7 @@ return view.extend({
 					if (lastFlowseal) renderFlowseal(lastFlowseal);
 					zm.toast(what === 'hdrezka' ? (on ? 'Домены HDRezka добавлены в исключения' : 'Домены HDRezka убраны из исключений') : what === 'doh' ? (on ? 'Обход блокировки DoH включён' : 'Обход блокировки DoH выключен') : what === 'rkn' ? (on ? (res.rkn_on ? 'Списки РКН включены' : 'Списки РКН включатся с подходящей стратегией') : 'Списки РКН выключены')
 						: what === 'userlist' ? (on ? 'Стратегия работает только по вашему списку' : 'Стратегия снова работает для всех сайтов, кроме исключений')
-						: (on ? 'Блок --wssize добавлен' : 'Блок --wssize убран'), 'info');
+						: what === 'masque' ? (on ? 'Стратегия MASQUE добавлена' : 'Стратегия MASQUE убрана') : (on ? 'Блок --wssize добавлен' : 'Блок --wssize убран'), 'info');
 					refreshAll();
 				}).catch(function() { extraBusy = ''; zm.toast('Роутер не ответил', 'error'); renderExtra(); });
 			}
@@ -66248,6 +66358,7 @@ return view.extend({
 				kids.push(xRow('ul', ul, 'Обход по пользовательским спискам', ul && !H('ul')
 					? '⚠ Стратегия секции не подходит для обхода по своему списку — он включится сам, когда вы выберете подходящую.'
 					: 'Стратегия секции будет обходить блокировку только для сайтов из /opt/zapret/ipset/zapret-hosts-user.txt' + (ul ? ' (' + (un ? un + ' ' + plural(un, 'домен', 'домена', 'доменов') : 'список пуст') + ')' : '') + '. Список общий с основной.'));
+				kids.push(xRow('masque', H('masque'), 'Стратегия MASQUE', 'Два отдельных профиля в конце стратегии секции: TCP 443 для api.cloudflareclient.com и UDP 443 (QUIC) для consumer-masque.cloudflareclient.com и 162.159.198.1–2 — чтобы Zapret2 не мешал Steer получить ключи и поднять туннель MASQUE.'));
 				kids.push(xRow('wss', H('wss'), 'Блок --wssize 1:6', 'Отдельный блок в конце стратегии секции: для HTTPS уменьшает окно TCP в начале соединения. Помогает с некоторыми провайдерами.'));
 				if (!V().has || !V().has.fits) kids.push(hint('Списки РКН и свой список работают только со стратегиями, где есть список исключений (--hostlist-exclude).'));
 				subWrap.appendChild(card('Дополнения к стратегии секции', [ hint('Как у основной, но только для устройств секции. Сохраняются при смене стратегии секции. «Скопировать основную» берёт стратегию вместе с её дополнениями.') ].concat(kids)));
@@ -69893,6 +70004,7 @@ html.zm-theme-dark .zm-au-wait { color: #d29922; }
 .zm-route-k { flex-shrink: 0; width: 120px; opacity: .65; }
 .zm-route-v { min-width: 0; overflow-wrap: anywhere; }
 .zm-route-note { margin: 8px 0 0; }
+.zm-route-raw { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; background: rgba(127,127,127,.1); font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
 .zm-route-where { line-height: 1.5; overflow-wrap: anywhere; }
 .zm-route-where + .zm-route-where { margin-top: 2px; }
 .zm-route-where-off { opacity: .6; }
@@ -70136,6 +70248,13 @@ html.zm-theme-dark .zm-wn-list li { background: rgba(255,255,255,.05); }
 .zm-st-ext-line { margin: -4px 0 6px; overflow-wrap: anywhere; }
 .zm-st-name { display: flex; flex: 1 1 auto; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
 .zm-st-line { display: inline-flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+.zm-mq-hd { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin: 0 0 8px; }
+.zm-mq-hd h3 { margin: 0 !important; }
+.zm-mq-info { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; margin: 12px 0 10px; }
+.zm-mq-i { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 9px 12px; border-radius: 10px; border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.06); }
+.zm-mq-k { font-size: 11px; letter-spacing: .04em; text-transform: uppercase; opacity: .6; }
+.zm-mq-v { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+@media (max-width: 600px) { .zm-mq-info { grid-template-columns: minmax(0, 1fr); } }
 .zm-st-secdel { margin-top: 16px; }
 .zm-st-ext-link { font-size: 13px; color: inherit; opacity: .75; text-decoration: underline; text-underline-offset: 2px; }
 .zm-st-ext-link:hover { opacity: 1; }
