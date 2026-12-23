@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.151
+# Version: 5.152
 ZM_VERSION_EOF
 set -e
 
@@ -2785,7 +2785,7 @@ status() {
 		fi
 	fi
 
-	local zs_yv=false zs_qy=false zs_ex=false zs_rk=false zs_rko=false zs_rkf=false zs_ws=false zs_ul=false zs_ulo=false zs_ip=false zs_yt=false zs_zd=false zs_zdon=false zs_s2=false zs_pd=false zs_pw="" zs_hz=false zs_hzu=false zs_gv="" zs_mq=false zs_mqo=false
+	local zs_yv=false zs_qy=false zs_ex=false zs_rk=false zs_rko=false zs_rkf=false zs_ws=false zs_ul=false zs_ulo=false zs_ip=false zs_yt=false zs_zd=false zs_zdon=false zs_s2=false zs_pd=false zs_pw="" zs_hz=false zs_hzu=false zs_gv="" zs_mq=false zs_mqo=false z2m=false z2mo=false
 	[ -f /opt/zapret-manager-luci/yv_off ] && zs_yv=true
 	local zs_mo=false zs_mf=""
 	if [ -f "$MAIN_OFF_FLAG" ]; then
@@ -2813,7 +2813,11 @@ status() {
 		_zl_used exclude && zs_hzu=true
 		zs_gv="$(_zo_gv_cur)"
 	fi
-	printf '{"pkg":"%s","zapret":"%s","zapret_running":%s,"zapret_version":"%s","zapret2":"%s","zapret2_running":%s,"strategy":"%s","flowseal":"%s","yv_off":%s,"quic_yt":%s,"expert":%s,"rkn":%s,"rkn_on":%s,"rkn_fits":%s,"rkn_count":%s,"rkn_src":"%s","wssize":%s,"ulist":%s,"ulist_on":%s,"ulist_count":%s,"testing":%s,"test_now":"%s","ipid":%s,"ipid_want":"%s","gv":"%s","gv_want":"%s","gv_list":"%s","yt_tcp":%s,"z2_luci":"%s","zdoh":%s,"zdoh_on":%s,"zdoh_doms":"%s","zdoh_own":%s,"s2":%s,"pending":%s,"pending_was":"%s","hdrezka":%s,"hdrezka_used":%s,"main_off":%s,"main_fam":"%s","vpnskip":%s,"vpnskip_ifs":"%s","zapret_boot":%s,"zapret2_boot":%s,"zapret2_ver":"%s","zapret2_latest":"%s","zapret2_upd":%s,"zmasque":%s,"zmasqueonly":%s}\n' \
+	if [ -f "$Z2_CONF" ]; then
+		_z2_masque_on && z2m=true
+		_z2_masque_only_on && z2mo=true
+	fi
+	printf '{"pkg":"%s","zapret":"%s","zapret_running":%s,"zapret_version":"%s","zapret2":"%s","zapret2_running":%s,"strategy":"%s","flowseal":"%s","yv_off":%s,"quic_yt":%s,"expert":%s,"rkn":%s,"rkn_on":%s,"rkn_fits":%s,"rkn_count":%s,"rkn_src":"%s","wssize":%s,"ulist":%s,"ulist_on":%s,"ulist_count":%s,"testing":%s,"test_now":"%s","ipid":%s,"ipid_want":"%s","gv":"%s","gv_want":"%s","gv_list":"%s","yt_tcp":%s,"z2_luci":"%s","zdoh":%s,"zdoh_on":%s,"zdoh_doms":"%s","zdoh_own":%s,"s2":%s,"pending":%s,"pending_was":"%s","hdrezka":%s,"hdrezka_used":%s,"main_off":%s,"main_fam":"%s","vpnskip":%s,"vpnskip_ifs":"%s","zapret_boot":%s,"zapret2_boot":%s,"zapret2_ver":"%s","zapret2_latest":"%s","zapret2_upd":%s,"zmasque":%s,"zmasqueonly":%s,"z2masque":%s,"z2masqueonly":%s}\n' \
 		"$PKG" "$zr" "$zr_running" "$(esc "$zr_ver")" "$zr2" "$zr2_running" "$(esc "$strat")" "$(esc "$fs_marker")" \
 		"$zs_yv" "$zs_qy" "$zs_ex" "$zs_rk" "$zs_rko" "$zs_rkf" \
 		"$(_zo_rkn_count)" "$(_zo_rkn_src)" \
@@ -2822,7 +2826,7 @@ status() {
 		"$zs_yt" "$(esc "$zr2_luci")" "$zs_zd" "$zs_zdon" "$(esc "$zdd")" "$zdo" "$zs_s2" "$zs_pd" "$zs_pw" "$zs_hz" "$zs_hzu" "$zs_mo" "$zs_mf" \
 		"$(_zm_zskip_on && echo true || echo false)" "$(_zm_zskip_on && [ -f "$ZSKIP_NFT" ] && sed -n 's/^.*oifname "\([^"]*\)".*$/\1/p' "$ZSKIP_NFT" | tr '\n' ' ' | sed 's/ $//')" \
 		"$(_zm_boot zapret && echo true || echo false)" "$(_zm_boot zapret2 && echo true || echo false)" \
-		"$(esc "$(_z2_inst_ver)")" "$(esc "$(_z2_latest_cache)")" "$(_z2_upd_avail && echo true || echo false)" "$zs_mq" "$zs_mqo"
+		"$(esc "$(_z2_inst_ver)")" "$(esc "$(_z2_latest_cache)")" "$(_z2_upd_avail && echo true || echo false)" "$zs_mq" "$zs_mqo" "$z2m" "$z2mo"
 }
 _zm_boot() {
 	local f
@@ -10499,7 +10503,7 @@ case "$cmd" in
 		case "$1" in rkn:*|wssize:*|ipid:*|masque:*) [ -f "$CONF" ] && { _nochange_guard || exit 1; } ;; esac ;;
 esac
 case "$cmd:$1" in
-	zapret_opt_set:hdrezka:*|zapret_opt_set:vpnskip:*) ;;
+	zapret_opt_set:hdrezka:*|zapret_opt_set:vpnskip:*|zapret_opt_set:z2masque:*|zapret_opt_set:z2masqueonly:*) ;;
 	*)
 case "$cmd" in
 	strategy_set_v|strategy_set_flowseal|strategy_set_youtube|youtube_quic_set|discord_set_dv|discord_set_fake|game_set|game_set_fake|game_toggle_xtreme|zapret_opt_set)
@@ -23067,6 +23071,7 @@ do_remove_zapret2() {
 	_zm_wipe /etc/config/zapret2 /etc/config/zapret2-opkg /etc/config/zapret2.apk-new /opt/zapret2 /etc/init.d/zapret2 /etc/rc.d/*zapret2 /etc/hotplug.d/*/*zapret2 /tmp/zapret2* &&
 		echo "   ✓ Файлы удалены, остатков нет" || rc=1
 	_zm_cron_drop 'zapret2' 'Zapret2'
+	rm -f "$Z2_MASQUE_FLAG"
 	_zm_rm_listed zapret2 || rc=1
 	_zm_fw_reload >/dev/null 2>&1
 	_ft_zapret_gone
@@ -23288,6 +23293,9 @@ _z2c_put() {
 		src="$wsfix"
 		echo "   · секция WS-профиля приведена к рабочему виду Flowseal (ipcache-hostname=1 и домен googlevideo.com в начале, без filter_l7 и без list_hosts_youtube, ip_id=seq:ip_id_conn)" >&2
 	fi
+	if [ -f "$Z2_MASQUE_FLAG" ]; then
+		_z2_masque_inject "$src" || echo "   · стратегия MASQUE: не удалось вернуть секции в конфиг" >&2
+	fi
 	_z2_exclude_refresh || true
 	_z2c_up && run=true
 	cp "$Z2_CONF" "$prev" 2>/dev/null || { echo '{"error":"не удалось сохранить резервную копию"}'; return 1; }
@@ -23421,6 +23429,221 @@ z2_strat_set() {
 	_z2c_put "$new" || rc=1
 	rm -f "$in" "$names" "$cur" "$new"
 	return $rc
+}
+
+# --- стратегия MASQUE для Zapret2 -------------------------------------------------
+# То же, что блок MASQUE в Zapret: две секции strategy в самое начало конфига —
+# TCP (получение ключей api.cloudflareclient.com) и UDP (сам туннель consumer-masque).
+# Нужно, чтобы Zapret2 не мешал Steer получить ключи и поднять туннель.
+Z2_MASQUE_FLAG="$ZM_STATE_DIR/zapret2_masque"
+Z2_MASQUE_SEC_TCP="MASQUE"
+Z2_MASQUE_SEC_UDP="MASQUE_UDP"
+Z2_MASQUE_PORTS="${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}"
+# 443 уже есть в nfqws_ports_* — добавляем только альтернативные порты
+Z2_MASQUE_PORTS_ADD="500,1701,4500,4443,8443,8095"
+
+# $1 — имя секции strategy: секция есть и включена (option enabled '1'; строки нет — включена)
+_z2_sec_enabled() {
+	[ -f "$Z2_CONF" ] && [ -n "$1" ] || return 1
+	tr -d '\r' < "$Z2_CONF" | awk -F"'" -v S="$1" '
+		/^config strategy / { if (cur == S) found = en; cur = $2; en = 1; next }
+		/^config / { if (cur == S) found = en; cur = ""; next }
+		cur != "" && /^[ \t]*option enabled / { en = ($2 == "1") }
+		END { if (cur == S) found = en; exit !(found == 1) }'
+}
+
+_z2_masque_on() { _z2_sec_enabled "$Z2_MASQUE_SEC_TCP" && _z2_sec_enabled "$Z2_MASQUE_SEC_UDP"; }
+
+# $1 — файл конфига: обе секции MASQUE на месте, независимо от enabled
+_z2_masque_has() {
+	[ -f "$1" ] || return 1
+	tr -d '\r' < "$1" | awk -F"'" -v A="$Z2_MASQUE_SEC_TCP" -v B="$Z2_MASQUE_SEC_UDP" '
+		/^config strategy / { if ($2 == A) a = 1; if ($2 == B) b = 1 }
+		END { exit !(a && b) }'
+}
+
+# в конфиге остались только включённые секции MASQUE
+_z2_masque_only_on() {
+	_z2_masque_on || return 1
+	if tr -d '\r' < "$Z2_CONF" | awk -F"'" -v A="$Z2_MASQUE_SEC_TCP" -v B="$Z2_MASQUE_SEC_UDP" '
+		/^config strategy / { if (cur != "" && en && cur != A && cur != B) other = 1; cur = $2; en = 1; next }
+		/^config / { if (cur != "" && en && cur != A && cur != B) other = 1; cur = ""; next }
+		cur != "" && /^[ \t]*option enabled / { en = ($2 == "1") }
+		END { if (cur != "" && en && cur != A && cur != B) other = 1; exit (other ? 0 : 1) }'; then
+		return 1
+	fi
+	return 0
+}
+
+# две секции strategy: TCP (ключи) и UDP (туннель). Формат zapret2: --lua-desync, --payload.
+_z2_masque_body() {
+	printf '%s\n' \
+		"config strategy '$Z2_MASQUE_SEC_TCP'" \
+		"	option enabled '1'" \
+		"	option port '$Z2_MASQUE_PORTS'" \
+		"	list protocol 'tcp'" \
+		"	list filter_l3 'ipv4'" \
+		"	option script '--hostlist-domains=api.cloudflareclient.com,cloudflareclient.com" \
+		"--payload=tls_client_hello" \
+		"--lua-desync=fake:blob=blob_stun:tcp_seq=0:tcp_ack=-66000:badsum:repeats=8" \
+		"--lua-desync=multisplit:pos=1:seqovl=654:seqovl_pattern=blob_stun'" \
+		"" \
+		"config strategy '$Z2_MASQUE_SEC_UDP'" \
+		"	option enabled '1'" \
+		"	option port '$Z2_MASQUE_PORTS'" \
+		"	list protocol 'udp'" \
+		"	list filter_l3 'ipv4'" \
+		"	option script '--hostlist-domains=consumer-masque.cloudflareclient.com" \
+		"--ipset-ip=162.159.198.1,162.159.198.2" \
+		"--payload=quic_initial" \
+		"--lua-desync=fake:blob=blob_quic_initial_www_google_com:repeats=8'" \
+		""
+}
+
+# $1 — файл конфига, $2 — tcp|udp: option nfqws_ports_<...> из секции zapret2
+_z2f_ports_get() {
+	{ tr -d '\r' < "$1"; } 2>/dev/null | awk -v K="nfqws_ports_$2" '
+		/^config zapret2 / { f = 1; next }
+		f && /^config / { exit }
+		f && $1 == "option" && $2 == K { v = $3; gsub(/[\047"]/, "", v); printf "%s", v; exit }'
+}
+
+# $1 — список портов, $2 — что добавить
+_z2_plist_add() {
+	awk -v C="$1" -v A="$2" 'BEGIN {
+		n = split(C, c, ","); m = split(A, a, ",")
+		for (i = 1; i <= n; i++) if (c[i] != "" && !(c[i] in s)) { s[c[i]] = 1; o = o (o == "" ? "" : ",") c[i] }
+		for (i = 1; i <= m; i++) if (a[i] != "" && !(a[i] in s)) { s[a[i]] = 1; o = o (o == "" ? "" : ",") a[i] }
+		print o }'
+}
+
+# $1 — список, $2 — что убрать, $3 — чем занято у других стратегий
+_z2_plist_del() {
+	awk -v C="$1" -v X="$2" -v U="$3" 'BEGIN {
+		n = split(C, c, ","); m = split(X, x, ","); k = split(U, u, ",")
+		for (i = 1; i <= k; i++) if (u[i] != "") keep[u[i]] = 1
+		for (i = 1; i <= m; i++) if (x[i] != "") drop[x[i]] = 1
+		for (i = 1; i <= n; i++) if (c[i] != "" && !((c[i] in drop) && !(c[i] in keep))) o = o (o == "" ? "" : ",") c[i]
+		print o }'
+}
+
+# $1 — файл, $2 — add|del: порты MASQUE в nfqws_ports_tcp/udp (+del: не трогаем занятые чужими стратегиями)
+_z2_masque_ports() {
+	local f="$1" mode="$2" t u nt nu used tmp="$1.ports.$$"
+	t="$(_z2f_ports_get "$f" tcp)"; u="$(_z2f_ports_get "$f" udp)"
+	[ -n "$t" ] || [ -n "$u" ] || return 0
+	if [ "$mode" = add ]; then
+		nt="$(_z2_plist_add "$t" "$Z2_MASQUE_PORTS_ADD")"
+		nu="$(_z2_plist_add "$u" "$Z2_MASQUE_PORTS_ADD")"
+	else
+		used="$(tr -d '\r' < "$f" | awk -F"'" '
+			/^config strategy / { s = 1; next }
+			/^config / { s = 0; next }
+			s && /^[ \t]*option port / { print $2 }' | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | LC_ALL=C sort -u | tr '\n' ',')"
+		nt="$(_z2_plist_del "$t" "$Z2_MASQUE_PORTS_ADD" "$used")"
+		nu="$(_z2_plist_del "$u" "$Z2_MASQUE_PORTS_ADD" "$used")"
+	fi
+	[ "$nt" = "$t" ] && [ "$nu" = "$u" ] && return 0
+	tr -d '\r' < "$f" | awk -v T="$nt" -v U="$nu" -v Q="'" '
+		/^config zapret2 / { inm = 1 }
+		inm && /^config / && $0 !~ /^config zapret2 / { inm = 0 }
+		inm && /^[ \t]*option nfqws_ports_tcp / { printf "\toption nfqws_ports_tcp %s%s%s\n", Q, T, Q; next }
+		inm && /^[ \t]*option nfqws_ports_udp / { printf "\toption nfqws_ports_udp %s%s%s\n", Q, U, Q; next }
+		{ print }' > "$tmp" || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$f"
+	return 0
+}
+
+# $1 — файл конфига: добавить недостающие блоки blob, на которые ссылаются секции MASQUE
+_z2_masque_blobs() {
+	local f="$1" d="${Z2_FAKE_DIR:-/opt/zapret2/files/fake}" n
+	for n in blob_stun blob_quic_initial_www_google_com; do
+		grep -q "^config blob '$n'" "$f" 2>/dev/null && continue
+		printf "\nconfig blob '%s'\n\toption path '%s/%s.bin'\n\toption enabled '1'\n" "$n" "$d" "${n#blob_}" >> "$f" || return 1
+	done
+	return 0
+}
+
+# $1 — файл конфига: добавить недостающие секции MASQUE в самое начало стратегий
+_z2_masque_inject() {
+	_z2_masque_has "$1" && return 0
+	local f="$1" bf="$1.mqb.$$" t="$1.mq.$$"
+	_z2_masque_body > "$bf" || return 1
+	tr -d '\r' < "$f" | awk -v B="$bf" -v S1="$Z2_MASQUE_SEC_TCP" -v S2="$Z2_MASQUE_SEC_UDP" -v Q="'" '
+		function flush() {
+			if (buf == "") return
+			if (kind == "s") {
+				if (cur == S1 || cur == S2) { buf = ""; return }
+				if (!ins) { printf "%s", body; ins = 1 }
+			}
+			printf "%s", buf; buf = ""
+		}
+		BEGIN { while ((getline l < B) > 0) body = body l "\n"; close(B) }
+		/^config / { flush(); kind = ""; cur = ""; if ($0 ~ /^config strategy /) { split($0, a, Q); kind = "s"; cur = a[2] } buf = $0 "\n"; next }
+		{ buf = buf $0 "\n" }
+		END { flush(); if (!ins) { if (NR) printf "\n"; printf "%s", body } }' > "$t" || { rm -f "$bf" "$t"; return 1; }
+	rm -f "$bf"
+	_z2c_valid "$t" || { rm -f "$t"; return 1; }
+	cat "$t" > "$f"; rm -f "$t"
+	return 0
+}
+
+# $1 — on | off | only: пересобрать конфиг и применить через _z2c_put (перезапуск Zapret2)
+_z2_masque_apply() {
+	local mode="$1" src="$ZM_STATE_DIR/zapret2.mq.$$" bf="$ZM_STATE_DIR/zapret2.mqb.$$" out rc=0
+	case "$mode" in on|off|only) ;; *) echo '{"error":"неизвестное значение"}'; return 1 ;; esac
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	_z2_masque_body > "$bf" || { rm -f "$bf"; return 1; }
+	tr -d '\r' < "$Z2_CONF" | awk -v M="$mode" -v S1="$Z2_MASQUE_SEC_TCP" -v S2="$Z2_MASQUE_SEC_UDP" -v Q="'" -v B="$bf" '
+		function flush() {
+			if (buf == "") return
+			if (kind == "s") {
+				if (cur == S1 || cur == S2) { buf = ""; return }
+				if (M == "off") { printf "%s", buf; buf = ""; return }
+				if (M == "only") { buf = ""; if (!ins) { printf "%s", body; ins = 1 } return }
+				if (!ins) { printf "%s", body; ins = 1 }
+			}
+			printf "%s", buf; buf = ""
+		}
+		BEGIN { while ((getline l < B) > 0) body = body l "\n"; close(B) }
+		/^config / { flush(); kind = ""; cur = ""; if ($0 ~ /^config strategy /) { split($0, a, Q); kind = "s"; cur = a[2] } buf = $0 "\n"; next }
+		{ buf = buf $0 "\n" }
+		END { flush(); if (M != "off" && !ins) { if (NR) printf "\n"; printf "%s", body } }' > "$src" || { rm -f "$bf" "$src"; echo '{"error":"не удалось собрать конфиг"}'; return 1; }
+	rm -f "$bf"
+	if [ "$mode" = off ]; then _z2_masque_ports "$src" del; else _z2_masque_ports "$src" add; _z2_masque_blobs "$src"; fi
+	_z2c_valid "$src" || { rm -f "$src"; echo '{"error":"полученный конфиг не прошёл проверку — файл не тронут"}'; return 1; }
+	if cmp -s "$src" "$Z2_CONF"; then
+		rm -f "$src"
+		if [ "$mode" = off ]; then rm -f "$Z2_MASQUE_FLAG"; else mkdir -p "$ZM_STATE_DIR"; : > "$Z2_MASQUE_FLAG"; fi
+		return 0
+	fi
+	[ "$mode" = off ] && rm -f "$Z2_MASQUE_FLAG"
+	out="$(_z2c_put "$src")"; rc=$?
+	rm -f "$src"
+	[ "$rc" = 0 ] || { printf '%s\n' "$out"; return 1; }
+	case "$mode" in
+		on|only) mkdir -p "$ZM_STATE_DIR"; : > "$Z2_MASQUE_FLAG" ;;
+	esac
+	return 0
+}
+
+# $1 — z2masque|z2masqueonly, $2 — on|off. Печатает status (как остальные переключатели).
+_z2_masque_toggle() {
+	local what="$1" val="$2" msg=""
+	case "$val" in on|off) ;; *) echo '{"error":"неизвестное значение"}'; return 1 ;; esac
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	case "$what" in
+		z2masque)
+			if [ "$val" = on ]; then _z2_masque_apply on || return 1; msg="стратегия MASQUE добавлена"
+			else _z2_masque_apply off || return 1; msg="стратегия MASQUE убрана"; fi ;;
+		z2masqueonly)
+			[ "$val" = on ] || { echo '{"error":"В стратегии уже только MASQUE — другую стратегию выберите в списке стратегий"}'; return 1; }
+			_z2_masque_apply only || return 1; msg="в стратегии оставлен только MASQUE" ;;
+		*) echo '{"error":"неизвестная настройка"}'; return 1 ;;
+	esac
+	logger -t zapret-manager "Zapret2: $msg"
+	status
+	return 0
 }
 
 Z2_FAKE_DIR=/opt/zapret2/files/fake
@@ -25355,6 +25578,10 @@ zapret_opt_set() {
 		logger -t zapret-manager "Zapret: трафик VPN $([ "$val" = on ] && echo "больше не обрабатывается" || echo "снова обрабатывается")"
 		status; return 0
 	fi
+	case "$what" in
+		z2masque|z2masqueonly)
+			_z2_masque_toggle "$what" "$val"; return $? ;;
+	esac
 	[ -x /etc/init.d/zapret ] && [ -f "$CONF" ] || { echo '{"error":"Zapret не установлен"}'; return 1; }
 	case "$what" in
 		rkn_src)
@@ -68247,6 +68474,34 @@ function z2StratCard(view) {
 							renderCards(res);
 						}).catch(function() { view.vsBusy = false; zm.toast('Роутер не ответил', 'error'); renderCards(d); });
 					}, !!(view.busy2 || view.vsBusy)));
+				var mqOn = d.z2masque === true;
+				z2Card.appendChild(zm.swRow(mqOn, view.mqBusy === 'masque' ? 'Стратегия MASQUE — применяем…' : 'Стратегия MASQUE',
+					'Добавляет в самое начало стратегии Zapret2 две секции: TCP на портах 443, 500, 1701, 4500, 4443, 8443, 8095 для api.cloudflareclient.com (получение ключей) и UDP на тех же портах для consumer-masque.cloudflareclient.com и 162.159.198.1–2 (сам туннель MASQUE). Нужно, чтобы Zapret2 не мешал Steer получить ключи и поднять туннель. Сохраняется при смене стратегии. Порты 500, 1701, 4500, 4443, 8443, 8095 добавляются в nfqws_ports_tcp/udp основной секции.',
+					function() {
+						if (view.busy2 || view.vsBusy || view.mqBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+						view.mqBusy = 'masque'; renderCards(d);
+						zm.zapretOptSet('z2masque:' + (mqOn ? 'off' : 'on')).then(function(res) {
+							view.mqBusy = '';
+							if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); renderCards(d); return; }
+							zm.toast(mqOn ? 'Стратегия MASQUE убрана' : 'Стратегия MASQUE добавлена', 'info');
+							renderCards(res);
+							if (view.z2RefreshAll) view.z2RefreshAll(400);
+						}).catch(function() { view.mqBusy = ''; zm.toast('Роутер не ответил', 'error'); renderCards(d); });
+					}, !!(view.busy2 || view.vsBusy || view.mqBusy)));
+				if (mqOn) z2Card.appendChild(zm.swRow(d.z2masqueonly === true, view.mqBusy === 'masqueonly' ? 'Оставляем только стратегию MASQUE — применяем…' : 'Оставить только стратегию MASQUE',
+					'Удаляет из конфигурации Zapret2 все остальные секции strategy и оставляет только две секции MASQUE: TCP для api.cloudflareclient.com и UDP для consumer-masque.cloudflareclient.com. Выключить нельзя — другую стратегию выберите в списке стратегий.',
+					function() {
+						if (view.busy2 || view.vsBusy || view.mqBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+						if (d.z2masqueonly === true) { zm.toast('В стратегии уже только MASQUE — другую стратегию выберите в списке стратегий', 'info'); return; }
+						view.mqBusy = 'masqueonly'; renderCards(d);
+						zm.zapretOptSet('z2masqueonly:on').then(function(res) {
+							view.mqBusy = '';
+							if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); renderCards(d); return; }
+							zm.toast('В стратегии осталась только стратегия MASQUE', 'info');
+							renderCards(res);
+							if (view.z2RefreshAll) view.z2RefreshAll(400);
+						}).catch(function() { view.mqBusy = ''; zm.toast('Роутер не ответил', 'error'); renderCards(d); });
+					}, !!(view.busy2 || view.vsBusy || view.mqBusy)));
 				// Что применено сейчас: строки заполняются, когда роутер ответит
 				z2InfoCache = { at: 0, data: null };   // после перерисовки сводка читается заново
 				z2Card.appendChild(E('hr', { 'class': 'zm-z2-sep' }));
