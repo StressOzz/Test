@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.141
+# Version: 5.142
 ZM_VERSION_EOF
 set -e
 
@@ -35580,14 +35580,15 @@ _st_masque_json() {
 }
 
 _st_masque_status_json() {
-	local on=false have=false auto=false probe=false
+	local on=false have=false auto=false probe=false pko
 	_st_masque_have && have=true
 	_st_masque_on && on=true
 	[ "$(_st_masque_autoport)" = 1 ] && auto=true
 	[ "$(_st_masque_probe)" = 1 ] && probe=true
-	printf '{"on":%s,"have":%s,"server":"%s","port":%s,"address":"%s","sni":"%s","auto":%s,"probe":%s,"ports":"%s"}' \
-		"$on" "$have" "$(esc "$(_st_masque_srv)")" "$(_st_masque_port)" "$(esc "$(_st_masque_val address)")" \
-		"$(esc "$(_st_masque_sni)")" "$auto" "$probe" "$STL_MASQUE_PORTS"
+	pko="$(_st_masque_setv port_ok)"; case "$pko" in ''|*[!0-9]*) pko=0 ;; esac
+	printf '{"on":%s,"have":%s,"server":"%s","srv_set":"%s","port":%s,"port_ok":%s,"address":"%s","sni":"%s","auto":%s,"probe":%s,"ports":"%s"}' \
+		"$on" "$have" "$(esc "$(_st_masque_srv)")" "$(esc "$(_st_masque_setv server)")" "$(_st_masque_port)" "$pko" \
+		"$(esc "$(_st_masque_val address)")" "$(esc "$(_st_masque_sni)")" "$auto" "$probe" "$STL_MASQUE_PORTS"
 }
 
 _st_masque_zone() {
@@ -35865,7 +35866,7 @@ _st_masque_register() {
 	if [ -z "$ok" ]; then
 		rm -f "$reg"
 		_st_masque_usque_try && return 0
-		if [ -n "$net" ]; then echo "   Выход: положите $ST_MASQUE_DIR/usque-config.json (config.json от «usque register» с ПК/через VPN) или адрес прокси одной строкой в $ST_MASQUE_DIR/proxy (socks5h://host:port)"
+		if [ -n "$net" ]; then echo "   Возможный выход: установите Zapret или Zapret2 и попробуйте снова"
 		else echo "   Cloudflare не выдал ключи ни через одну версию API — смотрите ответы выше"; fi
 		return 1
 	fi
@@ -57526,6 +57527,7 @@ return view.extend({
 			keepCard.appendChild(E('div', { 'class': 'zm-sx-grid' }, items));
 		}
 		var secCard = E('div', { 'class': 'zm-card zm-kv' }), connCard = E('div', { 'class': 'zm-card zm-kv' });
+		var mqCard = E('div', { 'class': 'zm-card' }), mqDraft = null;
 		var secCur = 'main', secGen = 0, connPick = null, ifChoose = false, ifSel = null, nameDraft = null, wayOpen = false, warpExitAfter = false;
 		try { secCur = localStorage.getItem('zm.steer.sec') || 'main'; } catch (e) {}
 
@@ -57621,6 +57623,8 @@ return view.extend({
 			else if (lastAction === 'devs_set') msg = 'Готово, выбор устройств применён';
 			else if (lastAction === 'engine') msg = 'Движок Steer обновлён';
 			else if (lastAction === 'engine_ver') msg = 'Версия ядра steer сменена';
+			else if (lastAction === 'masque_set') msg = 'Настройки MASQUE сохранены и применены';
+			else if (lastAction === 'masque_autoport') msg = 'Порт MASQUE подобран';
 			else if (lastAction === 'lists_bg') msg = 'Готово, свежие списки работают';
 			else if (lastAction === 'sec_kind') msg = 'Подключение секции «' + secName(secCur) + '» применено';
 			else if (lastAction === 'sec_del') msg = 'Секция удалена';
@@ -60938,35 +60942,7 @@ return view.extend({
 					} }, 'Пересоздать') : E([]),
 					mq.have ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
 						zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
-					} }, 'Удалить') : E([]),
-						mq.have ? E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
-							var pm0 = mq.auto ? 'auto' : 'fixed', curPort = String(mq.port || '443');
-							zm.dialog({ title: 'Настройки MASQUE', okText: 'Сохранить',
-								intro: 'Порт и точка входа, по которым идёт рукопожатие MASQUE. Если провайдер режет UDP (чаще всего это 443), выберите «подбирать автоматически» — панель переберёт порты Cloudflare и оставит рабочий.',
-								blocks: [
-									{ type: 'choice', id: 'pm', title: 'Порт входа', value: pm0, options: [
-										{ id: 'auto', label: 'Подбирать автоматически', hint: 'Перебрать ' + String(mq.ports || '443 500 1701 4500 4443 8443 8095').split(' ').join(', ') + ' и оставить тот, где рукопожатие прошло' },
-										{ id: 'fixed', label: 'Указать порт', hint: 'Жёстко заданный порт — например 500 или 1701, если 443 у вас закрыт' }
-									] },
-									{ type: 'input', id: 'port', title: 'Порт', value: curPort, placeholder: '443', show: function(v) { return v.pm === 'fixed'; } },
-									{ type: 'input', id: 'server', title: 'Точка входа', value: mq.server || '', placeholder: '162.159.198.1', hint: 'Пусто — 162.159.198.1. Cloudflare для MASQUE: 162.159.198.1 и 162.159.198.2' },
-									{ type: 'input', id: 'sni', title: 'SNI рукопожатия', value: mq.sni || '', placeholder: 'consumer-masque.cloudflareclient.com', hint: 'Пусто — по умолчанию. Меняют, если рукопожатие режут по имени' },
-									{ type: 'switch', id: 'probe', label: 'Проверять рукопожатие', hint: 'После сохранения убедиться, что туннель поднялся, и если нет — подобрать рабочий порт', value: mq.probe !== false }
-								],
-								canOk: function(v) {
-									if (v.pm === 'fixed') { var p = String(v.port || '').replace(/\s+/g, ''); if (!/^[0-9]+$/.test(p) || +p < 1 || +p > 65535) return false; }
-									return true;
-								}
-							}).then(function(v) {
-								if (!v) return;
-								var p = v.pm === 'auto' ? 'auto' : String(v.port || '').replace(/\s+/g, '');
-								var arg = 'port=' + p + '|server=' + String(v.server || '').replace(/[^A-Za-z0-9.-]/g, '') + '|sni=' + String(v.sni || '').replace(/[^A-Za-z0-9.-]/g, '') + '|probe=' + (v.probe ? '1' : '0');
-								act('masque_set', arg, 'Применяем настройки MASQUE');
-							});
-						} }, 'Настройки') : E([]),
-						mq.have ? E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
-							act('masque_autoport', '', 'Подбираем порт MASQUE — перебираем порты Cloudflare');
-						} }, 'Подобрать порт') : E([])
+					} }, 'Удалить') : E([])
 					]));
 			} else if (kind === 'vpn') {
 				var vp = main ? null : s.vpn || {};
@@ -60983,6 +60959,85 @@ return view.extend({
 					secAct('sec_del', id, 'Секция удалена', function() { secTo('main'); });
 				});
 			} }, 'Удалить секцию') ]));
+		}
+
+		function mqHostOk(v) { return v.length <= 253 && /^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(v) && v.indexOf('..') < 0; }
+
+		function renderMq() {
+			mqCard.innerHTML = '';
+			var mq = data.masque || {};
+			var show = !!data.installed && !data.blocker && isMain();
+			mqCard.style.display = show ? '' : 'none';
+			if (!show) { mqDraft = null; return; }
+			if (mqCard.parentNode !== panes.conn || mqCard.previousSibling !== connCard) panes.conn.insertBefore(mqCard, connCard.nextSibling);
+			var d = mqDraft || (mqDraft = { pm: mq.auto ? 'auto' : 'fixed', port: String(mq.port || '443'), server: String(mq.srv_set || ''), sni: String(mq.sni || ''), probe: mq.probe !== false });
+			mqCard.appendChild(E('h3', {}, 'Настройки MASQUE'));
+			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Порт, точка входа и SNI, по которым идёт рукопожатие MASQUE. Провайдеры часто режут UDP/443 — тогда выберите «подбирать»: панель переберёт порты Cloudflare и запомнит рабочий. Настройки применяются, когда MASQUE включён.'));
+
+			function current() {
+				var p = String(d.port || '').replace(/\s+/g, ''), srv = String(d.server || '').trim(), sni = String(d.sni || '').trim();
+				if (d.pm === 'fixed') { if (!/^[0-9]+$/.test(p) || +p < 1 || +p > 65535) return null; }
+				else p = 'auto';
+				if (srv && !mqHostOk(srv)) return null;
+				if (sni && !mqHostOk(sni)) return null;
+				return { port: p, server: srv, sni: sni, probe: d.probe ? '1' : '0' };
+			}
+			function dirty() {
+				var c = current();
+				if (!c) return true;
+				return c.port !== (mq.auto ? 'auto' : String(mq.port || '443')) || c.server !== String(mq.srv_set || '') ||
+					c.sni !== String(mq.sni || '') || c.probe !== (mq.probe === false ? '0' : '1');
+			}
+			var saveBtn = E('button', { 'class': 'cbi-button cbi-button-positive' }, 'Сохранить');
+			function sync() { if (!busy && !!current() && dirty()) saveBtn.removeAttribute('disabled'); else saveBtn.setAttribute('disabled', ''); }
+
+			function segItem(id, label) {
+				var on = d.pm === id;
+				var go = function() { if (busy || d.pm === id) return; d.pm = id; renderMq(); };
+				return E('div', { 'class': 'zm-seg-item' + (on ? ' zm-active' : ''), 'role': 'radio', 'aria-checked': on ? 'true' : 'false', 'tabindex': '0',
+					'click': go, 'keydown': function(ev) { if ((ev.key === 'Enter' || ev.key === ' ') && !busy && d.pm !== id) { ev.preventDefault(); go(); } } }, label);
+			}
+			mqCard.appendChild(E('div', { 'class': 'zm-row zm-st-mode' }, [ E('span', { 'class': 'zm-label' }, 'Порт входа'), E('div', { 'class': 'zm-seg', 'role': 'radiogroup', 'aria-label': 'Порт входа MASQUE' }, [
+				segItem('auto', 'Подбирать'), segItem('fixed', 'Указать порт')
+			]) ]));
+			if (d.pm === 'auto') {
+				var pl = String(mq.ports || '').split(' ').filter(function(x) { return !!x; });
+				mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-2px 0 10px' },
+					'Порты для перебора: ' + (pl.length ? pl.join(', ') : '443, 500, 1701, 4500') + '. Сейчас используется ' + String(mq.port || '443') + (mq.port_ok ? ' — он и подобран' : '') + '.'));
+			} else {
+				var portIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'inputmode': 'numeric', 'autocomplete': 'off', 'spellcheck': 'false', 'placeholder': '443', 'style': 'width:110px', 'aria-label': 'Порт входа MASQUE' });
+				portIn.value = d.port;
+				portIn.addEventListener('input', function() { d.port = portIn.value; sync(); });
+				mqCard.appendChild(row('Порт', portIn));
+			}
+			var srvIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'autocomplete': 'off', 'spellcheck': 'false', 'autocapitalize': 'off', 'placeholder': '162.159.198.1', 'style': 'width:220px; max-width:100%', 'aria-label': 'Точка входа MASQUE' });
+			srvIn.value = d.server;
+			srvIn.addEventListener('input', function() { d.server = srvIn.value; sync(); });
+			mqCard.appendChild(row('Точка входа', srvIn));
+			mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Пусто — 162.159.198.1. Cloudflare для MASQUE: 162.159.198.1 и 162.159.198.2.'));
+			var sniIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'autocomplete': 'off', 'spellcheck': 'false', 'autocapitalize': 'off', 'placeholder': 'consumer-masque.cloudflareclient.com', 'style': 'width:340px; max-width:100%', 'aria-label': 'SNI рукопожатия MASQUE' });
+			sniIn.value = d.sni;
+			sniIn.addEventListener('input', function() { d.sni = sniIn.value; sync(); });
+			mqCard.appendChild(row('SNI рукопожатия', sniIn));
+			mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Пусто — по умолчанию. Меняют, если рукопожатие режут по имени.'));
+			mqCard.appendChild(zm.swRow(d.probe, 'Проверять рукопожатие', 'После сохранения убедиться, что туннель поднялся, и если нет — подобрать рабочий порт', function() { if (busy) return; d.probe = !d.probe; renderMq(); }, busy));
+
+			saveBtn.addEventListener('click', function() {
+				if (busy) return;
+				var c = current();
+				if (!c) { zm.toast('Проверьте поля: порт — число от 1 до 65535, точка входа и SNI — имя или IP-адрес', 'error'); return; }
+				mqDraft = null;
+				act('masque_set', 'port=' + c.port + '|server=' + c.server + '|sni=' + c.sni + '|probe=' + c.probe, 'Применяем настройки MASQUE');
+			});
+			var pickBtn = E('button', { 'class': 'cbi-button', 'disabled': (busy || !mq.on) ? '' : null, 'click': function() {
+				if (busy) return;
+				mqDraft = null;
+				act('masque_autoport', '', 'Подбираем порт MASQUE — перебираем порты Cloudflare');
+			} }, 'Подобрать порт');
+			mqCard.appendChild(E('div', { 'class': 'zm-actions' }, [ saveBtn, pickBtn ]));
+			if (!mq.have) mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' }, 'Ключи MASQUE ещё не получены — настройки сохранятся и применятся, когда ключи появятся.'));
+			else if (!mq.on) mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' }, 'MASQUE сейчас выключен — настройки применятся, когда вы его включите.'));
+			sync();
 		}
 
 		function renderTabs() {
@@ -61018,6 +61073,7 @@ return view.extend({
 			renderTabs();
 			renderSecs();
 			renderConn();
+			renderMq();
 			renderSub();
 			renderMain();
 			renderSet();
