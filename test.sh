@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.149
+# Version: 5.150
 ZM_VERSION_EOF
 set -e
 
@@ -5304,7 +5304,11 @@ _zo_masque_only_on() {
 }
 # оставить в стратегии только MASQUE: всё остальное содержимое NFQWS_OPT стирается
 _zo_masque_only() {
-	_zo_masque_put only
+	_zo_masque_put only || return 1
+	# довески, которые возвращают свои блоки при каждом перезапуске (_zo_gv_sync, _zo_doh_sync),
+	# выключаем вместе с их блоками — иначе gVideo/DoH приезжают обратно сразу после применения
+	rm -f "$ZO_GV_FLAG" "$ZO_DOH_FLAG"
+	return 0
 }
 _zo_masque_del() {
 	_zo_masque_rx
