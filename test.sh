@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.152
+# Version: 5.154
 ZM_VERSION_EOF
 set -e
 
@@ -1186,6 +1186,8 @@ fs2_check() { _zmE zapret fs2 && fs2_check "$@"; }
 fs2_ulist() { _zmE zapret fs2 && fs2_ulist "$@"; }
 ws_toggle() { _zmE zapret fs2 && ws_toggle "$@"; }
 z2_blob_set() { _zmL zapret && z2_blob_set "$@"; }
+_z2_masque_on() { _zmL zapret 2>/dev/null && _z2_masque_on "$@"; }
+_z2_masque_only_on() { _zmL zapret 2>/dev/null && _z2_masque_only_on "$@"; }
 do_str_refresh() { _zmL zapret && do_str_refresh "$@"; }
 str_refresh() { _zmL zapret && str_refresh "$@"; }
 _v_ok() { _zmL zapret && _v_ok "$@"; }
@@ -23556,11 +23558,47 @@ _z2_masque_ports() {
 
 # $1 — файл конфига: добавить недостающие блоки blob, на которые ссылаются секции MASQUE
 _z2_masque_blobs() {
-	local f="$1" d="${Z2_FAKE_DIR:-/opt/zapret2/files/fake}" n
+	local f="$1" d="${Z2_FAKE_DIR:-/opt/zapret2/files/fake}" n tmp
 	for n in blob_stun blob_quic_initial_www_google_com; do
 		grep -q "^config blob '$n'" "$f" 2>/dev/null && continue
 		printf "\nconfig blob '%s'\n\toption path '%s/%s.bin'\n\toption enabled '1'\n" "$n" "$d" "${n#blob_}" >> "$f" || return 1
 	done
+	tmp="$f.blb.$$"
+	tr -d '\r' < "$f" | awk -v D="$d" -v Q="'" '
+		BEGIN { split("blob_stun blob_quic_initial_www_google_com", t, " "); for (i = 1; i <= 2; i++) want[t[i]] = 1 }
+		function flush(   p, k, i, out, found) {
+			if (buf == "") return
+			if (kind == "b" && (name in want) && !en) {
+				p = pth; if (p == "") p = D "/" substr(name, 6) ".bin"
+				if (system("test -f \"" p "\" 2>/dev/null") == 0) {
+					k = split(buf, L, "\n"); out = ""; found = 0
+					for (i = 1; i <= k; i++) {
+						if (L[i] ~ /^[ \t]*option enabled /) { L[i] = "\toption enabled " Q "1" Q; found = 1 }
+						out = out (i > 1 ? "\n" : "") L[i]
+					}
+					if (!found) {
+						k = split(buf, L, "\n")
+						out = L[1] "\n\toption enabled " Q "1" Q "\n"
+						for (i = 2; i <= k; i++) out = out L[i] (i < k ? "\n" : "")
+					}
+					buf = out
+				}
+			}
+			printf "%s", buf; buf = ""
+		}
+		/^config / {
+			flush()
+			kind = ""; name = ""; en = 0; pth = ""
+			if ($0 ~ /^config blob /) { split($0, a, Q); kind = "b"; name = a[2] }
+			buf = $0 "\n"; next
+		}
+		kind == "b" && /^[ \t]*option enabled / { split($0, a, Q); en = (a[2] == "1") }
+		kind == "b" && /^[ \t]*option path / { split($0, a, Q); pth = a[2] }
+		{ buf = buf $0 "\n" }
+		END { flush() }' > "$tmp" || { rm -f "$tmp"; return 1; }
+	if cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
+	cat "$tmp" > "$f"
+	rm -f "$tmp"
 	return 0
 }
 
@@ -68476,7 +68514,7 @@ function z2StratCard(view) {
 					}, !!(view.busy2 || view.vsBusy)));
 				var mqOn = d.z2masque === true;
 				z2Card.appendChild(zm.swRow(mqOn, view.mqBusy === 'masque' ? 'Стратегия MASQUE — применяем…' : 'Стратегия MASQUE',
-					'Добавляет в самое начало стратегии Zapret2 две секции: TCP на портах 443, 500, 1701, 4500, 4443, 8443, 8095 для api.cloudflareclient.com (получение ключей) и UDP на тех же портах для consumer-masque.cloudflareclient.com и 162.159.198.1–2 (сам туннель MASQUE). Нужно, чтобы Zapret2 не мешал Steer получить ключи и поднять туннель. Сохраняется при смене стратегии. Порты 500, 1701, 4500, 4443, 8443, 8095 добавляются в nfqws_ports_tcp/udp основной секции.',
+					'Добавляет в самое начало стратегии две секции для туннеля MASQUE. Сохраняется при смене стратегии.',
 					function() {
 						if (view.busy2 || view.vsBusy || view.mqBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
 						view.mqBusy = 'masque'; renderCards(d);
@@ -81193,6 +81231,7 @@ function btn(text, cls, fn, off) {
 	return E('button', { 'class': 'cbi-button ' + (cls || 'cbi-button-action'), 'disabled': off ? '' : null, 'click': fn }, text);
 }
 function hint(t) { return E('div', { 'class': 'zm-hint' }, t); }
+var PK_NOTE = 'Установка и управление podkop-exp. В веб-интерфейсе — только добавление подписки и управление ею.';
 
 // конфликты с соседними разделами: та же плашка, что и в остальном Zapret Manager
 var BLOCKERS = {
@@ -81277,6 +81316,7 @@ function headCard(st, draw) {
 		? zm.badge(!!st.running, st.running ? 'работает' : 'остановлен', st.running ? '' : 'не запущен')
 		: zm.badge(false, '', 'не установлен');
 	var rows = [
+		hint(PK_NOTE),
 		row('Состояние', badge),
 		row('Автозапуск', st.installed ? (st.enabled ? 'включён' : 'выключен') : '—'),
 		row('Podkop', st.installed ? (shortVer(st.version) || 'установлен') : 'не установлен')
@@ -81396,6 +81436,7 @@ function installCard(st, draw) {
 	}
 	// не установлен: только состояние и кнопка — без строк про пакеты/архитектуру и пояснений
 	var kids = [
+		hint(PK_NOTE),
 		row('Состояние', zm.badge(false, '', 'не установлен')),
 		acts,
 		log
