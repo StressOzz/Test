@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.154
+# Version: 5.155
 ZM_VERSION_EOF
 set -e
 
@@ -64477,12 +64477,14 @@ return view.extend({
 			renderExtra();
 			var zsTimer = 0, zsSeen = false;
 			var zsSync = function() {
+				// пока идёт установка/обновление/удаление Zapret — карточку не трогаем: иначе названия стратегий скачут
+				if (zBusy || zPend) return;
 				if (document.body.contains(zCardWrap)) zsSeen = true;
 				else if (zsSeen) { window.removeEventListener('zm:zstatus', zsSync); document.removeEventListener('visibilitychange', zsVis); return; }
 				if (zsTimer) clearTimeout(zsTimer);
 				zsTimer = setTimeout(function() {
 					zsTimer = 0;
-					if (zPend) return;
+					if (zPend || zBusy) return;
 					zm.status().then(function(d) {
 						if (!d || d.error || zPend) return;
 						status = d; renderBanner();
