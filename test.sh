@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.181
+# Version: 5.182
 ZM_VERSION_EOF
 set -e
 
@@ -59307,6 +59307,7 @@ var PHASE_TEXT = {
 };
 
 var STEER_TABS = [ { id: 'conn', label: 'Подключение' }, { id: 'svc', label: 'Сервисы' }, { id: 'dev', label: 'Устройства' }, { id: 'byp', label: 'Исключения', common: true }, { id: 'set', label: 'Настройки', common: true } ];
+var PROBE_LABELS = { icmp: 'ICMP (ping)', tcp: 'Сайт через туннель (без ping)', none: 'Только факт поднятия' };
 var SEC_BOUND = { sub_noauto: 1, lists: 1, devs_set: 1, sub_status: 1, sub_probe: 1, sub_tcp: 1, lat_mode: 1, node_pol: 1, sub_home: 1, sub_links_get: 1, sub_set: 1, sub_links: 1, sub_update: 1, sub_remove: 1, sub_node: 1, sub_group: 1, sub_filter: 1, sub_hide: 1, sub_pick: 1, sub_ping: 1, sub_insecure: 1, sub_happ: 1 };
 
 function latClass(ms) {
@@ -59377,61 +59378,10 @@ function verLt(a, b) {
 return view.extend({
 	load: function() {
 		zm.injectCss();
-		return Promise.resolve(null);
-	},
-
-	renderPending: function() {
-		var self = this, tries = 0, done = false, busy = false, gen = 0, tmr = 0, cur = null;
-		function wrap(node) { return E('div', { 'class': 'zm-wrap' }, [ node ]); }
-		var shell = wrap(E('div', { 'class': 'zm-card' }, [
-			E('h3', {}, 'Steer'),
-			E('div', { 'class': 'zm-chk-bar' }, [ E('i', {}) ]),
-			E('p', { 'class': 'zm-hint' }, 'Читаю состояние Steer…')
-		]));
-		cur = shell;
-		function put(node) {
-			if (cur && cur.parentNode) { cur.parentNode.replaceChild(node, cur); cur = node; return; }
-			if (!node.parentNode) { if (tries++ < 40) setTimeout(function() { put(node); }, 50); return; }
-			cur = node;
-		}
-		function fail(text) {
-			done = true; clearTimeout(tmr);
-			put(wrap(E('div', { 'class': 'zm-card' }, [
-				E('h3', {}, 'Steer'),
-				E('div', { 'class': 'zm-wgr-warn', 'style': 'width:100%; box-sizing:border-box' }, [ text ]),
-				E('div', { 'class': 'zm-actions' }, [
-					E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-positive', 'click': function() { done = false; busy = false; tries = 0; put(shell); go(); } }, 'Повторить')
-				])
-			])));
-		}
-		function go() {
-			if (busy) return;
-			busy = true;
-			var g = ++gen;
-			clearTimeout(tmr);
-			tmr = setTimeout(function() {
-				if (g !== gen || done) return;
-				fail('Steer не ответил за 25 секунд. Обычно это значит, что ядро Steer или rpcd заняты: идёт установка, применение правил или зависла проверка. Подождите минуту и нажмите «Повторить». Если не поможет — откройте «Система» → «Журнал» и посмотрите, что пишет steer.');
-			}, 25000);
-			zm.steerStatus().then(function(res) {
-				if (g !== gen || done) return;
-				clearTimeout(tmr);
-				var node = null, err = null;
-				try { node = self.render(res || {}); } catch (e) { err = e; node = null; }
-				if (node) { done = true; put(node); return; }
-				fail('Steer ответил, но страница не собралась' + (err && err.message ? ': ' + String(err.message).slice(0, 200) : '') + '. Нажмите «Повторить»; если ошибка повторится — сообщите эту строку разработчику.');
-			}, function(e) {
-				if (g !== gen || done) return;
-				clearTimeout(tmr);
-				fail('Роутер не отдал состояние Steer' + (e && e.message ? ' (' + String(e.message).slice(0, 200) + ')' : '') + '. Проверьте, что rpcd запущен, и нажмите «Повторить».');
-			});
-		}
-		go();
-		return shell;
+		return zm.steerStatus();
 	},
 
 	render: function(data) {
-		if (!data) return this.renderPending();
 		data = data || {};
 		var wrap = E('div', { 'class': 'zm-wrap' });
 		var hostsWarn = zm.hostsWarn('Steer');
@@ -62955,7 +62905,6 @@ return view.extend({
 					if (main) act('sub_exit', 'iface:' + name, 'Пускаем сервисы через ' + name);
 					else secAct('sec_kind', secCur + '|iface|' + name, 'Секция «' + secName(secCur) + '» теперь идёт через ' + name);
 				}, function() { ifChoose = false; ifSel = null; if (main) connPick = null; renderAll(); });
-				var PROBE_LABELS = { icmp: 'ICMP (ping)', tcp: 'Сайт через туннель (без ping)', none: 'Только факт поднятия' };
 				if (to0 && to0.iface) {
 					var ip0 = ((data.iface_probes || {})['main']) || 'icmp';
 					var pl0 = PROBE_LABELS;
