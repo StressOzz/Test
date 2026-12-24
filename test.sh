@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.175
+# Version: 5.181
 ZM_VERSION_EOF
 set -e
 
@@ -7102,7 +7102,7 @@ stl_version() {
 		[ -n "$v" ] || v="$(printf '%s\n' "$o" | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }')"
 		[ -n "$v" ] && { printf '%s\n' "$v"; return 0; }
 	fi
-	steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'
+	_stl_t 5 steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'
 }
 stl_v2() { _stl_ver_ok "$(stl_version)"; }
 _stl_mod_x() {
@@ -7448,9 +7448,9 @@ stl_explain() {
 	STL_X_VERDICT=unknown; STL_X_OUT=""; STL_X_DEV=""; STL_X_SET=""; STL_X_ADDR=""; STL_X_FAKE=false
 	t="$(_stl_explain_run "$1")"
 	STL_X_TEXT="$t"
-	line="$(printf '%s\n' "$t" | grep -m1 -- '-> output "')"
+	line="$(printf '%s\n' "$t" | grep -m1 -E -- '-> (output|выход) "' | sed 's/-> выход "/-> output "/; s/-> устройство /-> dev /')"
 	STL_X_ADDR="$(printf '%s\n' "$t" | head -n1 | sed -n 's/^[^ ]* -> \([0-9a-fA-F.:]*\) (.*/\1/p')"
-	printf '%s\n' "$t" | head -n1 | grep -q 'fake-IP' && STL_X_FAKE=true
+	printf '%s\n' "$t" | head -n1 | grep -qE 'fake-IP|подменн' && STL_X_FAKE=true
 	if [ -n "$line" ]; then
 		STL_X_OUT="$(printf '%s' "$line" | sed -n 's/.*-> output "\([^"]*\)".*/\1/p')"
 		STL_X_SET="$(printf '%s' "$line" | sed -n 's/.*"\([^"]*\)" -> output ".*/\1/p')"
@@ -7458,8 +7458,8 @@ stl_explain() {
 		case "$STL_X_OUT" in "$STL_WARP_OUT") STL_X_VERDICT=warp ;; "$STL_MASQUE_OUT"|"$STL_MASQUE_OUT"[~0-9_]*) STL_X_VERDICT=masque ;; zm_vpn|zm_vpn[2-9]|zmv_*|zmv[2-9]_*) STL_X_VERDICT=vpn ;; zm_if|zm_if[2-9]) STL_X_VERDICT=iface ;; "$ST_DIRECT_OUT") STL_X_VERDICT=direct ;;
 			zm_fo[0-9]*) case "$STL_X_DEV" in zmwarp*) STL_X_VERDICT=warp ;; zm_vpn*|zmv*) STL_X_VERDICT=vpn ;; '') STL_X_VERDICT=other ;; *) STL_X_VERDICT=iface ;; esac ;;
 			*) STL_X_VERDICT=other ;; esac
-		[ -z "$STL_X_DEV" ] && printf '%s' "$line" | grep -q -- '-> direct' && STL_X_VERDICT=direct
-	elif printf '%s' "$t" | grep -q 'no channel matches'; then STL_X_VERDICT=direct
+		[ -z "$STL_X_DEV" ] && printf '%s' "$line" | grep -qE -- '-> (direct|напрямую)' && STL_X_VERDICT=direct
+	elif printf '%s' "$t" | grep -qE 'no channel matches|ни один канал'; then STL_X_VERDICT=direct
 	elif printf '%s' "$t" | grep -q 'резолвер ответил, но адреса не дал'; then STL_X_VERDICT=noaddr
 	elif printf '%s' "$t" | grep -q 'резолвер steer не ответил'; then STL_X_VERDICT=nodns
 	elif printf '%s' "$t" | grep -q 'нет ни одного правила по доменам'; then STL_X_VERDICT=nodomains; fi
@@ -10520,7 +10520,7 @@ _zm_multi_ok() {
 	return 1
 }
 _zm_multi() {
-	local d="$JOBS_DIR/multi.$$" i=0 n line m a f sep=""
+	local d="$JOBS_DIR/multi.$$" i=0 n line m a f sep="" tmo="${ZM_MULTI_TMO:-25}"
 	mkdir -p "$d" || { echo '{"error":"нет места в /tmp"}'; return 1; }
 	while IFS= read -r line; do
 		[ -n "$line" ] || continue
@@ -10528,8 +10528,8 @@ _zm_multi() {
 		m="${line%%	*}"; a=""
 		case "$line" in *"	"*) a="${line#*	}" ;; esac
 		if _zm_multi_ok "$m" && { [ -z "$a" ] || _zm_re "$a" '^[A-Za-z0-9_.:@-]{1,64}$'; }; then
-			if [ -n "$a" ]; then ( cmd="$m"; _zm_run_cmd "$a" ) < /dev/null > "$d/$i" 2>/dev/null &
-			else ( cmd="$m"; _zm_run_cmd ) < /dev/null > "$d/$i" 2>/dev/null &
+			if [ -n "$a" ]; then ( cmd="$m"; _zm_tmo "$tmo" _zm_run_cmd "$a" ) < /dev/null > "$d/$i" 2>/dev/null &
+			else ( cmd="$m"; _zm_tmo "$tmo" _zm_run_cmd ) < /dev/null > "$d/$i" 2>/dev/null &
 			fi
 		else
 			: > "$d/$i"
@@ -22468,13 +22468,32 @@ _wgr_peer_conf() {
 	printf 'Endpoint = %s:%s\nAllowedIPs = %s\nPersistentKeepalive = 25\n' "$ep" "$port" "$allowed"
 }
 
+_wgr_b64() {
+	local s=""
+	if command -v base64 >/dev/null 2>&1; then s="$(base64 "$1" 2>/dev/null | tr -d '\r\n\t ')"; fi
+	if [ -z "$s" ] && command -v openssl >/dev/null 2>&1; then
+		s="$(openssl base64 -A -in "$1" 2>/dev/null | tr -d '\r\n\t ')"
+	fi
+	printf '%s' "$s"
+}
+# Почему не получился QR-код: noqrencode — на роутере нет пакета qrencode; nobase64 —
+# нечем перевести картинку в base64 (нет ни base64, ни openssl); toolong — конфиг
+# длиннее ёмкости QR-кода (уровень L: 2953 байта); qrfail — qrencode есть, но
+# картинку не построил (обычно битая зависимость libpng).
+_wgr_qr_why() {
+	_wgr_qrbin || { echo noqrencode; return 0; }
+	command -v base64 >/dev/null 2>&1 || command -v openssl >/dev/null 2>&1 || { echo nobase64; return 0; }
+	[ "${#1}" -gt 2953 ] && { echo toolong; return 0; }
+	echo qrfail
+}
+
 _wgr_qr_uri() {
 	local f q
 	_wgr_qrbin || return 1
 	f="/tmp/zm-wgr-qr.$$.png"
 	( umask 077; printf '%s\n' "$1" | qrencode -t PNG -s 6 -m 2 -o "$f" 2>/dev/null )
 	if [ -s "$f" ]; then
-		q="$(base64 "$f" 2>/dev/null | tr -d '\r\n')"
+		q="$(_wgr_b64 "$f")"
 		rm -f "$f"
 		[ -n "$q" ] && { printf 'data:image/png;base64,%s' "$q"; return 0; }
 	fi
@@ -22482,7 +22501,7 @@ _wgr_qr_uri() {
 	f="/tmp/zm-wgr-qr.$$.svg"
 	( umask 077; printf '%s\n' "$1" | qrencode -t SVG -s 6 -m 2 -o "$f" 2>/dev/null )
 	if [ -s "$f" ]; then
-		q="$(base64 "$f" 2>/dev/null | tr -d '\r\n')"
+		q="$(_wgr_b64 "$f")"
 		rm -f "$f"
 		[ -n "$q" ] && { printf 'data:image/svg+xml;base64,%s' "$q"; return 0; }
 	fi
@@ -22614,18 +22633,19 @@ _wgr_peer_del() {
 }
 
 _wgr_peer_info() {
-	local sec="$1" cfg qr="" name ip pub
+	local sec="$1" cfg qr="" qrwhy="" name ip pub
 	case "$sec" in ''|*[!A-Za-z0-9_]*) echo '{"error":"неверный профиль"}'; return 1 ;; esac
 	[ "$(uci -q get "network.$sec")" = "wireguard_$WGR_IF" ] || { echo '{"error":"профиль не найден"}'; return 1; }
 	[ -s "$WGR_PEERS/$sec.key" ] || { echo '{"error":"на роутере не осталось ключа этого профиля — удалите устройство и добавьте заново"}'; return 1; }
 	[ -n "$(_wgr_ep)" ] || { echo '{"error":"не определён адрес подключения — укажите белый IP или домен в настройках"}'; return 1; }
 	cfg="$(_wgr_peer_conf "$sec")" || { echo '{"error":"не удалось собрать конфиг — проверьте настройки и ключ интерфейса"}'; return 1; }
 	qr="$(_wgr_qr_uri "$cfg")"
+	[ -n "$qr" ] || qrwhy="$(_wgr_qr_why "$cfg")"
 	name="$(uci -q get "network.$sec.description" 2>/dev/null | tr -d '\r\n\t')"
 	ip="$(_wgr_peer_ip "$sec")"
 	pub="$(uci -q get "network.$sec.public_key" 2>/dev/null)"
-	printf '{"ok":true,"id":"%s","name":"%s","ip":"%s","pub":"%s","config":"%s","qr":"%s","has_qr":%s}\n' \
-		"$(esc "$sec")" "$(esc "$name")" "$(esc "$ip")" "$(esc "$pub")" "$(esc_ml "$cfg")" "$qr" "$([ -n "$qr" ] && echo true || echo false)"
+	printf '{"ok":true,"id":"%s","name":"%s","ip":"%s","pub":"%s","config":"%s","qr":"%s","has_qr":%s,"qr_why":"%s"}\n' \
+		"$(esc "$sec")" "$(esc "$name")" "$(esc "$ip")" "$(esc "$pub")" "$(esc_ml "$cfg")" "$qr" "$([ -n "$qr" ] && echo true || echo false)" "$qrwhy"
 }
 
 _wgr_set() {
@@ -22732,7 +22752,9 @@ do_wgr_install() {
 		echo "==> Пакеты WireGuard уже установлены"
 	fi
 	if ! _wgr_qrbin; then
-		_zm_pkg_add qrencode >/dev/null 2>&1 || echo "   ! QR-коды недоступны: пакет qrencode не установился — конфиги можно копировать текстом"
+		_zm_pkg_add qrencode >/dev/null 2>&1
+		if ! _wgr_qrbin; then _zm_pkg_update >/dev/null 2>&1; _zm_pkg_add qrencode >/dev/null 2>&1; fi
+		_wgr_qrbin || echo "   ! QR-коды недоступны: пакет qrencode не установился — конфиги можно копировать текстом"
 	fi
 	if _wgr_has; then subnet="$(_wgr_addr)"; else subnet="$(_wgr_default_subnet)"; fi
 	port="$(_wgr_port)"
@@ -36241,7 +36263,7 @@ stl_apply() {
 		elif [ -z "$ZM_STL_NOV6T" ] && grep -q '"kind":"tunnel"' "$new" && printf '%s' "$err" | grep -qi 'ipv6'; then ZM_STL_NOV6T=1
 		elif [ -z "$ZM_STL_NOCTTL" ] && grep -q '"cache_ttl"' "$new" && printf '%s' "$err" | grep -q 'cache_ttl'; then ZM_STL_NOCTTL=1; fx="$fx ct"
 		elif [ -z "$ZM_STL_NODNS" ] && grep -q '"zm_tun' "$new" && printf '%s' "$err" | grep -q 'zm_tun'; then ZM_STL_NODNS=1; fx="$fx dns"
-		elif [ -z "$tqok" ] && [ -z "$ZM_STL_NOTQ" ] && grep -qE '"(torrent|quic)":' "$new" && printf '%s' "$err" | grep -qiE 'torrent|quic'; then ZM_STL_NOTQ=1; fx="$fx tq"
+		elif [ -z "$ZM_STL_NOTQ" ] && grep -qE '"(torrent|quic)":' "$new" && printf '%s' "$err" | grep -qiE 'torrent|quic'; then ZM_STL_NOTQ=1; fx="$fx tq"
 		elif [ -z "$ZM_STL_NOFO" ] && grep -q '"zm_fo[0-9]' "$new" && printf '%s' "$err" | grep -qE 'zm_fo|group|members|групп'; then ZM_STL_NOFO=1; fx="$fx fo"
 		elif [ -z "$again" ]; then again=1; sleep 1; err="$(_stl_check "$new")" && ck=1; continue
 		elif [ -z "$tqok" ] && [ -z "$ZM_STL_NOTQ" ] && grep -qE '"(torrent|quic)":' "$new"; then ZM_STL_NOTQ=1; fx="$fx tq"
@@ -36335,8 +36357,8 @@ _st_outs_text() {
 	BEGIN { while ((getline l < M) > 0) { split(l, a, "\t"); LB[a[1]] = a[2]; IF[a[1]] = a[4] } close(M) }
 	{
 		out = ""; t = $0
-		while (match(t, /выход (zm_vpn[2-9]?|zm_if[2-9]?|zmv[2-9]?_[A-Za-z0-9]+|zm_warp[0-9]*|zmwarp[0-9]*|zm_direct)/)) {
-			o = substr(t, RSTART, RLENGTH); sub(/^выход /, "", o); s = secof(o)
+		while (match(t, /(выход|output) (zm_vpn[2-9]?|zm_if[2-9]?|zmv[2-9]?_[A-Za-z0-9]+|zm_warp[0-9]*|zmwarp[0-9]*|zm_direct)/)) {
+			o = substr(t, RSTART, RLENGTH); sub(/^(выход|output) /, "", o); s = secof(o)
 			if (s != "") lab = (LB[s] != "" ? LB[s] " · " : "") ((o ~ /^zm_if/) ? "туннель" (IF[s] != "" ? " " IF[s] : "") : "VPN")
 			else lab = (o == "zm_direct") ? "Мимо Steer" : "WARP"
 			out = out substr(t, 1, RSTART - 1) lab; t = substr(t, RSTART + RLENGTH)
@@ -36895,7 +36917,7 @@ _st_masque_json() {
 	[ -n "$a6" ] && t="$t,\"address6\":$(_stl_js "$a6")"
 	t="$t,\"server\":$(_stl_js "$srv"),\"port\":$port"
 	[ -n "$sni" ] && t="$t,\"sni\":$(_stl_js "$sni")"
-	t="$t,\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"$(_stl_tq "" "$STL_MASQUE_OUT")}"
+	t="$t,\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"}"
 	printf '%s' "$t"
 }
 
@@ -39496,7 +39518,8 @@ _st_selfcheck0() {
 		if _st_failopen; then
 			if [ "$(_st_onfail)" = drop ]; then echo "[FAIL] Туннель: ядро steer не может пустить через него трафик — выбранные сервисы остановлены"
 			else echo "[FAIL] Туннель: ядро steer не может пустить через него трафик — сервисы идут напрямую, через провайдера"; fi
-			logread 2>/dev/null | grep -F 'steer[warn]' | tail -n 6 | sed 's/^[^]]*\]: /   /' | _st_outs_text
+			# 2.8.2+: «steer[1234]: WARN failover: output X: …» (syslog от самого ядра), до 2.8.2 — «steer[warn] … выход X …»
+			logread 2>/dev/null | grep -E 'steer\[warn\]|steer\[[0-9]+\]: (WARN|ERROR) ' | tail -n 6 | sed 's/^[^]]*\]: /   /' | _st_outs_text
 			bad=1
 		else
 			echo "[ OK ] Ядро steer снова ведёт трафик в туннель"
@@ -43627,6 +43650,9 @@ do_steer_lanset() {
 	_rb_say "Готово"
 }
 
+# Секция из результата _st_where: id секции первого действующего («on») списка.
+_st_where_wsec() { printf '%s' "$1" | tr '}' '\n' | awk -F'"' '/"state":"on"/ { for (i = 1; i <= NF; i++) if ($i == "wsec") { print $(i + 2); exit } }'; }
+
 _st_where() {
 	local host="$1" ip="$2" man="$ST_RUN/where.$$" res="$ST_RUN/where.$$.r" on id name f3 f4 f5 f6 f7 f8 rest x f n=0 st path ent sep="" lab
 	mkdir -p "$ST_RUN"
@@ -43641,7 +43667,7 @@ _st_where() {
 		fi
 		if [ -s "$ST_DIR/model.svc" ] && _st_owns "steer-spec" && [ ! -f "$ST_OFF" ]; then
 			ZM_SN="$(for x in $(_st_secs); do printf '%s=%s\t' "$x" "$(_st_sec_name "$x")"; done)" awk -F'\t' 'BEGIN { n = split(ENVIRON["ZM_SN"], a, "\t"); for (i = 1; i <= n; i++) if (a[i] != "") { k = a[i]; sub(/=.*/, "", k); v = a[i]; sub(/^[^=]*=/, "", v); SN[k] = v } }
-				$1 == "sec" { sec = $2; next } $1 == "svc" { id = $2; nm = $3 (sec != "" && (sec in SN) ? " · " SN[sec] : ""); next } ($1 == "dom" || $1 == "pfx" || $1 == "srs") && id != "" { print "on\t" id "\t" nm "\t" $2 }' "$ST_DIR/model.svc"
+				$1 == "sec" { sec = $2; next } $1 == "svc" { id = $2; nm = $3 (sec != "" && (sec in SN) ? " · " SN[sec] : ""); next } ($1 == "dom" || $1 == "pfx" || $1 == "srs") && id != "" { print "on\t" id "\t" nm "\t" $2 "\t\t" sec }' "$ST_DIR/model.svc"
 		fi
 	} > "$man"
 	on=" $(awk -F'\t' '$1 == "on" { print $2 }' "$man" | sort -u | tr '\n' ' ') "
@@ -43659,7 +43685,7 @@ _st_where() {
 		} | while IFS= read -r f; do [ -s "$f" ] && printf 'off\t%s\t%s\t%s\n' "$id" "$name" "$f"; done
 	done | awk -F'\t' '!s[$2 "\t" $4]++' >> "$man"
 	mkdir -p "$ST_RUN/srsdump"
-	awk -F'\t' '{ print NR "\t" $0 }' "$man" | while IFS="$(printf '\t')" read -r n st id name path; do
+	awk -F'\t' '{ print NR "\t" $0 }' "$man" | while IFS="$(printf '\t')" read -r n st id name path s5 s6; do
 		case "$path" in
 			*.srs)
 				x="$ST_RUN/srsdump/$(printf '%s' "$path" | tr -c 'A-Za-z0-9_.-' '_')"
@@ -43668,12 +43694,12 @@ _st_where() {
 					_st_srs_dump "$path" "$x.dom" "$x.pfx" || rm -f "$x.dom" "$x.pfx"
 				fi
 				if [ -f "$x.dom" ]; then
-					printf '%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$x.dom" "$path"
-					[ -s "$x.pfx" ] && printf '%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$x.pfx" "$path"
+					printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$x.dom" "$path" "$s6"
+					[ -s "$x.pfx" ] && printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$x.pfx" "$path" "$s6"
 				else
-					printf '%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$path" "$path"
+					printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$path" "$path" "$s6"
 				fi ;;
-			*) printf '%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$path" "$path" ;;
+			*) printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$path" "$path" "$s6" ;;
 		esac
 	done > "$man.x"
 	mv -f "$man.x" "$man"
@@ -43705,19 +43731,19 @@ _st_where() {
 					if ((h == l || under(h, l)) && length(l) > bw) { best = l; bw = length(l) }
 				}
 				close(path)
-				if (best != "") print NR "\t" $1 "\t" $2 "\t" $3 "\t" ($5 != "" ? $5 : $4) "\t" best
+				if (best != "") print NR "\t" $1 "\t" $2 "\t" $3 "\t" ($5 != "" ? $5 : $4) "\t" best "\t" $6
 			}' "$man"
 		if command -v sing-box >/dev/null 2>&1; then
 			_zm_gml >/dev/null
-			awk -F'\t' '$4 ~ /\.srs$/ { print NR "\t" $1 "\t" $2 "\t" $3 "\t" $4 }' "$man" | while IFS="$(printf '\t')" read -r n st id name path; do
+			awk -F'\t' '$4 ~ /\.srs$/ { print NR "\t" $1 "\t" $2 "\t" $3 "\t" $4 "\t" $6 }' "$man" | while IFS="$(printf '\t')" read -r n st id name path sec; do
 				for x in $host $ip; do
-					GOMEMLIMIT="$ZM_GML_ONE" sing-box rule-set match -f binary "$path" "$x" 2>&1 | grep -q 'match rules' && { printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$st" "$id" "$name" "$path" ""; break; }
+					GOMEMLIMIT="$ZM_GML_ONE" sing-box rule-set match -f binary "$path" "$x" 2>&1 | grep -q 'match rules' && { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$st" "$id" "$name" "$path" "" "$sec"; break; }
 				done
 			done
 		fi
 	} | sort -n -k1,1 | head -n 40 > "$res"
 	printf '['
-	while IFS="$(printf '\t')" read -r n st id name path ent; do
+	while IFS="$(printf '\t')" read -r n st id name path ent wsec; do
 		case "$path" in
 			"$ST_USER_DIR"/exclude.*) lab="Исключения" ;;
 			"$ST_USER_DIR"/custom.*|"$ST_SEC_DIR"/*/custom.*) lab="Свой список" ;;
@@ -43726,7 +43752,7 @@ _st_where() {
 			"$ST_DIR"/lists/*) lab="${path##*/}"; lab="${lab%.*} (каталог списков)" ;;
 			*) lab="${path##*/}" ;;
 		esac
-		printf '%s{"state":"%s","id":"%s","name":"%s","list":"%s","entry":"%s"}' "$sep" "$st" "$(esc "$id")" "$(esc "$name")" "$(esc "$lab")" "$(esc "$ent")"
+		printf '%s{"state":"%s","id":"%s","name":"%s","list":"%s","entry":"%s","wsec":"%s"}' "$sep" "$st" "$(esc "$id")" "$(esc "$name")" "$(esc "$lab")" "$(esc "$ent")" "$(esc "$wsec")"
 		sep=","
 	done < "$res"
 	printf ']'
@@ -43867,7 +43893,7 @@ steer_explain() {
 		printf '{"target":"%s","verdict":"off","text":"","where":%s}\n' "$(esc "$q")" "$(_st_where "$host" "$ip")"
 		return 0
 	fi
-	local node probe="" p
+	local node probe="" p fb=false wsec=""
 	stl_explain "$q"
 	if [ "$STL_X_VERDICT" = noaddr ] && [ -n "$host" ]; then
 		for p in $ZM_ROUTE_PROBES; do
@@ -43893,12 +43919,27 @@ steer_explain() {
 		case "$where" in
 			*'"state":"x"'*) STL_X_VERDICT=exclude ;;
 			*'"state":"on"'*)
-				case "$(_st_exit)" in
-					masque) STL_X_VERDICT=masque; STL_X_DEV="" ;;
-					iface) STL_X_VERDICT=iface; STL_X_DEV="$(_st_main_iface)" ;;
-					vpn) STL_X_VERDICT=vpn; STL_X_DEV="" ;;
-					warp) STL_X_VERDICT=warp; STL_X_DEV="" ;;
-				esac ;;
+				# Список сработал в конкретной секции — выход берём у неё. Раньше здесь всегда
+				# брался выход основной секции, и при двух секциях карточка показывала чужой выход.
+				wsec="$(_st_where_wsec "$where")"
+				_st_sec_ok "$wsec" || wsec=""
+				fb=true
+				if [ -n "$wsec" ]; then
+					xs="$wsec"; STL_X_DEV=""; STL_X_OUT="$(_st_sec_out "$wsec")"
+					case "$(_st_sec_kind "$wsec")" in
+						vpn) STL_X_VERDICT=vpn; node="$(_st_sec_with "$wsec" _st_x_node)" ;;
+						iface) STL_X_VERDICT=iface; STL_X_DEV="$(_st_sec_iface "$wsec")" ;;
+						masque) STL_X_VERDICT=masque; STL_X_DEV="" ;;
+						*) STL_X_VERDICT=warp; STL_X_DEV="" ;;
+					esac
+				else
+					case "$(_st_exit)" in
+						masque) STL_X_VERDICT=masque; STL_X_DEV="" ;;
+						iface) STL_X_VERDICT=iface; STL_X_DEV="$(_st_main_iface)" ;;
+						vpn) STL_X_VERDICT=vpn; STL_X_DEV="" ;;
+						warp) STL_X_VERDICT=warp; STL_X_DEV="" ;;
+					esac
+				fi ;;
 			*) if ! grep -q '"srs":' "${STL_SPEC:-}" 2>/dev/null || command -v sing-box >/dev/null 2>&1; then STL_X_VERDICT=direct; fi ;;  # со .srs без sing-box адрес мог остаться невидимым
 		esac
 	fi
@@ -43920,9 +43961,9 @@ steer_explain() {
 			else STL_X_VERDICT=warp; STL_X_DEV=""; fi ;;
 		esac
 	fi
-	printf '{"target":"%s","verdict":"%s","out":"%s","dev":"%s","channel":"%s","addr":"%s","fake":%s,"node":"%s","probe":"%s","where":%s,"src":"%s","src_mode":"%s","src_key":"%s","src_name":"%s","src_sec":"%s","src_sec_name":"%s","sec":"%s","sec_name":"%s","sec_sub":"%s","text":"%s"}\n' \
+	printf '{"target":"%s","verdict":"%s","out":"%s","dev":"%s","channel":"%s","addr":"%s","fake":%s,"node":"%s","probe":"%s","where":%s,"src":"%s","src_mode":"%s","src_key":"%s","src_name":"%s","src_sec":"%s","src_sec_name":"%s","sec":"%s","sec_name":"%s","sec_sub":"%s","fb":%s,"text":"%s"}\n' \
 		"$(esc "$q")" "$STL_X_VERDICT" "$(esc "$STL_X_OUT")" "$(esc "$STL_X_DEV")" "$(esc "$STL_X_SET")" "$(esc "$STL_X_ADDR")" "$STL_X_FAKE" \
-		"$(esc "$node")" "$(esc "$probe")" "$where" "$(esc "$src")" "$smode" "$(esc "$skey")" "$(esc "$sname")" "$ssec" "$(esc "$([ -n "$ssec" ] && _st_sec_name "$ssec")")" "$xs" "$(esc "$([ -n "$xs" ] && _st_sec_name "$xs")")" "$(esc "$([ -n "$xs" ] && _st_sec_with "$xs" _st_sub_label)")" "$(esc_ml "$STL_X_TEXT")"
+		"$(esc "$node")" "$(esc "$probe")" "$where" "$(esc "$src")" "$smode" "$(esc "$skey")" "$(esc "$sname")" "$ssec" "$(esc "$([ -n "$ssec" ] && _st_sec_name "$ssec")")" "$xs" "$(esc "$([ -n "$xs" ] && _st_sec_name "$xs")")" "$(esc "$([ -n "$xs" ] && _st_sec_with "$xs" _st_sub_label)")" "$fb" "$(esc_ml "$STL_X_TEXT")"
 }
 ZM_INSTALLER_EOF
 cat > "$_zmi_st/mod/awg.sh" << 'ZM_INSTALLER_EOF'
@@ -55219,7 +55260,8 @@ function routeCheck(o) {
 			])
 		]);
 		(v.lines || []).forEach(function(l) { if (l && l[1]) box.appendChild(E('div', { 'class': 'zm-route-line' }, [ E('span', { 'class': 'zm-route-k' }, l[0]), E('span', { 'class': 'zm-route-v' }, [].concat(l[1])) ])); });
-		if (v.note) box.appendChild(E('div', { 'class': 'zm-hint zm-route-note' }, [].concat(v.note)));
+		var vnote = v.note || (res && res.fb ? 'Ядро steer не назвало выход — показано по правилам панели: список сработал в секции, к которой он относится.' : '');
+		if (vnote) box.appendChild(E('div', { 'class': 'zm-hint zm-route-note' }, [].concat(vnote)));
 		if (v.rawShow && v.raw) box.appendChild(E('pre', { 'class': 'zm-route-raw' }, String(v.raw).trim()));
 		out.appendChild(box);
 	}
@@ -58541,10 +58583,22 @@ function wgrPane() {
 		]));
 		profCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:0 0 8px' }, 'В приложении WireGuard: «+» → «Импорт из QR-кода» (телефон) или импорт файла .conf. Адрес устройства в туннеле: ' + (profile.ip || '—') + '.'));
 		var body = E('div', { 'class': 'zm-wgr-prof' });
-		if (profile.has_qr && profile.qr) {
-			body.appendChild(E('div', { 'class': 'zm-wgr-qrbox' }, [ E('img', { 'class': 'zm-wgr-qr', 'src': profile.qr, 'alt': 'QR-код конфигурации WireGuard' }) ]));
-		} else {
-			body.appendChild(E('div', { 'class': 'zm-wgr-warn', 'style': 'width:100%; box-sizing:border-box' }, [ 'QR-код не сформирован (нужен пакет qrencode или конфиг слишком длинный) — скопируйте конфиг кнопкой ниже.' ]));
+		var qrNode = null, qrsvg = '';
+		if (zm.qrSvg) {
+			try { qrsvg = zm.qrSvg(profile.config || '', 236) || ''; } catch (e) { qrsvg = ''; }
+		}
+		if (qrsvg) {
+			qrNode = E('div', { 'class': 'zm-wgr-qrbox zm-wgr-qrsvg' });
+			qrNode.innerHTML = qrsvg;
+		} else if (profile.has_qr && profile.qr) {
+			qrNode = E('div', { 'class': 'zm-wgr-qrbox' }, [ E('img', { 'class': 'zm-wgr-qr', 'src': profile.qr, 'alt': 'QR-код конфигурации WireGuard' }) ]);
+		}
+		if (qrNode) body.appendChild(qrNode);
+		else {
+			var qrmsg = zm.qrSvg
+				? 'QR-код не сформирован: конфиг длиннее 666 байт — в такой QR-код он не помещается. Скопируйте конфиг кнопкой ниже.'
+				: 'QR-код не сформирован: страница панели устарела (в common.js нет qrSvg). Запустите скрипт заново — и QR-код появится. Конфиг можно скопировать кнопкой ниже.';
+			body.appendChild(E('div', { 'class': 'zm-wgr-warn', 'style': 'width:100%; box-sizing:border-box' }, [ qrmsg ]));
 		}
 		var ta = E('textarea', { 'class': 'cbi-input-text zm-wgr-conf', 'readonly': '', 'rows': '11', 'spellcheck': 'false', 'aria-label': 'Конфигурация WireGuard' });
 		ta.value = profile.config || '';
@@ -58593,7 +58647,7 @@ function wgrPane() {
 			} }, 'Сохранить настройки')
 		]));
 		if (dirty) setCard.appendChild(E('p', { 'class': 'zm-hint' }, 'После сохранения уже выданные QR-коды и конфиги нужно раздать заново' + (draft.subnet !== (d.subnet || '') ? ' (при смене подсети адреса устройств перенесутся автоматически).' : '.')));
-		if (!d.qrencode) setCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Пакет qrencode не установлен — QR-коды не показываются. Установите его: opkg install qrencode (или apk add qrencode).'));
+		if (!d.qrencode) setCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Пакет qrencode на роутере не установлен — и не нужен: QR-код рисуется прямо в браузере.'));
 	}
 
 	function renderAll() {
@@ -59327,21 +59381,52 @@ return view.extend({
 	},
 
 	renderPending: function() {
-		var self = this, tries = 0;
-		var shell = E('div', { 'class': 'zm-wrap' }, [
-			E('div', { 'class': 'zm-card' }, [
-				E('h3', {}, 'Steer'),
-				E('div', { 'class': 'zm-chk-bar' }, [ E('i', {}) ]),
-				E('p', { 'class': 'zm-hint' }, 'Читаю состояние Steer…')
-			])
-		]);
-		function swap(res) {
-			if (!shell.parentNode) { if (tries++ < 40) setTimeout(function() { swap(res); }, 50); return; }
-			var node = null;
-			try { node = self.render(res || {}); } catch (e) { node = null; }
-			if (node) shell.parentNode.replaceChild(node, shell);
+		var self = this, tries = 0, done = false, busy = false, gen = 0, tmr = 0, cur = null;
+		function wrap(node) { return E('div', { 'class': 'zm-wrap' }, [ node ]); }
+		var shell = wrap(E('div', { 'class': 'zm-card' }, [
+			E('h3', {}, 'Steer'),
+			E('div', { 'class': 'zm-chk-bar' }, [ E('i', {}) ]),
+			E('p', { 'class': 'zm-hint' }, 'Читаю состояние Steer…')
+		]));
+		cur = shell;
+		function put(node) {
+			if (cur && cur.parentNode) { cur.parentNode.replaceChild(node, cur); cur = node; return; }
+			if (!node.parentNode) { if (tries++ < 40) setTimeout(function() { put(node); }, 50); return; }
+			cur = node;
 		}
-		zm.steerStatus().catch(function() { return {}; }).then(swap);
+		function fail(text) {
+			done = true; clearTimeout(tmr);
+			put(wrap(E('div', { 'class': 'zm-card' }, [
+				E('h3', {}, 'Steer'),
+				E('div', { 'class': 'zm-wgr-warn', 'style': 'width:100%; box-sizing:border-box' }, [ text ]),
+				E('div', { 'class': 'zm-actions' }, [
+					E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-positive', 'click': function() { done = false; busy = false; tries = 0; put(shell); go(); } }, 'Повторить')
+				])
+			])));
+		}
+		function go() {
+			if (busy) return;
+			busy = true;
+			var g = ++gen;
+			clearTimeout(tmr);
+			tmr = setTimeout(function() {
+				if (g !== gen || done) return;
+				fail('Steer не ответил за 25 секунд. Обычно это значит, что ядро Steer или rpcd заняты: идёт установка, применение правил или зависла проверка. Подождите минуту и нажмите «Повторить». Если не поможет — откройте «Система» → «Журнал» и посмотрите, что пишет steer.');
+			}, 25000);
+			zm.steerStatus().then(function(res) {
+				if (g !== gen || done) return;
+				clearTimeout(tmr);
+				var node = null, err = null;
+				try { node = self.render(res || {}); } catch (e) { err = e; node = null; }
+				if (node) { done = true; put(node); return; }
+				fail('Steer ответил, но страница не собралась' + (err && err.message ? ': ' + String(err.message).slice(0, 200) : '') + '. Нажмите «Повторить»; если ошибка повторится — сообщите эту строку разработчику.');
+			}, function(e) {
+				if (g !== gen || done) return;
+				clearTimeout(tmr);
+				fail('Роутер не отдал состояние Steer' + (e && e.message ? ' (' + String(e.message).slice(0, 200) + ')' : '') + '. Проверьте, что rpcd запущен, и нажмите «Повторить».');
+			});
+		}
+		go();
 		return shell;
 	},
 
@@ -62372,7 +62457,7 @@ return view.extend({
 			if (r.src) lines.push([ 'Устройство', r.src_mode === 'all' ? [ E('b', {}, srcName), ssn ? ' — весь трафик через секцию ' + ssn : ' — весь трафик через Steer' ] : r.src_mode === 'byp' ? [ E('b', {}, srcName), ' — мимо Steer' ]
 				: r.src_mode === 'only' ? [ E('b', {}, srcName), hasSecs() ? ' — для него работает секция ' + (ssn || '«' + secName('main') + '»') : ' — для него работают выбранные сервисы' ] : [ srcName, ' — общие правила' ] ]);
 			if (r.probe) lines.push([ 'Проверен', [ E('b', {}, r.probe), ' — у самого ' + r.target + ' нет адреса, а правило списка действует и на поддомены' ] ]);
-			if (r.addr) lines.push([ 'Адрес', r.fake ? [ r.addr, ' (подменный — домен есть в списках Steer)' ] : r.verdict === 'exclude' ? [ r.addr, ' (настоящий — домен в исключениях)' ] : [ r.addr, ' (настоящий — домена нет в списках Steer)' ] ]);
+			if (r.addr) lines.push([ 'Адрес', r.fake ? [ r.addr, ' (подменный — домен есть в списках Steer)' ] : r.verdict === 'exclude' ? [ r.addr, ' (настоящий — домен в исключениях)' ] : [ r.addr, (r.where || []).some(function(x) { return x && x.state === 'on'; }) ? ' (настоящий — домен есть в списках, ядро сопоставило по IP)' : ' (настоящий — домена нет в списках Steer)' ] ]);
 			var wh = (r.where || []).map(function(x) { var y = {}; for (var k in x) y[k] = x[k]; return y; });
 			var winState = r.verdict === 'exclude' ? 'x' : (r.verdict === 'warp' || r.verdict === 'masque' || r.verdict === 'vpn' || r.verdict === 'iface' || r.verdict === 'other') ? 'on' : '';
 			var secLn = hasSecs() && (r.verdict === 'warp' || r.verdict === 'masque' || r.verdict === 'vpn' || r.verdict === 'iface') ? [ 'Секция', E('b', {}, r.sec_name || secName('main')) ] : null;
@@ -72935,6 +73020,7 @@ html.zm-theme-dark .zm-wgr-warn { background: rgba(245,158,11,.14); }
 .zm-wgr-prof { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; margin: 6px 0 4px; }
 .zm-wgr-qrbox { padding: 10px; border-radius: 14px; background: #fff; border: 1px solid rgba(127,127,127,.25); flex: none; }
 .zm-wgr-qr { display: block; width: 236px; height: 236px; max-width: 60vw; max-height: 60vw; image-rendering: pixelated; image-rendering: crisp-edges; }
+.zm-wgr-qrsvg svg { display: block; width: 236px; height: 236px; max-width: 60vw; max-height: 60vw; }
 .zm-wgr-conf { flex: 1 1 320px; width: 100%; min-width: 0; min-height: 210px; font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 12.5px; line-height: 1.45; resize: vertical; box-sizing: border-box; }
 .zm-wgr-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px 16px; margin: 4px 0 10px; }
 .zm-wgr-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
