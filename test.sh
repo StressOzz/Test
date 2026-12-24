@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.139
+# Version: 5.140
 ZM_VERSION_EOF
 set -e
 
@@ -7000,11 +7000,11 @@ ST_MASQUE_ON="$ST_MASQUE_DIR/on"
 # Настройки MASQUE (порт входа, точка входа, SNI рукопожатия, проверка рукопожатия) — отдельно от creds:
 # там ключи и адреса, выданные Cloudflare, и перезапись creds не должна терять выбор пользователя.
 ST_MASQUE_SET="$ST_MASQUE_DIR/settings"
-# Пересоздание ключей MASQUE по расписанию (как кнопка «Пересоздать»): отдельная cron-строка со своим тегом.
+# Пересоздание ключей MASQUE по расписанию (как кнопка «Пересоздать MASQUE»): отдельная cron-строка со своим тегом.
 ST_MQ_CRON_TAG="# zm-masque"
 ST_MQ_CRON_CMD="/opt/zapret-manager-luci/backend.sh steer_action masque_cron x >/dev/null 2>&1"
 ST_MQ_CRON_KEEP="$ST_MASQUE_DIR/recreate"
-# Сторож MASQUE: раз в 10 минут проверяет связь через туннель и, если её нет, пересоздаёт ключи (как кнопка «Пересоздать»).
+# Сторож MASQUE: раз в 10 минут проверяет связь через туннель и, если её нет, пересоздаёт ключи (как кнопка «Пересоздать MASQUE»).
 ST_MQFIX="$ST_DIR/mqfix"
 ST_MQFIX_STATE="$ST_DIR/mqfix.state"
 ST_MQFIX_LOG="$ST_DIR/mqfix.log"
@@ -37413,7 +37413,7 @@ do_steer_masque_set() {
 
 do_steer_masque_autoport() {
 	_st_phase rules
-	_st_masque_on || { echo "ОШИБКА: ключи MASQUE ещё не получены — сначала «Получить ключи WARP»"; return 1; }
+	_st_masque_on || { echo "ОШИБКА: ключи MASQUE ещё не получены — сначала «Подключить MASQUE»"; return 1; }
 	_st_installed && [ ! -f "$ST_OFF" ] && [ -z "$(_st_blocker)" ] || { echo "ОШИБКА: Steer не запущен — подбирать порт нечего"; return 1; }
 	_st_masque_in_spec || { echo "ОШИБКА: MASQUE сейчас не выбран выходом — включите MASQUE и повторите"; return 1; }
 	_st_masque_autoport_run
@@ -39127,7 +39127,7 @@ _st_mqfix_tick() {   # cron: связь через MASQUE пропала — п�
 	job_start steer do_steer_mqfix "$since" >/dev/null
 }
 
-do_steer_mqfix() {   # сторож: пересоздать ключи MASQUE, как кнопкой «Пересоздать»
+do_steer_mqfix() {   # сторож: пересоздать ключи MASQUE, как кнопкой «Пересоздать MASQUE»
 	local since="$1" mins tries
 	_st_masque_on || return 0
 	_st_masque_in_spec || return 0
@@ -62953,7 +62953,7 @@ return view.extend({
 					if (!mq.have) mqBtn = E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
 						if (busy) return;
 						act('masque_register', '', 'Получаем ключи WARP (MASQUE)');
-					} }, 'Получить ключи WARP');
+					} }, 'Подключить MASQUE');
 					else if (!mq.on || data.exit !== 'masque') mqBtn = E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
 						if (busy) return;
 						act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE');
@@ -62962,7 +62962,7 @@ return view.extend({
 						mqBtn,
 						mq.have ? E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
 							zm.ask('Пересоздать ключи WARP (MASQUE)? Старые перестанут работать, связь на пару секунд прервётся.').then(function(ok) { if (ok) act('masque_register', '', 'Получаем новые ключи WARP (MASQUE)'); });
-						} }, 'Пересоздать') : E([]),
+						} }, 'Пересоздать MASQUE') : E([]),
 						mq.have ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
 							zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
 						} }, 'Удалить') : E([])
@@ -63073,7 +63073,7 @@ return view.extend({
 				act('masque_autoport', '', 'Подбираем порт MASQUE — перебираем порты Cloudflare');
 			} }, 'Подобрать порт');
 			mqCard.appendChild(E('div', { 'class': 'zm-actions' }, [ saveBtn, pickBtn ]));
-			// Пересоздание ключей по расписанию — то же, что кнопка «Пересоздать»
+			// Пересоздание ключей по расписанию — то же, что кнопка «Пересоздать MASQUE»
 			var rv = String(mq.recreate || ''), rp = rv.split(':'), rm = rp[0], rn = parseInt(rp[1], 10);
 			var rId = 'off';
 			if ((rm === 'every' || rm === 'everym') && !isNaN(rn))
@@ -63138,10 +63138,10 @@ return view.extend({
 				rNum.focus();
 			} }, rId === 'custom' ? 'Каждые ' + rn + (rm === 'everym' ? ' мин' : ' ч') : 'Свой интервал'));
 			mqCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Пересоздание ключей по расписанию'));
-			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Ключи MASQUE пересоздаются сами — как кнопкой «Пересоздать». Связь прервётся на пару секунд. Помогает, если Cloudflare перестал пускать.'));
+			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Ключи MASQUE пересоздаются сами — как кнопкой «Пересоздать MASQUE». Связь прервётся на пару секунд. Помогает, если Cloudflare перестал пускать.'));
 			mqCard.appendChild(rGrid);
 			mqCard.appendChild(rCustomRow);
-			// Сторож MASQUE: проверяет связь и пересоздаёт ключи, если её нет (как кнопка «Пересоздать»)
+			// Сторож MASQUE: проверяет связь и пересоздаёт ключи, если её нет (как кнопка «Пересоздать MASQUE»)
 			var fx = mq.fix || {}, fxOn = !!fx.on, fxMax = parseInt(fx.max, 10) || 3;
 			var fxTries = parseInt(fx.tries, 10) || 0, fxSince = parseInt(fx.since, 10) || 0;
 			var fxLast = parseInt(fx.last_check, 10) || 0, fxNow = parseInt(fx.now, 10) || Math.floor(Date.now() / 1000);
@@ -63161,7 +63161,7 @@ return view.extend({
 			}
 			mqCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Сторож MASQUE'));
 			mqCard.appendChild(zm.swRow(fxOn, 'Пересоздавать, если не работает',
-				'Раз в 10 минут проверяет связь через MASQUE. Если связи нет две проверки подряд — пересоздаёт ключи, как кнопкой «Пересоздать».',
+				'Раз в 10 минут проверяет связь через MASQUE. Если связи нет две проверки подряд — пересоздаёт ключи, как кнопкой «Пересоздать MASQUE».',
 				function() { fxSet(fxOn ? 'off' : 'on'); }, busy || !mq.have));
 			if (fxOn) {
 				var fxKids = [], fxFixing = !!fx.fixing;
@@ -74101,7 +74101,7 @@ return view.extend({
 				: (d.install || []).length ? 'программы скачаются свежих версий, а не тех, что были в копии; настройки при этом будут как в копии' : 'не меняются: восстанавливаются только настройки' ]);
 			if ((d.install || []).length) risk.push([ 'Нужен интернет', 'без него ' + d.install.map(function(x) { return x.name; }).join(', ') + ' не установится — настройки всё равно вернутся, поставите позже' ]);
 			if (d.secrets && d.secrets.tsc) risk.push([ 'Tailscale', 'если вход истёк или роутер удалили из аккаунта — войдите заново на вкладке Tailscale' ]);
-			if (d.secrets && d.secrets.warp) risk.push([ 'WARP', 'Cloudflare мог отозвать старые ключи — тогда нажмите «Пересоздать» на вкладке Steer' ]);
+			if (d.secrets && d.secrets.warp) risk.push([ 'WARP', 'Cloudflare мог отозвать старые ключи — тогда нажмите «Пересоздать MASQUE» на вкладке Steer' ]);
 			if (d.secrets && d.secrets.subs) risk.push([ 'Подписки VPN', 'ссылки из копии могли устареть или закончиться у провайдера' ]);
 			if (pf.otherhw) risk.push([ 'Копия с другого роутера', (pf.otherhw.was || 'другая модель') + ', а здесь ' + (pf.otherhw.now || 'другая') + '. Сеть, firewall и DHCP останутся как сейчас — туннели AmneziaWG и WARP пересоздайте на их вкладках' ]);
 			else risk.push([ 'Правки не через панель', 'изменения в сети, firewall, DHCP и hosts после копии откатятся вместе с ними. Wi‑Fi, пароль роутера и остальные настройки OpenWrt не трогаются' ]);
