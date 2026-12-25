@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.140
+# Version: 5.183
 ZM_VERSION_EOF
 set -e
 
@@ -9030,7 +9030,7 @@ _st_vpn_devs_all() { local s; _st_sec_with main eval 'echo $STL_VPN_DEVS'; for s
 _st_feats_all() { local s; { _st_sec_with main _st_use_vpn && _st_sec_with main _st_sub_feats; for s in $(_st_secs_vpn); do _st_sec_with "$s" _st_sub_feats; done; } | tr ' ' '\n' | grep . | awk '!x[$0]++' | tr '\n' ' '; }
 
 _st_checkall() {
-	local f b n ex
+	local f b n ex sx sr xk xx
 	mkdir -p "$ST_RUN" 2>/dev/null
 	f="$ST_RUN/chk.$$"
 	: > "$f" 2>/dev/null || { echo '{"error":"на роутере некуда записать проверку"}'; return 1; }
@@ -9075,7 +9075,22 @@ _st_checkall() {
 		vpn)   printf 'net\tok\tГлавный выход — подписка (VPN)\t\t\n' >> "$f" ;;
 		iface) printf 'net\tok\tГлавный выход — туннель-интерфейс\t\t\n' >> "$f" ;;
 		masque) printf 'net\tok\tГлавный выход — MASQUE (WARP через HTTP/3)\t\t\n' >> "$f" ;;
-		*)     printf 'net\twarn\tВыход не выбран\tтрафик идёт напрямую\tвыберите выход на вкладке «Подключение»\n' >> "$f" ;;
+		*)
+			# Выхода нет у основной секции, но трафик может идти через выход секции.
+			sx=""; sr=""
+			for xx in $(_st_secs); do _st_sec_live "$xx" && _st_sec_work "$xx" || continue; sx="$xx"; sr="$sr${sr:+ }«$(_st_sec_name "$xx")»"; done
+			if [ -n "$sx" ]; then
+				xk="$(_st_sec_kind "$sx")"
+				case "$xk" in
+					vpn)    xk="подписка (VPN)" ;;
+					iface)  xk="туннель-интерфейс" ;;
+					masque) xk="MASQUE (WARP через HTTP/3)" ;;
+					*)      xk="WARP" ;;
+				esac
+				printf 'net\tok\tВыход выбран в секции %s — %s\t\t\n' "$sr" "$xk" >> "$f"
+			else
+				printf 'net\twarn\tВыход не выбран\tтрафик идёт напрямую\tвыберите выход на вкладке «Подключение»\n' >> "$f"
+			fi ;;
 	esac
 	if pidof dnsmasq >/dev/null 2>&1; then
 		printf 'dns\tok\tDNS-сервер роутера работает\t\t\n' >> "$f"
@@ -62411,7 +62426,12 @@ return view.extend({
 			var wh = (r.where || []).map(function(x) { var y = {}; for (var k in x) y[k] = x[k]; return y; });
 			var winState = r.verdict === 'exclude' ? 'x' : (r.verdict === 'warp' || r.verdict === 'masque' || r.verdict === 'vpn' || r.verdict === 'iface' || r.verdict === 'other') ? 'on' : '';
 			var secLn = hasSecs() && (r.verdict === 'warp' || r.verdict === 'masque' || r.verdict === 'vpn' || r.verdict === 'iface') ? [ 'Секция', E('b', {}, r.sec_name || secName('main')) ] : null;
-			for (var wi = 0; winState && wi < wh.length; wi++) if (wh[wi].state === winState) { wh[wi].win = true; break; }
+			var winSec = r.sec || 'main';
+			for (var wi = 0; winState && wi < wh.length; wi++) if (wh[wi].state === winState && (wh[wi].wsec || 'main') === winSec) { wh[wi].win = true; break; }
+			if (winState && !wh.some(function(x) { return x.win; })) {
+				var anyWsec = wh.some(function(x) { return !!x.wsec; });
+				if (!anyWsec) for (var wj = 0; wj < wh.length; wj++) if (wh[wj].state === winState) { wh[wj].win = true; break; }
+			}
 			var whl = zm.routeWhere(wh, r.verdict === 'devbyp' ? { tags: { x: 'исключение', on: 'для других устройств', off: 'сервис не выбран' } } : null);
 			if (whl) lines.push([ 'Списки', whl ]);
 			else if (r.channel && !/^(zm_|s[2-9]_)/.test(r.channel)) lines.push([ 'Правило', r.channel ]);
