@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.140
+# Version: 5.185
 ZM_VERSION_EOF
 set -e
 
@@ -235,6 +235,7 @@ if [ "$1" = zm_watch ]; then
 fi
 
 CONF="/etc/config/zapret"
+Z2_CONF="/etc/config/zapret2"
 ZM_VERSION="@ZM_VERSION@"
 ZM_SCRIPT_URL="https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/ZapretManager_LuCI.sh"
 ZM_STATS_URL="http://89.191.225.101:8787"
@@ -35992,17 +35993,26 @@ _stl_overs() {
 		case "$a" in main|s[2-9]) ;; *) continue ;; esac
 		case "$b" in
 			warp) t="$STL_WARP_OUT" ;;
-			main) t="$STL_VPN_OUT" ;;
+			main)
+				# «через основную» — это её текущий выход: при MASQUE это zm_masque, а не zm_vpn.
+				t=""
+				case "$(awk -F'\t' '$1 == "main" { print $2; exit }' "$mf")" in
+					masque) t="$STL_MASQUE_OUT" ;;
+					iface) t="zm_if" ;;
+					warp) t="$STL_WARP_OUT" ;;
+					none) t="" ;;
+					*) t="$STL_VPN_OUT" ;;
+				esac ;;
 			s[2-9])
 				t=""
 				sb="$(awk -F'\t' -v s="$b" '$1 == "so" && $2 == s { print $3; exit }' "$mf")"
-				case "$sb" in vpn) t="zm_vpn${b#s}" ;; iface) t="zm_if${b#s}" ;; esac
+				case "$sb" in vpn) t="zm_vpn${b#s}" ;; iface) t="zm_if${b#s}" ;; masque) t="$STL_MASQUE_OUT" ;; warp) t="$STL_WARP_OUT" ;; esac
 				awk -F'\t' -v s="$b" -v id="$a" '$1 == "over" && $2 == s && $3 == id { f = 1 } END { exit !f }' "$mf" && t="" ;;
 			*) t="" ;;
 		esac
 		[ -n "$t" ] && t="$(_stl_over_name "$o" "$t")"
 		printf '%s' "$t" | grep -qE '^[A-Za-z0-9_.-]{1,32}$' || t=""
-		[ "$a" = main ] && [ "$t" = "$STL_VPN_OUT" ] && t=""
+		[ "$a" = main ] && [ "$b" = main ] && t=""
 		if [ -z "$t" ]; then
 			echo "   ! Секция «$(_st_sec_name "$a")»: то, через что она выходит, сейчас не работает — её VPN подключается напрямую" >&2
 			continue
@@ -39041,7 +39051,8 @@ _st_mq_cron_tick() {   # cron: пересоздать ключи, если MASQU
 	[ -z "$(_st_blocker)" ] || return 0
 	_st_running && return 0
 	logger -t zm-masque "плановое пересоздание ключей MASQUE" 2>/dev/null
-	job_start steer do_steer_masque_register ""
+	# keep: пересоздание ключей не меняет выбранный выход (без keep он писал masque в exit)
+	job_start steer do_steer_masque_register keep
 }
 
 # ---- сторож MASQUE: связь пропала — пересоздать ключи ----
@@ -39155,7 +39166,7 @@ do_steer_mqfix() {   # сторож: пересоздать ключи MASQUE, �
 	rm -f "$ST_STOP_FLAG"
 	mkdir -p "$ST_RUN"; echo 1 > "$ST_RUN/mqfix.busy"
 	_rb_say "Сторож MASQUE: связи нет $mins мин — пересоздаём ключи (попытка ${tries:-1} из $ST_MQFIX_TRIES)"
-	if do_steer_masque_register ""; then
+	if do_steer_masque_register keep; then
 		rm -f "$ST_RUN/mqfix.busy"
 		_st_masque_wait_up 14 >/dev/null 2>&1
 		if _st_mqfix_alive; then
@@ -44001,7 +44012,7 @@ steer_explain() {
 	elif [ "$smode" = all ]; then
 		case "$where" in *'"state":"x"'*) STL_X_VERDICT=exclude ;; *)
 			if [ -n "$ip" ] && _st_lan_ip "$ip"; then STL_X_VERDICT=devlan
-			elif [ -n "$ssec" ]; then
+			elif [ -n "$ssec" ] && [ "$ssec" != main ]; then
 				xs="$ssec"; STL_X_DEV=""; STL_X_OUT="$(_st_sec_out "$ssec")"
 				case "$(_st_sec_kind "$ssec")" in
 					vpn) STL_X_VERDICT=vpn; node="$(_st_sec_with "$ssec" _st_x_node)" ;;
@@ -63020,7 +63031,7 @@ return view.extend({
 					connCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 						mqBtn,
 						mq.have ? E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
-							zm.ask('Пересоздать ключи WARP (MASQUE)? Старые перестанут работать, связь на пару секунд прервётся.').then(function(ok) { if (ok) act('masque_register', '', 'Получаем новые ключи WARP (MASQUE)'); });
+							zm.ask('Пересоздать ключи WARP (MASQUE)? Старые перестанут работать, связь на пару секунд прервётся.').then(function(ok) { if (ok) act('masque_register', 'keep', 'Получаем новые ключи WARP (MASQUE)'); });
 						} }, 'Пересоздать MASQUE') : E([]),
 						mq.have ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
 							zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
