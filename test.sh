@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.185
+# Version: 5.186
 ZM_VERSION_EOF
 set -e
 
@@ -7444,22 +7444,67 @@ _stl_explain_run() {
 	_stl_steer_explain 30 "$1"
 }
 
+# Члены группы «zm_foN» (подложка секции): первым в списке стоит выход, через который пойдёт трафик,
+# остальные — запасные. Возвращает имя выхода и члены группы через пробел.
+_st_out_alts() {
+	local o="$1" m=""
+	printf '%s' "$o"
+	case "$o" in zm_fo[0-9]*) ;; *) return 0 ;; esac
+	[ -s "$STL_SPEC" ] || return 0
+	m="$(sed -n "s/.*\"$o\":{\"kind\":\"group\"[^}]*\"members\":\[\([^]]*\)\].*/\1/p" "$STL_SPEC" 2>/dev/null | head -n 1 | tr -d '"' | tr ',' ' ')"
+	[ -n "$m" ] && printf ' %s' "$m"
+	return 0
+}
+# Первый член группы — тот, через который ядро ведёт трафик, пока он жив.
+_st_out_primary() {
+	local a m
+	a="$(_st_out_alts "$1")"
+	m="${a#* }"
+	[ -n "$m" ] && [ "$m" != "$a" ] || return 0
+	set -- $m
+	printf '%s' "$1"
+}
+# Вердикт по имени выхода — без привязки к языку и формату текста ядра.
+_stl_out_verdict() {
+	case "$1" in
+		"$STL_WARP_OUT") echo warp ;;
+		"$STL_MASQUE_OUT"|"$STL_MASQUE_OUT"[~0-9_]*) echo masque ;;
+		zm_vpn|zm_vpn[2-9]|zmv_*|zmv[2-9]_*) echo vpn ;;
+		zm_if|zm_if[2-9]) echo iface ;;
+		"$ST_DIRECT_OUT") echo direct ;;
+		*) echo other ;;
+	esac
+}
 stl_explain() {
-	local t line
-	STL_X_VERDICT=unknown; STL_X_OUT=""; STL_X_DEV=""; STL_X_SET=""; STL_X_ADDR=""; STL_X_FAKE=false
-	t="$(_stl_explain_run "$1")"
-	STL_X_TEXT="$t"
-	line="$(printf '%s\n' "$t" | grep -m1 -E -- '-> (output|выход) "' | sed 's/-> выход "/-> output "/; s/-> устройство /-> dev /')"
+	local t raw line _v _g
+	STL_X_VERDICT=unknown; STL_X_OUT=""; STL_X_DEV=""; STL_X_SET=""; STL_X_ADDR=""; STL_X_FAKE=false; STL_X_GRP=""
+	raw="$(_stl_explain_run "$1")"
+	STL_X_TEXT="$raw"
+	# Ядро до 2.8.2 отвечает по-русски («-> выход "X"», «-> устройство X»), новое — по-английски.
+	t="$(printf '%s\n' "$raw" | sed -e 's/-> выход /-> output /g' -e 's/-> вывод /-> output /g' -e 's/-> устройство /-> dev /g' -e 's/-> напрямую/-> direct/g')"
+	line="$(printf '%s\n' "$t" | grep -m1 -E -- '-> output([ "]|$)' | head -n 1)"
 	STL_X_ADDR="$(printf '%s\n' "$t" | head -n1 | sed -n 's/^[^ ]* -> \([0-9a-fA-F.:]*\) (.*/\1/p')"
 	printf '%s\n' "$t" | head -n1 | grep -qE 'fake-IP|подменн' && STL_X_FAKE=true
 	if [ -n "$line" ]; then
 		STL_X_OUT="$(printf '%s' "$line" | sed -n 's/.*-> output "\([^"]*\)".*/\1/p')"
-		STL_X_SET="$(printf '%s' "$line" | sed -n 's/.*"\([^"]*\)" -> output ".*/\1/p')"
-		STL_X_DEV="$(printf '%s' "$line" | sed -n 's/.*-> dev \([^ ]*\).*/\1/p')"
-		case "$STL_X_OUT" in "$STL_WARP_OUT") STL_X_VERDICT=warp ;; "$STL_MASQUE_OUT"|"$STL_MASQUE_OUT"[~0-9_]*) STL_X_VERDICT=masque ;; zm_vpn|zm_vpn[2-9]|zmv_*|zmv[2-9]_*) STL_X_VERDICT=vpn ;; zm_if|zm_if[2-9]) STL_X_VERDICT=iface ;; "$ST_DIRECT_OUT") STL_X_VERDICT=direct ;;
-			zm_fo[0-9]*) case "$STL_X_DEV" in zmwarp*) STL_X_VERDICT=warp ;; zm_vpn*|zmv*) STL_X_VERDICT=vpn ;; '') STL_X_VERDICT=other ;; *) STL_X_VERDICT=iface ;; esac ;;
-			*) STL_X_VERDICT=other ;; esac
-		[ -z "$STL_X_DEV" ] && printf '%s' "$line" | grep -qE -- '-> (direct|напрямую)' && STL_X_VERDICT=direct
+		[ -n "$STL_X_OUT" ] || STL_X_OUT="$(printf '%s' "$line" | sed -n 's/.*-> output[[:space:]]\{1,\}\([^"[:space:],;]*\).*/\1/p')"
+		STL_X_SET="$(printf '%s' "$line" | sed -n 's/.*"\([^"]*\)"[[:space:]]*-> output .*/\1/p')"
+		STL_X_DEV="$(printf '%s' "$line" | sed -n 's/.*-> dev "\([^"]*\)".*/\1/p')"
+		[ -n "$STL_X_DEV" ] || STL_X_DEV="$(printf '%s' "$line" | sed -n 's/.*-> dev \([^"[:space:]]*\).*/\1/p')"
+		_v="$(_stl_out_verdict "$STL_X_OUT")"
+		case "$STL_X_OUT" in zm_fo[0-9]*)
+			# «zm_foN» — подложка секции: трафик идёт через первого члена группы, а не через «zm_foN».
+			_g="$(_st_out_primary "$STL_X_OUT")"
+			if [ -n "$_g" ]; then
+				_v="$(_stl_out_verdict "$_g")"
+				if [ "$_v" != other ]; then STL_X_GRP="$STL_X_OUT"; STL_X_OUT="$_g"; else _v=other; fi
+			fi ;;
+		esac
+		case "$_v" in
+			vpn|warp|masque|iface|direct) STL_X_VERDICT="$_v" ;;
+			*) case "$STL_X_DEV" in zmwarp*) STL_X_VERDICT=warp ;; zm_vpn*|zmv*) STL_X_VERDICT=vpn ;; zm_if*) STL_X_VERDICT=iface ;; '') STL_X_VERDICT=other ;; *) STL_X_VERDICT=iface ;; esac ;;
+		esac
+		[ -z "$STL_X_DEV" ] && printf '%s' "$line" | grep -qE -- '-> direct' && STL_X_VERDICT=direct
 	elif printf '%s' "$t" | grep -qE 'no channel matches|ни один канал'; then STL_X_VERDICT=direct
 	elif printf '%s' "$t" | grep -q 'резолвер ответил, но адреса не дал'; then STL_X_VERDICT=noaddr
 	elif printf '%s' "$t" | grep -q 'резолвер steer не ответил'; then STL_X_VERDICT=nodns
@@ -43708,6 +43753,38 @@ _st_where_wsec_uniq() {
 		| awk '!x[$0]++' | awk '{ n++; v = $0 } END { if (n == 1 && v != "") printf "%s", v }'
 }
 
+# Секция по строке _st_where. Строки идут в порядке модели, а это тот же порядок, в котором ядро
+# проверяет правила, поэтому берём первую подходящую, а не «единственную».
+# $1 — JSON из _st_where, $2 — выход, который назвало ядро (может быть пустым).
+# Без выхода — первая действующая («on») строка, у которой есть своя секция (основная не в счёт).
+# С выходом — первая строка, чей выход совпадает с названным ядром (или с членом его группы): так
+# общий «zm_masque» основной секции не путается с секцией-MASQUE, а секция-VPN не приписывается MASQUE.
+# Печатает id секции; пусто — подходящей нет (трафик ведёт основная секция).
+_st_where_sec() {
+	local rows sec id alts="" so out="${2:-}"
+	rows="$(printf '%s' "${1:-}" | tr '}' '\n' | awk -F'"' '/"state":"on"/ {
+		id = ""; w = ""
+		for (i = 1; i <= NF; i++) { if ($i == "id" && id == "") id = $(i + 2); if ($i == "wsec") w = $(i + 2) }
+		printf "%s\t%s\n", w, id
+	}')"
+	[ -n "$rows" ] || return 0
+	[ -n "$out" ] && alts="$(_st_out_alts "$out")"
+	while IFS="$(printf '\t')" read -r sec id; do
+		[ -n "$sec" ] || sec=main
+		if [ -n "$alts" ]; then
+			case "$sec" in main) so="$(_st_main_out)" ;; *) _st_sec_ok "$sec" || continue; so="$(_st_sec_out "$sec")" ;; esac
+			case " $alts " in *" $so "*) printf '%s' "$sec"; return 0 ;; esac
+		else
+			case "$sec" in main) continue ;; esac
+			_st_sec_ok "$sec" || continue
+			printf '%s' "$sec"; return 0
+		fi
+	done <<ZM_ROWS
+$rows
+ZM_ROWS
+	return 0
+}
+
 _st_where() {
 	local host="$1" ip="$2" man="$ST_RUN/where.$$" res="$ST_RUN/where.$$.r" on id name f3 f4 f5 f6 f7 f8 rest x f n=0 st path ent sep="" lab
 	mkdir -p "$ST_RUN"
@@ -43958,22 +44035,39 @@ steer_explain() {
 		done
 		[ -n "$probe" ] || stl_explain "$q"
 	fi
-	local xs=""
-	case "$STL_X_OUT" in zm_vpn[2-9]|zm_if[2-9]|zmv[2-9]_*) xs="s$(printf '%s' "$STL_X_OUT" | tr -cd '0-9' | cut -c1)" ;; esac
-	[ -z "$xs" ] && case "$STL_X_SET" in s[2-9]_*) xs="${STL_X_SET%%_*}" ;; esac
-	_st_sec_ok "$xs" || xs=""
-	# Выход общий для основной секции и секций (zm_masque / zm_warp) — берём секцию по её выходу.
-	[ -n "$xs" ] || xs="$(_st_sec_by_out "$STL_X_OUT")"
-	_st_sec_ok "$xs" || xs=""
+	local xs="" xsrc=""
+	# 1. Ядро назвало набор, по которому повело трафик: у секций он с id вида «s2_geoblock» — секция в имени.
+	[ -n "$STL_X_SET" ] && case "$STL_X_SET" in s[2-9]_*) xs="${STL_X_SET%%_*}"; xsrc=set ;; esac
+	_st_sec_ok "$xs" || { xs=""; xsrc=""; }
+	# 2. Выход, который бывает только у секции (zm_vpn2, zm_if2, zmv2_*).
+	[ -n "$xs" ] || case "$STL_X_OUT" in zm_vpn[2-9]|zm_if[2-9]|zmv[2-9]_*) xs="s$(printf '%s' "$STL_X_OUT" | tr -cd '0-9' | cut -c1)"; xsrc=out ;; esac
+	_st_sec_ok "$xs" || { xs=""; xsrc=""; }
+	# 3. Общий выход (zm_masque / zm_warp) — только если он ровно у одной секции и не у основной.
+	[ -n "$xs" ] || { xs="$(_st_sec_by_out "$STL_X_OUT")"; [ -n "$xs" ] && xsrc=out; }
+	_st_sec_ok "$xs" || { xs=""; xsrc=""; }
+	# Секция известна по набору из ответа ядра — это её правило, значит и выход её. Ядро могло назвать
+	# общий выход (MASQUE/WARP) или группу с подложкой, и карточка показывала чужой выход.
+	if [ "$xsrc" = set ]; then
+		case "$STL_X_VERDICT" in
+			vpn|warp|masque|iface|other)
+				STL_X_OUT="$(_st_sec_out "$xs")"; STL_X_DEV=""
+				case "$(_st_sec_kind "$xs")" in
+					vpn) STL_X_VERDICT=vpn ;;
+					iface) STL_X_VERDICT=iface; STL_X_DEV="$(_st_sec_iface "$xs")" ;;
+					masque) STL_X_VERDICT=masque ;;
+					*) STL_X_VERDICT=warp ;;
+				esac ;;
+		esac
+	fi
 	node="$(_st_sec_with "${xs:-main}" _st_x_node)"
 	fd="$(printf '%s\n' "$STL_X_TEXT" | sed -n 's/^[[:space:]]*поддельный адрес имени \([^ ]*\).*/\1/p' | head -n1)"
 	[ -z "$host" ] && [ -n "$fd" ] && host="$fd" && ip=""
 	[ -z "$ip" ] && [ "$STL_X_FAKE" != true ] && printf '%s' "$STL_X_ADDR" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' && ip="$STL_X_ADDR"
 	where="$(_st_where "$host" "$ip")"
-	# Секцию всё ещё не видно по выходу (общий выход или ядро его не назвало) — смотрим,
-	# из какой секции список, который сработал по правилам панели.
+	# Секцию по выходу не видно (он общий у основной и у секции) — смотрим, чей список сработал:
+	# берём первую строку модели, чей выход совпадает с тем, что назвало ядро.
 	if [ -z "$xs" ] && [ -n "$STL_X_OUT" ]; then
-		wsec="$(_st_where_wsec_uniq "$where")"
+		wsec="$(_st_where_sec "$where" "$STL_X_OUT")"
 		_st_sec_ok "$wsec" || wsec=""
 		if [ -n "$wsec" ]; then xs="$wsec"; node="$(_st_sec_with "$wsec" _st_x_node)"; fi
 	fi
@@ -43986,7 +44080,7 @@ steer_explain() {
 			*'"state":"on"'*)
 				# Список сработал в конкретной секции — выход берём у неё. Раньше здесь всегда
 				# брался выход основной секции, и при двух секциях карточка показывала чужой выход.
-				wsec="$(_st_where_wsec "$where")"
+				wsec="$(_st_where_sec "$where")"
 				_st_sec_ok "$wsec" || wsec=""
 				fb=true
 				if [ -n "$wsec" ]; then
@@ -62485,6 +62579,7 @@ return view.extend({
 			var whl = zm.routeWhere(wh, r.verdict === 'devbyp' ? { tags: { x: 'исключение', on: 'для других устройств', off: 'сервис не выбран' } } : null);
 			if (whl) lines.push([ 'Списки', whl ]);
 			else if (r.channel && !/^(zm_|s[2-9]_)/.test(r.channel)) lines.push([ 'Правило', r.channel ]);
+			else if (r.channel) lines.push([ 'Набор', r.channel ]);
 			var offSvc = wh.filter(function(x) { return x.state === 'off'; }).map(function(x) { return x.name; }).filter(function(n, i, a) { return n && a.indexOf(n) === i; });
 			var onSvc = wh.filter(function(x) { return x.state === 'on'; }).length > 0;
 			if (r.verdict === 'off') return { tone: 'off', cls: 'zm-off', label: 'Steer выключен', title: 'запрос пойдёт напрямую', lines: lines, note: 'Запустите Steer, чтобы сервисы шли через WARP или VPN.' };
