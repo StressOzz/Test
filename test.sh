@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.190
+# Version: 5.192
 ZM_VERSION_EOF
 set -e
 
@@ -7013,6 +7013,10 @@ ST_MQFIX_TAG="# zm-mqfix"
 ST_MQFIX_CMD="/opt/zapret-manager-luci/backend.sh steer_action mqfix_tick x >/dev/null 2>&1"
 ST_MQFIX_TRIES=3
 ST_MQFIX_ACT=600
+# Пауза между двумя проверками связи через MASQUE (секунд). Обе неудачны — пересоздаём ключи.
+ST_MQFIX_RECHECK="${ST_MQFIX_RECHECK:-15}"
+# Как часто cron будит сторожа. Раньше было раз в 10 минут — пропажу связи ждали долго.
+ST_MQFIX_EVERY="${ST_MQFIX_EVERY:-*/2 * * * *}"
 # Порты, которые Cloudflare слушает для MASQUE. 443 провайдеры режут чаще всего (QUIC), 500/1701/4500 — запасные.
 STL_MASQUE_PORTS="443 500 1701 4500 4443 8443 8095"
 # Устройство туннеля MASQUE создаёт ядро steer, а не netifd: имя = имя выхода (zm_masque).
@@ -39109,7 +39113,8 @@ _st_cron_set() {
 }
 
 # ---- пересоздание ключей MASQUE по расписанию ----
-# Значение настройки: every:N (1..24 ч), everym:N (10..59 мин). Дублируется в $ST_MQ_CRON_KEEP,
+# Значение настройки: every:N (1..24 ч), everym:N (10..59 мин), daily:Ч:ММ (время суток).
+# Дублируется в $ST_MQ_CRON_KEEP,
 # чтобы расписание можно было восстановить, если cron-строку затёрли (sync).
 _st_mq_cron_get() {
 	grep -qF "$ST_MQ_CRON_TAG" "$CRON_FILE" 2>/dev/null || return 0
@@ -39131,6 +39136,17 @@ _st_mq_cron_set() {
 			[ "$value" -ge 10 ] && [ "$value" -le 59 ] || { echo '{"error":"введите интервал от 10 до 59 минут"}'; return 1; }
 			spec="*/$value * * * *"
 			keep="everym:$value" ;;
+		daily)
+			local h m
+			h="${value%%:*}"; m=0
+			case "$value" in *:*) m="${value#*:}" ;; esac
+			case "$h" in ''|*[!0-9]*|???*) echo '{"error":"введите время от 00:00 до 23:59"}'; return 1 ;; esac
+			case "$m" in ''|*[!0-9]*|???*) echo '{"error":"введите время от 00:00 до 23:59"}'; return 1 ;; esac
+			case "$h" in 0?) h="${h#0}" ;; esac
+			case "$m" in 0?) m="${m#0}" ;; esac
+			[ "$h" -le 23 ] && [ "$m" -le 59 ] || { echo '{"error":"введите время от 00:00 до 23:59"}'; return 1; }
+			spec="$m $h * * *"
+			if [ "$m" = 0 ]; then keep="daily:$h"; elif [ "$m" -lt 10 ]; then keep="daily:$h:0$m"; else keep="daily:$h:$m"; fi ;;
 		*) echo '{"error":"неизвестный режим"}'; return 1 ;;
 	esac
 	mkdir -p "$ST_MASQUE_DIR" "$(dirname "$CRON_FILE")" 2>/dev/null
@@ -39196,7 +39212,7 @@ _st_mqfix_alive() {
 
 _st_mqfix_cron() {
 	local want=""
-	_st_mqfix_on && want="*/10 * * * * $ST_MQFIX_CMD $ST_MQFIX_TAG"
+	_st_mqfix_on && want="$ST_MQFIX_EVERY $ST_MQFIX_CMD $ST_MQFIX_TAG"
 	if [ -n "$want" ]; then
 		grep -qxF "$want" "$CRON_FILE" 2>/dev/null && return 0
 	else
@@ -39213,7 +39229,8 @@ _st_mqfix_cron() {
 
 _st_mqfix_refresh() {
 	_st_mqfix_on || return 0
-	grep -qF "$ST_MQFIX_TAG" "$CRON_FILE" 2>/dev/null && return 0
+	# сверяем строку целиком: если интервал поменялся (было */10, стало */2), перепишем
+	grep -qxF "$ST_MQFIX_EVERY $ST_MQFIX_CMD $ST_MQFIX_TAG" "$CRON_FILE" 2>/dev/null && return 0
 	_st_mqfix_cron
 	return 0
 }
@@ -39231,7 +39248,7 @@ _st_mqfix_set() {
 }
 
 _st_mqfix_tick() {   # cron: связь через MASQUE пропала — пересоздать ключи
-	local now since tries last
+	local now since tries
 	_st_mqfix_on || return 0
 	_st_installed || return 0
 	[ -f "$ST_OFF" ] && return 0
@@ -39247,17 +39264,27 @@ _st_mqfix_tick() {   # cron: связь через MASQUE пропала — п�
 		[ -s "$ST_MQFIX_STATE" ] && { rm -f "$ST_MQFIX_STATE"; _st_mqfix_say "MASQUE снова работает"; }
 		return 0
 	fi
-	since=""; tries=""; last=""
-	[ -s "$ST_MQFIX_STATE" ] && { since="$(_st_mqfix_get 1)"; tries="$(_st_mqfix_get 2)"; last="$(_st_mqfix_get 3)"; }
-	if [ -z "$since" ]; then
-		_st_mqfix_put "$now" 0 0
-		_st_mqfix_say "связи через MASQUE нет — проверяем ещё раз"
+	# Первая проверка не прошла. Ждём ST_MQFIX_RECHECK секунд и проверяем ещё раз: одна
+	# неудача бывает случайной (узел моргнул, пакет потерялся), две подряд — уже повод
+	# пересоздавать ключи. Раньше между проверками ждали 10 минут.
+	_st_mqfix_say "связи через MASQUE нет — проверяем ещё раз через ${ST_MQFIX_RECHECK:-15} с"
+	sleep "${ST_MQFIX_RECHECK:-15}"
+	_st_mqfix_on || return 0
+	_st_installed || return 0
+	[ -f "$ST_OFF" ] && return 0
+	if _st_mqfix_alive; then
+		_st_mqfix_say "связи через MASQUE нет — но через ${ST_MQFIX_RECHECK:-15} с связь вернулась, ключи не трогаем"
 		return 0
 	fi
-	[ "${tries:-0}" -ge "$ST_MQFIX_TRIES" ] && return 0
-	[ $((now - since)) -ge "$ST_MQFIX_ACT" ] || return 0
-	[ $((now - ${last:-0})) -ge "$ST_MQFIX_ACT" ] || return 0
+	since=""; tries=""
+	[ -s "$ST_MQFIX_STATE" ] && { since="$(_st_mqfix_get 1)"; tries="$(_st_mqfix_get 2)"; }
+	[ -n "$since" ] || since="$now"
+	if [ "${tries:-0}" -ge "$ST_MQFIX_TRIES" ]; then
+		_st_mqfix_put "$since" "${tries:-0}" 0
+		return 0
+	fi
 	if ! _st_wfix_net_ok; then
+		_st_mqfix_put "$since" "${tries:-0}" 0
 		[ -f "$ST_RUN/mqfix.nonet" ] || { touch "$ST_RUN/mqfix.nonet"; _st_mqfix_say "нет интернета — пересоздание отложено"; }
 		return 0
 	fi
@@ -39267,28 +39294,29 @@ _st_mqfix_tick() {   # cron: связь через MASQUE пропала — п�
 }
 
 do_steer_mqfix() {   # сторож: пересоздать ключи MASQUE, как кнопкой «Пересоздать MASQUE»
-	local since="$1" mins tries
+	local since="$1" mins tries durtxt
 	_st_masque_on || return 0
 	_st_masque_in_spec || return 0
 	[ "$(_st_exit)" = masque ] || return 0
 	[ -f "$ST_OFF" ] && return 0
 	[ -n "$(_st_blocker)" ] && return 0
 	mins=$(( ($(date +%s) - ${since:-$(date +%s)}) / 60 ))
+	[ "$mins" -ge 1 ] && durtxt="$mins мин" || durtxt="меньше минуты"
 	tries="$(_st_mqfix_get 2)"
 	_st_phase rules
 	rm -f "$ST_STOP_FLAG"
 	mkdir -p "$ST_RUN"; echo 1 > "$ST_RUN/mqfix.busy"
-	_rb_say "Сторож MASQUE: связи нет $mins мин — пересоздаём ключи (попытка ${tries:-1} из $ST_MQFIX_TRIES)"
+	_rb_say "Сторож MASQUE: связи нет ($durtxt) — пересоздаём ключи (попытка ${tries:-1} из $ST_MQFIX_TRIES)"
 	if do_steer_masque_register keep; then
 		rm -f "$ST_RUN/mqfix.busy"
 		_st_masque_wait_up 14 >/dev/null 2>&1
 		if _st_mqfix_alive; then
 			rm -f "$ST_MQFIX_STATE"
-			_st_mqfix_say "MASQUE не работал $mins мин — ключи пересозданы, связь есть"
+			_st_mqfix_say "MASQUE не работал $durtxt — ключи пересозданы, связь есть"
 			_rb_say "Готово"
 			return 0
 		fi
-		_st_mqfix_say "MASQUE не работал $mins мин — ключи пересозданы, но связи всё ещё нет (попытка $tries из $ST_MQFIX_TRIES)"
+		_st_mqfix_say "MASQUE не работал $durtxt — ключи пересозданы, но связи всё ещё нет (попытка $tries из $ST_MQFIX_TRIES)"
 		return 1
 	fi
 	rm -f "$ST_RUN/mqfix.busy"
@@ -63345,12 +63373,14 @@ return view.extend({
 			} }, 'Подобрать порт');
 			mqCard.appendChild(E('div', { 'class': 'zm-actions' }, [ saveBtn, pickBtn ]));
 			// Пересоздание ключей по расписанию — то же, что кнопка «Пересоздать MASQUE»
-			var rv = String(mq.recreate || ''), rp = rv.split(':'), rm = rp[0], rn = parseInt(rp[1], 10);
+			var rv = String(mq.recreate || ''), rp = rv.split(':'), rm = rp[0], rn = parseInt(rp[1], 10), rmn = parseInt(rp[2] || '0', 10);
 			var rId = 'off';
-			if ((rm === 'every' || rm === 'everym') && !isNaN(rn))
-				rId = (rm === 'every' && (rn === 1 || rn === 3 || rn === 6 || rn === 12 || rn === 24)) ? 'every' + rn : 'custom';
-			var RUNIT = { h: { min: 1, max: 23, word: [ 'час', 'часа', 'часов' ], range: 'от 1 до 23 часов' }, m: { min: 10, max: 59, word: [ 'минуту', 'минуты', 'минут' ], range: 'от 10 до 59 минут' } };
-			var rUnit = rm === 'everym' ? 'm' : 'h';
+			if (rm === 'every' && (rn === 1 || rn === 3 || rn === 6 || rn === 12 || rn === 24)) rId = 'every' + rn;
+			else if (rm === 'every' || rm === 'everym' || rm === 'daily') rId = 'custom';
+			function rTwo(n) { return (n < 10 ? '0' : '') + n; }
+			var rH = (rm === 'daily' && !isNaN(rn)) ? rn : 3, rM = (rm === 'daily' && !isNaN(rmn)) ? rmn : 0;
+			if (rH < 0 || rH > 23) rH = 3;
+			if (rM < 0 || rM > 59) rM = 0;
 			function rDo(v) {
 				if (busy) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return; }
 				zm.steerAction('masque_recreate', v).then(function(res) {
@@ -63359,43 +63389,33 @@ return view.extend({
 					refresh();
 				}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
 			}
-			var rNum = E('input', { 'type': 'number', 'class': 'cbi-input-text zm-auto-num', 'step': '1', 'inputmode': 'numeric', 'aria-label': 'Интервал пересоздания MASQUE',
-				'value': rId === 'custom' && !isNaN(rn) ? String(rn) : '6' });
-			var rSeg = E('div', { 'class': 'zm-seg zm-unit-seg', 'role': 'radiogroup', 'aria-label': 'Единицы интервала' });
+			var rTime = E('input', { 'type': 'time', 'lang': 'ru', 'class': 'cbi-input-text zm-ab-time', 'value': rTwo(rH) + ':' + rTwo(rM), 'aria-label': 'Время пересоздания MASQUE' });
 			var rHint = E('p', { 'class': 'zm-hint zm-unit-hint' });
-			var rWord = E('span', { 'class': 'zm-label' }, 'Каждые');
-			function rWordOf(n, u) { var w = RUNIT[u].word, a = n % 10, b = n % 100; return a === 1 && b !== 11 ? w[0] : a >= 2 && a <= 4 && (b < 12 || b > 14) ? w[1] : w[2]; }
+			var rWord = E('span', { 'class': 'zm-label' }, 'Во сколько');
+			function rNow() {
+				var m = /^(\d{1,2}):(\d{1,2})/.exec(rTime.value || '');
+				if (!m) return '';
+				var h = +m[1], mi = +m[2];
+				if (h > 23 || mi > 59) return '';
+				return rTwo(h) + ':' + rTwo(mi);
+			}
 			function rSync() {
-				var n = parseInt(rNum.value, 10), U = RUNIT[rUnit];
-				rNum.min = String(U.min); rNum.max = String(U.max);
-				rWord.textContent = !isNaN(n) && n % 10 === 1 && n % 100 !== 11 ? (rUnit === 'm' ? 'Каждую' : 'Каждый') : 'Каждые';
-				Array.prototype.forEach.call(rSeg.children, function(c) {
-					var on = c.getAttribute('data-u') === rUnit;
-					c.classList.toggle('zm-active', on);
-					c.setAttribute('aria-checked', on ? 'true' : 'false');
-					c.textContent = rWordOf(isNaN(n) ? 5 : n, c.getAttribute('data-u'));
-				});
-				var bad = isNaN(n) || n < U.min || n > U.max;
-				rHint.textContent = (bad ? 'Можно ' : 'Допустимо ') + U.range + (rUnit === 'h' ? ' — нужно чаще, выберите «минут»' : ' — нужно реже, выберите «часов»') + '.';
-				rHint.classList.toggle('zm-ab-warn', bad);
+				var t = rNow();
+				rHint.textContent = t ? 'Ключи пересоздаются раз в сутки — в ' + t + '.' : 'Введите время от 00:00 до 23:59.';
+				rHint.classList.toggle('zm-ab-warn', !t);
 			}
-			[ 'h', 'm' ].forEach(function(u) {
-				rSeg.appendChild(E('div', { 'class': 'zm-seg-item', 'role': 'radio', 'tabindex': '0', 'data-u': u,
-					'click': function() { rUnit = u; rSync(); rNum.focus(); },
-					'keydown': function(ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); rUnit = u; rSync(); } } }));
-			});
-			rNum.addEventListener('input', rSync);
+			rTime.addEventListener('input', rSync);
 			function rSave() {
-				var n = parseInt(rNum.value, 10), U = RUNIT[rUnit];
-				if (isNaN(n) || n < U.min || n > U.max) { zm.toast('Интервал — ' + U.range, 'warning'); rNum.focus(); return; }
-				rDo((rUnit === 'm' ? 'everym:' : 'every:') + n);
+				var t = rNow();
+				if (!t) { zm.toast('Введите время от 00:00 до 23:59', 'warning'); rTime.focus(); return; }
+				rDo('daily:' + t);
 			}
-			rNum.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); rSave(); } });
+			rTime.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); rSave(); } });
 			rSync();
 			var rCustomRow = E('div', { 'style': rId === 'custom' ? '' : 'display:none' }, [
 				E('div', { 'class': 'zm-actions zm-unit-row' }, [
-					rWord, rNum, rSeg,
-					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': rSave }, rId === 'custom' ? 'Сохранить интервал' : 'Включить')
+					rWord, rTime,
+					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': rSave }, rId === 'custom' ? 'Сохранить время' : 'Включить')
 				]),
 				rHint
 			]);
@@ -63406,8 +63426,8 @@ return view.extend({
 			rGrid.appendChild(E('div', { 'class': 'zm-tile' + (rId === 'custom' ? ' zm-active' : ''), 'click': function() {
 				if (rId === 'custom') return;
 				rCustomRow.style.display = '';
-				rNum.focus();
-			} }, rId === 'custom' ? 'Каждые ' + rn + (rm === 'everym' ? ' мин' : ' ч') : 'Свой интервал'));
+				rTime.focus();
+			} }, rId === 'custom' ? (rm === 'daily' && rNow() ? 'В ' + rNow() : 'Свой интервал') : 'Свой интервал'));
 			mqCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Пересоздание ключей по расписанию'));
 			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Ключи MASQUE пересоздаются сами — как кнопкой «Пересоздать MASQUE». Связь прервётся на пару секунд. Помогает, если Cloudflare перестал пускать.'));
 			mqCard.appendChild(rGrid);
@@ -63432,7 +63452,7 @@ return view.extend({
 			}
 			mqCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Сторож MASQUE'));
 			mqCard.appendChild(zm.swRow(fxOn, 'Пересоздавать, если не работает',
-				'Раз в 10 минут проверяет связь через MASQUE. Если связи нет две проверки подряд — пересоздаёт ключи, как кнопкой «Пересоздать MASQUE».',
+				'Раз в 2 минуты проверяет связь через MASQUE. Если связи нет две проверки подряд (вторая — через 15 секунд) — сразу пересоздаёт ключи, как кнопкой «Пересоздать MASQUE».',
 				function() { fxSet(fxOn ? 'off' : 'on'); }, busy || !mq.have));
 			if (fxOn) {
 				var fxKids = [], fxFixing = !!fx.fixing;
