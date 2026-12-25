@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.197
+# Version: 5.201
 ZM_VERSION_EOF
 set -e
 
@@ -6878,6 +6878,9 @@ _rb_rpcd_ensure() {
 
 ST_DIR="/etc/zm-steer"
 ST_OWNED="$ST_DIR/owned"
+# openssl-util ставится только ради ключа P-256 в MASQUE, но тянет за собой libopenssl3 (мегабайты флеша).
+# Сюда пишем, что приехало вместе с ним, — чтобы убрать всё это при удалении Steer.
+ST_SSL_DEPS="$ST_DIR/ssl.pkg"
 ST_SEL="$ST_DIR/services"
 ST_CAT_SVC="$ST_DIR/services.remote"
 ST_CAT_IDX="$ST_DIR/catalog.idx"
@@ -7680,6 +7683,55 @@ _fw_commit() {
 }
 _st_own() { mkdir -p "$ST_DIR"; grep -qxF "$1" "$ST_OWNED" 2>/dev/null || echo "$1" >> "$ST_OWNED"; }
 _st_owns() { grep -qxF "$1" "$ST_OWNED" 2>/dev/null; }
+_st_ssl_snap() { [ -n "${1:-}" ] && _awg_pkg_list "$1" 2>/dev/null; return 0; }
+_st_ssl_track() {   # $1 — список пакетов, снятый до установки openssl-util
+	local b="${1:-}" now="/tmp/zm-ssl-pkg.$$" new
+	[ -s "$b" ] || { rm -f "$b"; return 0; }
+	_awg_pkg_list "$now" 2>/dev/null
+	[ -s "$now" ] || { rm -f "$b" "$now"; return 0; }
+	new="$(grep -vxF -f "$b" "$now" 2>/dev/null | grep . | LC_ALL=C sort -u)"
+	rm -f "$b" "$now"
+	printf '%s\n' "$new" | grep -qx openssl-util || return 0
+	mkdir -p "$ST_DIR" 2>/dev/null
+	{ cat "$ST_SSL_DEPS" 2>/dev/null; printf '%s\n' "$new"; } | awk 'NF && !s[$0]++' > "$ST_SSL_DEPS.zm" &&
+		mv -f "$ST_SSL_DEPS.zm" "$ST_SSL_DEPS"
+	chmod 644 "$ST_SSL_DEPS" 2>/dev/null
+	_st_own "pkg openssl-util"
+	return 0
+}
+_st_ssl_orphan() {   # 0 — пакет $1 стоит, но больше никому не нужен (openssl-util, который мы убираем, не в счёт)
+	local p="${1:-}" u
+	[ -n "$p" ] && _pkg_is_installed "$p" || return 1
+	u="$(_awg_dep_users "$p" 2>/dev/null | grep -vx openssl-util | grep .)"
+	[ -z "$u" ]
+}
+_st_ssl_purge() {   # убрать openssl-util и то, что приехало с ним, если это больше никому не нужно
+	local p pass=0 gone rc=0
+	[ -s "$ST_SSL_DEPS" ] || return 0
+	if _pkg_is_installed openssl-util; then
+		_zm_pkg_purge openssl-util >/dev/null 2>&1 || rc=1
+		# openssl-util остался — зависимость не трогаем, иначе он сам сломается; список оставляем на повтор
+		_pkg_is_installed openssl-util && rc=1
+		[ "$rc" = 0 ] || return 1
+	fi
+	# apk сам снимает осиротевшие зависимости; на opkg их приходится убирать по одной и только ненужные
+	while [ "$pass" -lt 4 ]; do
+		pass=$((pass + 1)); gone=0
+		for p in $(cat "$ST_SSL_DEPS" 2>/dev/null); do
+			[ "$p" = openssl-util ] && continue
+			_st_ssl_orphan "$p" || continue
+			_zm_pkg_purge "$p" >/dev/null 2>&1 && gone=$((gone + 1)) || rc=1
+		done
+		[ "$gone" = 0 ] && break
+	done
+	[ "$rc" = 0 ] && rm -f "$ST_SSL_DEPS" 2>/dev/null
+	return $rc
+}
+_st_ssl_trace() {   # что показать «Очистке» как хвосты Steer: openssl-util и осиротевшая libopenssl3
+	_pkg_is_installed openssl-util && echo "pkg:openssl-util"
+	_st_ssl_orphan libopenssl3 && echo "dep:libopenssl3"
+	return 0
+}
 _st_running() { _job_alive steer; }
 _st_installed() { stl_present && { _st_owns "engine" || _st_owns "pkg steer" || _st_owns "net zmwarp" || _st_owns "net $ST_OWN_IF"; }; }
 _st_warp_on() {
@@ -13296,7 +13348,7 @@ _pg_trace() {
 		bytetube)
 			echo "pkg:byedpi /usr/bin/ciadpi /etc/init.d/byedpi /etc/rc.d/*byedpi /etc/config/byedpi /etc/config/byedpi-opkg /usr/bin/bytetube /etc/config/bytetube /etc/init.d/bytetube /etc/rc.d/*bytetube /usr/libexec/bytetube /usr/share/bytetube /etc/bytetube /etc/hotplug.d/firewall/90-bytetube /usr/share/nftables.d/chain-pre/forward/50-bytetube.nft /var/etc/bytetube /var/run/bytetube.started /tmp/bytetube-test /lib/upgrade/keep.d/bytetube /tmp/dhcp.ytb.bak dnsconf:bytetube.conf cronrx:bytetube"
 			_mx_installed || echo "pkg:hev-socks5-tunnel /usr/bin/hev-socks5-tunnel /etc/config/hev-socks5-tunnel /etc/config/hev-socks5-tunnel-opkg /etc/init.d/hev-socks5-tunnel /etc/rc.d/*hev-socks5-tunnel /etc/hev-socks5-tunnel" ;;
-		steer) echo "$(_pg_st_dir) $ST_TGWS_WARP $ST_WARP_OWN_KEEP /etc/hotplug.d/iface/95-zm-steer /etc/hotplug.d/net/95-zm-steer-net cron:zm-steer cron:zm-wfix cron:zm-subupd cron:zm-subping cron:zm-stlists" ;;
+		steer) echo "$(_pg_st_dir) $ST_TGWS_WARP $ST_WARP_OWN_KEEP /etc/hotplug.d/iface/95-zm-steer /etc/hotplug.d/net/95-zm-steer-net cron:zm-steer cron:zm-wfix cron:zm-subupd cron:zm-subping cron:zm-stlists $(_st_ssl_trace)" ;;
 		forkozz)
 			echo "pkg:luci-i18n-netshift-ru pkg:luci-app-netshift pkg:netshift $FK_FILES $(_fk_naive_own) $FK_MARK $FK_EXT_FAIL $FK_NAIVE_FAIL $FK_DEPS_OWN $ZM_STATE_DIR/fk.zash.fail $ZM_STATE_DIR/fk.watch $ZM_STATE_DIR/fk.dnsfo $ZM_STATE_DIR/latest.netshift $FK_SB_OWN nft:$FK_NFT cronrx:netshift"
 			[ -z "$(_fk_sb_users)" ] && echo "pkg:sing-box-tiny pkg:sing-box pkg:sing-box-extended /usr/bin/sing-box /usr/bin/.sing-box.zm-keep /etc/init.d/sing-box /etc/rc.d/*sing-box /etc/sing-box /etc/config/sing-box /etc/config/sing-box-opkg /etc/config/sing-box.apk-new /var/run/sing-box /tmp/sing-box /usr/share/sing-box /usr/lib/libcronet.so /usr/libexec/sing-box-core /etc/sing-box-version.cache" ;;
@@ -13329,10 +13381,11 @@ _pg_hosts_has() {
 }
 
 _pg_found() {
-	local t f d
+	local t f d p
 	for t in $(_pg_trace "$1"); do
 		case "$t" in
 			pkg:*) _pg_pkg "${t#pkg:}" && echo "пакет ${t#pkg:}" ;;
+			dep:*) p="${t#dep:}"; _st_ssl_orphan "$p" && echo "пакет $p (зависимость openssl-util, больше никому не нужна)" ;;
 			nft:*) nft list table inet "${t#nft:}" >/dev/null 2>&1 && echo "правила nft ${t#nft:}" ;;
 			cron:*) grep -qF "# ${t#cron:}" "$CRON_FILE" 2>/dev/null && echo "задания расписания (# ${t#cron:})" ;;
 			cronrx:*) grep -qF "${t#cronrx:}" "$CRON_FILE" 2>/dev/null && echo "задания расписания (${t#cronrx:})" ;;
@@ -13377,6 +13430,7 @@ _pg_sweep() {
 	for t in $(_pg_trace "$1"); do
 		case "$t" in
 			pkg:*) _pkg_is_installed "${t#pkg:}" && { ZM_PKG_QUIET=1 _zm_pkg_purge "${t#pkg:}" >/dev/null 2>&1; n=$((n + 1)); } ;;
+			dep:*) _st_ssl_orphan "${t#dep:}" && { ZM_PKG_QUIET=1 _zm_pkg_purge "${t#dep:}" >/dev/null 2>&1; n=$((n + 1)); } ;;
 			nft:*) nft list table inet "${t#nft:}" >/dev/null 2>&1 && { nft delete table inet "${t#nft:}" >/dev/null 2>&1; n=$((n + 1)); } ;;
 			cron:*) grep -qF "# ${t#cron:}" "$CRON_FILE" 2>/dev/null && { grep -vF "# ${t#cron:}" "$CRON_FILE" > "$CRON_FILE.zm"; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"; PG_CRON=1; n=$((n + 1)); } ;;
 			cronrx:*) grep -qF "${t#cronrx:}" "$CRON_FILE" 2>/dev/null && { grep -vF "${t#cronrx:}" "$CRON_FILE" > "$CRON_FILE.zm"; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"; PG_CRON=1; n=$((n + 1)); } ;;
@@ -22452,6 +22506,20 @@ _wgr_tools() { command -v wg >/dev/null 2>&1; }
 _wgr_qrbin() { command -v qrencode >/dev/null 2>&1; }
 _wgr_kmod() { [ -d /sys/module/wireguard ] || grep -q '^wireguard ' /proc/modules 2>/dev/null || _pkg_is_installed kmod-wireguard; }
 _wgr_installed() { _wgr_tools && _wgr_kmod; }
+# LuCI без пакета luci-proto-wireguard показывает у интерфейса zmwg «Unsupported protocol type.
+# Install protocol extensions…» вместо настроек: протокол для LuCI — это отдельный пакет
+# (/www/luci-static/resources/protocol/wireguard.js), вместе с wireguard-tools он не приходит.
+_wgr_luci_proto() {
+	_pkg_is_installed luci-proto-wireguard && return 0
+	ls /www/luci-static/resources/protocol/*wireguard* >/dev/null 2>&1 && return 0
+	return 1
+}
+# LuCI держит разобранные меню и ACL протоколов в кэше /tmp: без сброса новый протокол не появится до перезагрузки
+_wgr_luci_reload() {
+	rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* /var/luci-indexcache* 2>/dev/null
+	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1
+	return 0
+}
 _wgr_genkey() { wg genkey 2>/dev/null; }
 
 _wgr_rid() {
@@ -22751,10 +22819,11 @@ _wgr_fwd_ok() {
 wgr_status() {
 	local installed=false tools=false kmod=false qr=false have=false up=false en=true zone=false rule=false fwd=false
 	local port subnet addr lanip lancidr wip grey=true ep="" epauto=true dns="" dnsauto=true full=false lan=true
-	local job=false pcount=0 peers p
+	local job=false pcount=0 peers p lp=false
 	_wgr_tools && tools=true
 	_wgr_kmod && kmod=true
 	_wgr_qrbin && qr=true
+	_wgr_luci_proto && lp=true
 	$tools && $kmod && installed=true
 	_wgr_has && have=true
 	$have && _wgr_up >/dev/null && up=true
@@ -22776,7 +22845,7 @@ wgr_status() {
 	_job_alive wgr && job=true
 	peers="$(_wgr_peers_json)"
 	for p in $(_wgr_secs); do pcount=$((pcount + 1)); done
-	printf '{"installed":%s,"tools":%s,"kmod":%s,"qrencode":%s,"have":%s,"up":%s,"enabled":%s,' "$installed" "$tools" "$kmod" "$qr" "$have" "$up" "$en"
+	printf '{"installed":%s,"tools":%s,"kmod":%s,"qrencode":%s,"luci_proto":%s,"have":%s,"up":%s,"enabled":%s,' "$installed" "$tools" "$kmod" "$qr" "$lp" "$have" "$up" "$en"
 	printf '"port":%s,"subnet":"%s","address":"%s","lan_ip":"%s","lan_cidr":"%s",' "$port" "$(esc "$subnet")" "$(esc "$addr")" "$(esc "$lanip")" "$(esc "$lancidr")"
 	printf '"wan_ip":"%s","wan_grey":%s,"endpoint":"%s","endpoint_auto":%s,"dns":"%s","dns_auto":%s,' "$(esc "$wip")" "$grey" "$(esc "$ep")" "$epauto" "$(esc "$dns")" "$dnsauto"
 	printf '"full":%s,"lan":%s,"fwd":%s,"zone":%s,"rule_ok":%s,"up_state":"%s","job":%s,"peers":[%s],"peers_count":%s}\n' \
@@ -22934,14 +23003,29 @@ _wgr_set() {
 }
 
 do_wgr_install() {
-	local subnet port
+	local subnet port need="" proto_new=0
 	echo "==> Ставим WireGuard (удалённый доступ по белому IP)"
-	if ! _wgr_tools || ! _wgr_kmod; then
+	if ! _wgr_tools || ! _wgr_kmod; then need="kmod-wireguard wireguard-tools"; fi
+	# luci-proto-wireguard ставим всегда вместе с пакетами WireGuard: без него в LuCI у интерфейса zmwg
+	# вместо настроек «Unsupported protocol type. Install protocol extensions…» (скриншот из чата).
+	if ! _wgr_luci_proto; then need="${need:+$need }luci-proto-wireguard"; proto_new=1; fi
+	if [ -n "$need" ]; then
+		echo "==> Ставим пакеты OpenWrt: $need"
 		_zm_pkg_update
-		_zm_pkg_add kmod-wireguard wireguard-tools
+		_zm_pkg_add $need
 		_wgr_tools || { echo "ОШИБКА: не установился wireguard-tools — нет команды wg"; return 1; }
 		[ -d /sys/module/wireguard ] || modprobe wireguard >/dev/null 2>&1
 		_wgr_kmod || { echo "ОШИБКА: модуль ядра wireguard не загрузился — проверьте пакет kmod-wireguard"; return 1; }
+		if [ "$proto_new" = 1 ]; then
+			if _wgr_luci_proto; then
+				mkdir -p "$WGR_DIR" 2>/dev/null
+				: > "$WGR_DIR/luci_proto.own"
+				_wgr_luci_reload
+				echo "   ✓ luci-proto-wireguard установлен — в LuCI у интерфейса $WGR_IF будут настройки, а не «Unsupported protocol type»"
+			else
+				echo "   ! luci-proto-wireguard не установился — в LuCI интерфейс $WGR_IF показывается как «Unsupported protocol type». Поставьте пакет вручную и обновите страницу LuCI"
+			fi
+		fi
 	else
 		echo "==> Пакеты WireGuard уже установлены"
 	fi
@@ -22956,12 +23040,25 @@ do_wgr_install() {
 	echo "==> Интерфейс $WGR_IF: адрес $subnet, порт UDP $port"
 	if _wgr_fw_apply; then _wgr_fw_reload; fi
 	echo "==> Интерфейс в домашней зоне firewall, UDP $port открыт с WAN"
-	# Интерфейс только что создан в uci, а пакеты WireGuard могли быть поставлены только что:
-	# netifd узнаёт новый интерфейс и протокол wireguard только при запуске.
-	# Поэтому перезапускаем сеть целиком — reload и ifup тут не подходят.
+	# Порядок: пакеты (в т.ч. протокол netifd из wireguard-tools и luci-proto-wireguard) уже стоят,
+	# интерфейс zmwg уже записан в uci, firewall применён. netifd читает /lib/netifd/proto и
+	# /etc/config/network только при запуске, поэтому полный перезапуск сети нужен ровно в двух случаях:
+	#   1) netifd ещё не знает протокол wireguard (пакеты поставлены только что);
+	#   2) после reload интерфейс не поднялся (новый интерфейс netifd не подхватил).
+	# Во всех остальных случаях хватает reload — сеть не рвём.
 	if _wgr_enabled; then
-		_wgr_net_restart
-		_wgr_up_wait 25
+		if ! _wgr_proto_ok; then
+			echo "==> netifd ещё не знает протокол wireguard — перезапускаем сеть"
+			_wgr_net_restart
+			_wgr_up_wait 25
+		else
+			_wgr_ifreload
+			if [ -z "$(_wgr_up)" ]; then
+				echo "==> Интерфейс не поднялся после reload — перезапускаем сеть"
+				_wgr_net_restart
+				_wgr_up_wait 25
+			fi
+		fi
 	else
 		_wgr_ifreload
 	fi
@@ -22974,8 +23071,9 @@ do_wgr_install() {
 }
 
 do_wgr_remove() {
-	local p zs others
+	local p zs others luci_own=0
 	echo "==> Удаляем WireGuard"
+	[ -f "$WGR_DIR/luci_proto.own" ] && luci_own=1
 	_wgr_ifdown
 	for p in $(_wgr_secs); do uci -q delete "network.$p"; done
 	[ "$(uci -q get "network.$WGR_IF")" = interface ] && uci -q delete "network.$WGR_IF"
@@ -22991,6 +23089,9 @@ do_wgr_remove() {
 	others="$(uci -q show network 2>/dev/null | grep -c "\.proto='wireguard'")"
 	if [ "${others:-0}" = 0 ]; then
 		_zm_pkg_del kmod-wireguard wireguard-tools qrencode
+		# luci-proto-wireguard убираем только если его ставили мы (не трогаем чужой/из прошивки)
+		[ "$luci_own" = 1 ] && _zm_pkg_del luci-proto-wireguard
+		_wgr_luci_reload
 	fi
 	echo "==> Готово: WireGuard удалён"
 	return 0
@@ -37236,8 +37337,10 @@ _st_masque_keygen() {
 	tool="$(command -v openssl 2>/dev/null)"
 	if [ -z "$tool" ]; then
 		echo "   ставим openssl-util — им создаём ключ P-256"
+		_st_ssl_snap "/tmp/zm-ssl-before.$$"
 		$UPDATE >/dev/null 2>&1
 		$INSTALL openssl-util >&2 || true
+		_st_ssl_track "/tmp/zm-ssl-before.$$"
 		tool="$(command -v openssl 2>/dev/null)"
 	fi
 	[ -n "$tool" ] || { echo "   нет openssl — ключ P-256 создать нечем"; return 1; }
@@ -40733,6 +40836,10 @@ _do_steer_remove_core() {
 	fi
 	[ -n "$pkgs" ] && { stl_engine_remove $pkgs || rc=1; }
 	_st_owns "pkg conntrack" && { _zm_pkg_purge conntrack || rc=1; }
+	if [ -s "$ST_SSL_DEPS" ]; then
+		if _st_ssl_purge; then echo "   ✓ openssl-util (ставили его для ключа MASQUE) и его зависимости убраны"
+		else _rb_warn "openssl-util (ставили его для ключа MASQUE) убрать не удалось — удалите вручную: apk del openssl-util (или opkg remove openssl-util)"; fi
+	fi
 	if ! uci show network 2>/dev/null | grep -q "\.proto='amneziawg'"; then
 		local p
 		for p in luci-i18n-amneziawg-ru luci-proto-amneziawg luci-app-amneziawg amneziawg-tools kmod-amneziawg; do
@@ -47583,12 +47690,23 @@ _ab_ip_keep() {
 
 _ab_ip_stop() {
 	nft delete table inet "$AB_IP_NFT" >/dev/null 2>&1
-	rm -f "$JOBS_DIR/adblock.ip.sig"
+	rm -f "$JOBS_DIR/adblock.ip.sig" "$JOBS_DIR/adblock.ip.cnt"
 	return 0
 }
 
+# Сколько адресов реально лежит в наборе bad4 (issue #1382: раньше показывали сумму строк файлов)
+_ab_ip_cnt() {
+	local n
+	n="$(cat "$JOBS_DIR/adblock.ip.cnt" 2>/dev/null)"
+	case "$n" in ''|*[!0-9]*) n="$(awk '{ print $NF + 0 }' "$JOBS_DIR/adblock.ip.sig" 2>/dev/null)" ;; esac
+	echo "${n:-0}"
+}
+
 _ab_ip_load() {
-	local f="$JOBS_DIR/adblock.ip.nft" id src="" keep av
+	local f="$JOBS_DIR/adblock.ip.nft" id src="" keep av cnt=0
+	# Списков может быть несколько: пути копим в $src, а awk отдаём их БЕЗ кавычек (по пробелу).
+	# В кавычках awk видит всю строку как одно имя файла: «No such file or directory», набор bad4
+	# создаётся пустым, а панель при этом рапортует об успехе (issue #1382).
 	for id in $1; do [ -s "$AB_IP_DIR/$id.txt" ] && src="$src $AB_IP_DIR/$id.txt"; done
 	[ -n "$src" ] || { _ab_ip_stop; return 1; }
 	av="$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo 2>/dev/null)"
@@ -47605,11 +47723,20 @@ _ab_ip_load() {
 		echo "	chain input_bad { type filter hook input priority filter - 5; policy accept; ip saddr @keep4 return; ip saddr @bad4 counter drop; }"
 		echo "	chain output_bad { type filter hook output priority filter - 5; policy accept; ip daddr @keep4 return; ip daddr @bad4 counter drop; }"
 		echo "}"
-		awk '!s[$0]++' "$src" | awk -v t="$AB_IP_NFT" '{ b = b (n++ ? ", " : "") $0 } n == 2000 { print "add element inet " t " bad4 { " b " }"; b = ""; n = 0 } END { if (n) print "add element inet " t " bad4 { " b " }" }'
+		# $src — несколько путей через пробел, поэтому без кавычек (пути строим сами, пробелов в них нет)
+		awk '!s[$0]++' $src | awk -v t="$AB_IP_NFT" '{ b = b (n++ ? ", " : "") $0 } n == 2000 { print "add element inet " t " bad4 { " b " }"; b = ""; n = 0 } END { if (n) print "add element inet " t " bad4 { " b " }" }'
 	} > "$f"
+	cnt="$(awk '!s[$0]++' $src | wc -l | tr -d ' ')"
+	if [ "${cnt:-0}" -le 0 ]; then
+		# nft -f с пустым набором проходит молча, поэтому пустой список ловим сами и не врём об успехе
+		echo "   ! Опасные IP: в списках нет ни одного адреса — в файрвол загружать нечего"
+		rm -f "$f"
+		return 1
+	fi
 	if nft -f "$f" >/dev/null 2>"$f.err"; then
 		rm -f "$f" "$f.err"
 		echo "$1 $(cat $src | wc -l | tr -d ' ')" > "$JOBS_DIR/adblock.ip.sig"
+		echo "$cnt" > "$JOBS_DIR/adblock.ip.cnt"
 		return 0
 	fi
 	echo "   ! nft не принял список: $(head -n 2 "$f.err" | tr '\n' ' ')"
@@ -47635,7 +47762,7 @@ _ab_ip_json() {
 	local live=false n=0 hits=0 h0
 	if nft list table inet "$AB_IP_NFT" >/dev/null 2>&1; then
 		live=true
-		n="$(awk '{ print $NF + 0 }' "$JOBS_DIR/adblock.ip.sig" 2>/dev/null)"
+		n="$(_ab_ip_cnt)"
 		hits="$(_ab_ip_hits)"
 		h0="$(cat "$JOBS_DIR/adblock.ip.hits0" 2>/dev/null)"
 		case "$h0" in
@@ -47697,7 +47824,7 @@ _ab_ip_apply() {
 		fi
 	done
 	if _ab_ip_sync force; then
-		n="$(awk '{ print $NF + 0 }' "$JOBS_DIR/adblock.ip.sig" 2>/dev/null)"
+		n="$(_ab_ip_cnt)"
 		echo "   ✓ В файрволе $(_ab_num "${n:-0}") опасных адресов и сетей — соединения с ними отбрасываются"
 	else
 		echo "!! Опасные IP в файрвол не загрузились — блокировка рекламы работает и без них"
@@ -55764,6 +55891,25 @@ function warnOnce(key, open) {
 	});
 }
 
+// Торрент-переключатели (Steer, Forkozz, Podkop) не дают 100% защиты от P2P-трафика.
+// Одноразовое полноэкранное предупреждение с галочкой — как у остальных warn-окон.
+function torrentWarn() {
+	return warnOnce('warn_torrent', function() {
+		return warnDialog({
+			title: 'Торренты — не полная защита',
+			lead: 'Переключатель помогает торрент-трафику идти нужным путём, но 100% гарантии не даёт: часть P2P-трафика всё равно может пройти мимо него.',
+			items: [
+				[ 'Обновления игр и Windows', 'загрузка игр из сети идёт теми же портами и протоколами, что и торренты — по признакам трафика их не отличить' ],
+				[ 'Списки из раздела «Сервисы»', 'в них есть адреса хостингов и CDN: OVH, DigitalOcean, Amazon CloudFront, Hetzner, Cloudflare, H.O.D.C.A. — трафик на них идёт по правилам этих списков, и торрент может уйти в туннель или мимо него' ],
+				[ 'Шифрованный обмен', 'ядро узнаёт торренты только по признакам (uTP, DHT, трекеры): часть обмена может остаться незамеченной' ]
+			],
+			tip: { title: 'Если нужна гарантия:', text: 'выключите торрент-клиент, пока он не нужен, и проверьте, не отмечены ли в «Сервисах» хостинги и CDN.' },
+			check: 'Понял: 100% защиты от торрент-трафика нет',
+			okText: 'Понятно'
+		});
+	});
+}
+
 var TS_CMD = 'netsh int tcp set global timestamps=enabled';
 function tsWarn(o) {
 	o = o || {};
@@ -56327,6 +56473,7 @@ return baseclass.extend({
 	busyToast: busyToast,
 	warnDialog: warnDialog,
 	warnOnce: warnOnce,
+	torrentWarn: torrentWarn,
 	warnSeen: warnSeen,
 	copyText: copyText,
 	uiFlagSet: uiFlagSet,
@@ -58848,7 +58995,7 @@ function wgrPane() {
 		if (!d.installed) {
 			mainCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Свой VPN-сервер на роутере: телефон или ноутбук подключается к домашней сети по вашему белому IP — без сторонних серверов и аккаунтов.'));
 			mainCard.appendChild(steps([
-				[ 'Панель поставит пакеты OpenWrt: ', E('b', {}, 'kmod-wireguard'), ', ', E('b', {}, 'wireguard-tools'), ' и ', E('b', {}, 'qrencode'), ' (для QR-кодов).' ],
+				[ 'Панель поставит пакеты OpenWrt: ', E('b', {}, 'kmod-wireguard'), ', ', E('b', {}, 'wireguard-tools'), ', ', E('b', {}, 'luci-proto-wireguard'), ' (протокол для LuCI) и ', E('b', {}, 'qrencode'), ' (для QR-кодов).' ],
 				[ 'Создастся интерфейс ', E('code', {}, 'zmwg'), ' с адресом в туннеле и портом UDP ', E('b', {}, '51820'), '.' ],
 				[ 'Интерфейс добавится в домашнюю зону firewall и откроется UDP-порт для входа из интернета.' ],
 				[ 'Для каждого устройства появятся ', E('b', {}, 'QR-код и файл .conf'), ' для приложения WireGuard.' ]
@@ -58894,12 +59041,14 @@ function wgrPane() {
 		if (!d.zone) fw.push('интерфейс не в домашней зоне firewall');
 		if (!d.rule_ok) fw.push('нет правила для входа UDP ' + d.port + ' с WAN');
 		if (fw.length) mainCard.appendChild(E('div', { 'class': 'zm-wgr-warn' }, [ 'Сеть настроена не полностью: ' + fw.join(', ') + '. Нажмите «Исправить настройки».' ]));
+		if (d.luci_proto === false) mainCard.appendChild(E('div', { 'class': 'zm-wgr-warn' }, [ 'В LuCI нет протокола WireGuard: у интерфейса ', E('code', {}, 'zmwg'), ' вместо настроек показывается «Unsupported protocol type» — не установлен пакет ', E('code', {}, 'luci-proto-wireguard'), '.' ]));
 
 		var b = [];
 		b.push(wbtn('cbi-button-action', 'Перезапустить', function() { act('restart', '', 'Интерфейс перезапущен'); }));
 		if (d.enabled === false) b.push(wbtn('cbi-button-positive', 'Запустить', function() { act('start', '', 'WireGuard запущен'); }));
 		else b.push(wbtn('', 'Остановить', function() { act('stop', '', 'WireGuard остановлен'); }));
 		if (!d.zone || !d.rule_ok) b.push(wbtn('cbi-button-action', 'Исправить настройки', function() { job('install', 'Исправляем сеть и firewall'); }));
+		if (d.luci_proto === false) b.push(wbtn('cbi-button-action', 'Установить luci-proto-wireguard', function() { job('install', 'Ставим luci-proto-wireguard — ход работы в окне вывода'); }));
 		b.push(wbtn('cbi-button-remove', 'Удалить', function() {
 			zm.ask('Удалить WireGuard?\n\nИнтерфейс, профили устройств и правило firewall будут убраны. Подключение по выданным конфигам перестанет работать.')
 				.then(function(ok) { if (ok) job('remove', 'Удаляем WireGuard'); });
@@ -59025,7 +59174,9 @@ function wgrPane() {
 		renderDev();
 		renderProf();
 		renderSet();
-		logCard.style.display = (busy || (data && data.job)) ? '' : 'none';
+		// вывод остаётся на экране и после окончания операции (как в остальных вкладках):
+		// пока в нём есть текст, карточку не прячем
+		logCard.style.display = (busy || (data && data.job) || String(logEl.textContent || '').replace(/\s+/g, ' ').trim() !== '') ? '' : 'none';
 	}
 
 	logCard.appendChild(E('h3', {}, 'Вывод'));
@@ -60561,10 +60712,15 @@ return view.extend({
 			var srsLimQ = data.quic === 'block'
 				? ' Правила из наборов (srs) — то же ограничение: режим к ним пока не применяется.'
 				: '';
+			var torGo = function(mode) {
+				if (!v21) { zm.toast('Нужно ядро steer 2.1', 'warning'); return; }
+				if (mode === 'allow') { act('torrent', 'allow', 'Торренты идут так же, как остальной трафик'); return; }
+				zm.torrentWarn().then(function(ok) { if (ok) act('torrent', mode, mode === 'direct' ? 'Торренты пойдут напрямую, мимо туннелей' : 'Торренты в туннели не пускаются'); });
+			};
 			setCard.appendChild(seg('Торренты', [
-				[ tor === 'allow', 'Как весь трафик', function() { if (v21) act('torrent', 'allow', 'Торренты идут так же, как остальной трафик'); } ],
-				[ tor === 'direct', 'Напрямую', function() { if (v21) act('torrent', 'direct', 'Торренты пойдут напрямую, мимо туннелей'); else zm.toast('Нужно ядро steer 2.1', 'warning'); } ],
-				[ tor === 'block', 'Не пускать', function() { if (v21) act('torrent', 'block', 'Торренты в туннели не пускаются'); else zm.toast('Нужно ядро steer 2.1', 'warning'); } ]
+				[ tor === 'allow', 'Как весь трафик', function() { torGo('allow'); } ],
+				[ tor === 'direct', 'Напрямую', function() { torGo('direct'); } ],
+				[ tor === 'block', 'Не пускать', function() { torGo('block'); } ]
 			]));
 			setCard.appendChild(E('p', { 'class': 'zm-hint' }, (tor === 'direct'
 				? 'Торрент-клиенты идут мимо туннелей, через провайдера — даже на устройстве «целиком через Steer» и если раздача попала в список сервиса. Остальной трафик — как настроено.'
@@ -64211,15 +64367,15 @@ LISTS.forEach(function(l) { LIST_BY_ID[l.id] = l; });
 
 var TCH_DOM = [
 	{ id: 'gambling_block', name: 'Казино и букмекеры', approx: '90 тыс. доменов', text: 'Онлайн-казино, букмекеры, слоты и тысячи их зеркал.' },
-	{ id: 'android_ads_block', name: 'Реклама в играх и приложениях Android', approx: '5 тыс. доменов', text: 'AdMob, Unity Ads, AppLovin, IronSource, Яндекс и MyTarget — ролики между уровнями и баннеры в бесплатных приложениях.' },
-	{ id: 'xiaomi_smarttv_ads', name: 'Реклама Xiaomi и Smart TV', approx: '60 доменов', text: 'Встроенная реклама MIUI и HyperOS на Xiaomi, Poco, Redmi и рекламные блоки в телевизорах Samsung и LG.' },
+	{ id: 'android_ads_block', name: 'Реклама в играх и приложениях Android', approx: '250 тыс. доменов', text: 'AdMob, Unity Ads, AppLovin, IronSource, Яндекс и MyTarget — ролики между уровнями и баннеры в бесплатных приложениях.' },
+	{ id: 'xiaomi_smarttv_ads', name: 'Реклама Xiaomi и Smart TV', approx: '1,1 тыс. доменов', text: 'Встроенная реклама MIUI и HyperOS на Xiaomi, Poco, Redmi и рекламные блоки в телевизорах Samsung и LG.' },
 	{ id: 'telemetry_mobile_block', name: 'Телеметрия смартфонов', approx: '1,6 тыс. доменов', text: 'Сбор данных iOS, Android, Huawei и Realme и SDK AppsFlyer, Adjust, Branch.' },
-	{ id: 'win_spy', name: 'Телеметрия Windows', approx: '330 доменов', text: 'Диагностика, отчёты об ошибках и рекламный идентификатор Windows 10 и 11. Изредка мешает Магазину Microsoft — тогда выключите.' }
+	{ id: 'win_spy', name: 'Телеметрия Windows', approx: '540 доменов', text: 'Диагностика, отчёты об ошибках и рекламный идентификатор Windows 10 и 11. Изредка мешает Магазину Microsoft — тогда выключите.' }
 ];
 var TCH_IP = [
-	{ id: 'et_spamhaus_block', name: 'Ботнеты и угнанные сети', approx: '2,3 тыс. сетей', text: 'Spamhaus DROP, Emerging Threats и серверы управления ботнетами Feodo. Без ложных срабатываний.' },
-	{ id: 'hagezi_tif_ip_block', name: 'IP вредоносных серверов', approx: '31 тыс. адресов', text: 'HaGeZi Threat Intelligence и FireHOL: серверы вирусов, управления ботнетами и фишинга.' },
-	{ id: 'botnet_attackers_ip_block', name: 'Атакующие узлы и сканеры', approx: '21 тыс. адресов', text: 'IPsum, CINS Army и Binary Defense: те, кто прямо сейчас сканирует порты и подбирает пароли.' }
+	{ id: 'et_spamhaus_block', name: 'Ботнеты и угнанные сети', approx: '23 тыс. сетей', text: 'Spamhaus DROP, Emerging Threats и серверы управления ботнетами Feodo. Без ложных срабатываний.' },
+	{ id: 'hagezi_tif_ip_block', name: 'IP вредоносных серверов', approx: '32 тыс. адресов', text: 'HaGeZi Threat Intelligence и FireHOL: серверы вирусов, управления ботнетами и фишинга.' },
+	{ id: 'botnet_attackers_ip_block', name: 'Атакующие узлы и сканеры', approx: '28 тыс. адресов', text: 'IPsum, CINS Army и Binary Defense: те, кто прямо сейчас сканирует порты и подбирает пароли.' }
 ];
 var TCH_ORDER = TCH_DOM.concat(TCH_IP).map(function(x) { return x.id; });
 function tchNorm(list) { var on = {}; (list || []).forEach(function(x) { on[x] = true; }); return TCH_ORDER.filter(function(x) { return on[x]; }); }
@@ -81253,7 +81409,7 @@ return view.extend({
 					vpn: 'Сервисы, которые идут через VPN, перейдут с QUIC на обычный HTTPS — через сервер так стабильнее. Остальное не меняется.',
 					all: 'QUIC выключен во всей сети — и через VPN, и напрямую: приложения сразу переходят на обычный HTTPS. Помогает, если какие-то сервисы через раз открываются мимо VPN.' }[qm], 0));
 			} else miscCard.appendChild(sw(draft.quic_off, 'Отключить QUIC для выбранных сервисов', 'Приложения перейдут на обычный HTTPS — через сервер так стабильнее.', function() { set('quic_off', !draft.quic_off); }));
-			miscCard.appendChild(sw(draft.excl_bt, 'Торренты — напрямую', 'Трафик BitTorrent пойдёт мимо VPN, даже если устройство выбрано в секции. Некоторые сервисы блокируют подписку, заметив торренты.', function() { set('excl_bt', !draft.excl_bt); }));
+			miscCard.appendChild(sw(draft.excl_bt, 'Торренты — напрямую', 'Трафик BitTorrent пойдёт мимо VPN, даже если устройство выбрано в секции. Некоторые сервисы блокируют подписку, заметив торренты.', function() { if (draft.excl_bt) { set('excl_bt', false); return; } zm.torrentWarn().then(function(ok) { if (ok) set('excl_bt', true); }); }));
 			if (draft.excl_bt) {
 				miscCard.appendChild(row('Порт торрент-клиента', inp('bt_ports', '51413', 160, 'необязательно')));
 				miscCard.appendChild(hint('Зашифрованные соединения и DHT по протоколу не распознать — укажите порт из настроек клиента (qBittorrent: «Соединение»), и они тоже пойдут мимо VPN.', 0));
@@ -84197,7 +84353,11 @@ function mainCard(st, draw) {
 	var QUIC_MODES = [ [ 0, 'Не отключать' ], [ 1, 'Отключить' ] ];
 	var DNS_MODES = [ [ 'quad9', 'DoH Quad9' ], [ 'provider', 'DNS провайдера' ], [ 'yandex', 'UDP Яндекс' ] ];
 	function paintSet() {
-		fillTiles(btBox, BT_MODES, S.bt, function(v) { S.bt = v; paintSet(); saveAll('BitTorrent: ' + tileText(BT_MODES, v).toLowerCase()); });
+		fillTiles(btBox, BT_MODES, S.bt, function(v) {
+			var go = function() { S.bt = v; paintSet(); saveAll('BitTorrent: ' + tileText(BT_MODES, v).toLowerCase()); };
+			if (v === 'off') { go(); return; }
+			zm.torrentWarn().then(function(ok) { if (ok) go(); });
+		});
 		fillTiles(v6Box, V6_MODES, S.v6, function(v) { S.v6 = v; paintSet(); saveAll('IPv6: ' + tileText(V6_MODES, v).toLowerCase()); });
 		fillTiles(quicBox, QUIC_MODES, S.quic, function(v) { S.quic = v; paintSet(); saveAll('QUIC: ' + tileText(QUIC_MODES, v).toLowerCase()); });
 		fillTiles(dnsBox, DNS_MODES, S.dns, function(v) { S.dns = v; paintSet(); saveAll('DNS: ' + tileText(DNS_MODES, v)); });
