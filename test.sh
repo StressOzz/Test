@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.183
+# Version: 5.140
 ZM_VERSION_EOF
 set -e
 
@@ -42888,6 +42888,30 @@ _st_sec_out() {
 	esac
 }
 
+# Имя выхода основной секции (для сверки с тем, что назвало ядро).
+_st_main_out() {
+	case "$(_st_exit)" in
+		vpn) echo "$STL_VPN_OUT" ;;
+		masque) echo "$STL_MASQUE_OUT" ;;
+		iface) echo zm_if ;;
+		warp) echo "$STL_WARP_OUT" ;;
+	esac
+}
+# Секция, чей выход совпадает с названным ядром. У секций MASQUE и WARP выход
+# общий с основной (zm_masque / zm_warp), поэтому по имени выхода секцию видно
+# только тогда, когда она одна и основная в этот выход не выходит.
+_st_sec_by_out() {
+	local s n=0 r=""
+	[ -n "$1" ] || return 0
+	for s in $(_st_secs); do
+		[ "$(_st_sec_out "$s")" = "$1" ] || continue
+		r="$s"; n=$((n + 1))
+	done
+	[ "$n" = 1 ] || return 0
+	[ "$(_st_main_out)" = "$1" ] && return 0
+	printf '%s' "$r"
+}
+
 _zm_tun_json() {
 	local i="$1" k d up=false alive=false age="" ep="" warp=false route=false p port
 	k="$(_zm_tun_kind "$i")" || k=""
@@ -43667,6 +43691,11 @@ do_steer_lanset() {
 
 # Секция из результата _st_where: id секции первого действующего («on») списка.
 _st_where_wsec() { printf '%s' "$1" | tr '}' '\n' | awk -F'"' '/"state":"on"/ { for (i = 1; i <= NF; i++) if ($i == "wsec") { print $(i + 2); exit } }'; }
+# Секция, если среди действующих («on») строк _st_where все строки из одной секции и она не основная.
+_st_where_wsec_uniq() {
+	printf '%s' "$1" | tr '}' '\n' | awk -F'"' '/"state":"on"/ { for (i = 1; i <= NF; i++) if ($i == "wsec") { print $(i + 2); break } }' \
+		| awk '!x[$0]++' | awk '{ n++; v = $0 } END { if (n == 1 && v != "") printf "%s", v }'
+}
 
 _st_where() {
 	local host="$1" ip="$2" man="$ST_RUN/where.$$" res="$ST_RUN/where.$$.r" on id name f3 f4 f5 f6 f7 f8 rest x f n=0 st path ent sep="" lab
@@ -43922,11 +43951,21 @@ steer_explain() {
 	case "$STL_X_OUT" in zm_vpn[2-9]|zm_if[2-9]|zmv[2-9]_*) xs="s$(printf '%s' "$STL_X_OUT" | tr -cd '0-9' | cut -c1)" ;; esac
 	[ -z "$xs" ] && case "$STL_X_SET" in s[2-9]_*) xs="${STL_X_SET%%_*}" ;; esac
 	_st_sec_ok "$xs" || xs=""
+	# Выход общий для основной секции и секций (zm_masque / zm_warp) — берём секцию по её выходу.
+	[ -n "$xs" ] || xs="$(_st_sec_by_out "$STL_X_OUT")"
+	_st_sec_ok "$xs" || xs=""
 	node="$(_st_sec_with "${xs:-main}" _st_x_node)"
 	fd="$(printf '%s\n' "$STL_X_TEXT" | sed -n 's/^[[:space:]]*поддельный адрес имени \([^ ]*\).*/\1/p' | head -n1)"
 	[ -z "$host" ] && [ -n "$fd" ] && host="$fd" && ip=""
 	[ -z "$ip" ] && [ "$STL_X_FAKE" != true ] && printf '%s' "$STL_X_ADDR" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' && ip="$STL_X_ADDR"
 	where="$(_st_where "$host" "$ip")"
+	# Секцию всё ещё не видно по выходу (общий выход или ядро его не назвало) — смотрим,
+	# из какой секции список, который сработал по правилам панели.
+	if [ -z "$xs" ] && [ -n "$STL_X_OUT" ]; then
+		wsec="$(_st_where_wsec_uniq "$where")"
+		_st_sec_ok "$wsec" || wsec=""
+		if [ -n "$wsec" ]; then xs="$wsec"; node="$(_st_sec_with "$wsec" _st_x_node)"; fi
+	fi
 	[ "$STL_X_VERDICT" = direct ] && [ "$STL_X_OUT" = "$ST_DIRECT_OUT" ] && case "$where" in *'"state":"x"'*) STL_X_VERDICT=exclude ;; esac
 	# Ядро не назвало выход (оборвалось по таймауту, не нашло набор, не ответило) — решаем по своим
 	# же правилам: действующий список -> текущий выход, исключение -> мимо, ни одного правила -> напрямую.
