@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.192
+# Version: 5.193
 ZM_VERSION_EOF
 set -e
 
@@ -7012,7 +7012,6 @@ ST_MQFIX_LOG="$ST_DIR/mqfix.log"
 ST_MQFIX_TAG="# zm-mqfix"
 ST_MQFIX_CMD="/opt/zapret-manager-luci/backend.sh steer_action mqfix_tick x >/dev/null 2>&1"
 ST_MQFIX_TRIES=3
-ST_MQFIX_ACT=600
 # Пауза между двумя проверками связи через MASQUE (секунд). Обе неудачны — пересоздаём ключи.
 ST_MQFIX_RECHECK="${ST_MQFIX_RECHECK:-15}"
 # Как часто cron будит сторожа. Раньше было раз в 10 минут — пропажу связи ждали долго.
@@ -7055,10 +7054,14 @@ _stl_ctl() {
 # `steer ctl --socket` отвечает конвертом: {"v":1,"cmd":"…","code":0,"stdout":"<ответ>"}.
 # Достаём сам ответ; отказ (error) — пусто и код 1.
 _stl_ctl_unwrap() {
-	case "$1" in *'"v":'*'"cmd":'*) ;; *) printf '%s' "$1"; return 0 ;; esac
-	case "$1" in *'"error":'*) return 1 ;; esac
+	case "$1" in '{"v":'*) ;; *) printf '%s' "$1"; return 0 ;; esac
+	if [ -n "$(printf '%s' "$1" | jsonfilter -e '@.error' 2>/dev/null)" ]; then return 1; fi
+	case "$(printf '%s' "$1" | jsonfilter -e '@.code' 2>/dev/null)" in
+		''|*[!0-9]*) printf '%s' "$1"; return 0 ;;   # не конверт — отдаём как есть
+	esac
 	printf '%s' "$1" | jsonfilter -e '@.stdout' 2>/dev/null
 }
+
 _stl_json_ok() {
 	# Ответ ctl --socket принимаем, только если в нём есть ожидаемые поля.
 	case "$1" in
@@ -36316,7 +36319,7 @@ _stl_check() {
 	local r c
 	if stl_running && [ -S "$STL_SOCK" ]; then
 		r="$(_stl_t 150 steer ctl --socket "$STL_SOCK" check 2>/dev/null < "$1")"
-		case "$r" in *'"error":'*) r="" ;; esac
+		if [ -n "$(printf '%s' "$r" | jsonfilter -e '@.error' 2>/dev/null)" ]; then r=""; fi
 		c="$(printf '%s' "$r" | jsonfilter -e '@.code' 2>/dev/null)"
 		if [ -z "$c" ]; then
 			r="$(_stl_t 150 steer ctl check 2>/dev/null < "$1")"
@@ -39122,29 +39125,31 @@ _st_mq_cron_get() {
 }
 
 _st_mq_cron_set() {
-	local mode="${1%%:*}" value="${1#*:}" spec keep="$1"
+	local mode="${1%%:*}" value="${1#*:}" spec keep="$1" h m
+	local errh='{"error":"введите интервал от 1 до 24 часов"}'
+	local errm='{"error":"введите интервал от 10 до 59 минут"}'
+	local errt='{"error":"введите время от 00:00 до 23:59"}'
 	case "$mode" in
 		off) spec="" ;;
 		every)
-			case "$value" in ''|*[!0-9]*|???*) echo '{"error":"введите интервал от 1 до 24 часов"}'; return 1 ;; esac
+			case "$value" in ''|*[!0-9]*|???*) echo "$errh"; return 1 ;; esac
 			value="${value#0}"
-			[ "${value:-0}" -ge 1 ] && [ "$value" -le 24 ] || { echo '{"error":"введите интервал от 1 до 24 часов"}'; return 1; }
+			[ "${value:-0}" -ge 1 ] && [ "$value" -le 24 ] || { echo "$errh"; return 1; }
 			if [ "$value" = 24 ]; then spec="0 0 * * *"; else spec="0 */$value * * *"; fi
 			keep="every:$value" ;;
 		everym)
-			case "$value" in ''|*[!0-9]*|???*) echo '{"error":"введите интервал от 10 до 59 минут"}'; return 1 ;; esac
-			[ "$value" -ge 10 ] && [ "$value" -le 59 ] || { echo '{"error":"введите интервал от 10 до 59 минут"}'; return 1; }
+			case "$value" in ''|*[!0-9]*|???*) echo "$errm"; return 1 ;; esac
+			[ "$value" -ge 10 ] && [ "$value" -le 59 ] || { echo "$errm"; return 1; }
 			spec="*/$value * * * *"
 			keep="everym:$value" ;;
 		daily)
-			local h m
 			h="${value%%:*}"; m=0
 			case "$value" in *:*) m="${value#*:}" ;; esac
-			case "$h" in ''|*[!0-9]*|???*) echo '{"error":"введите время от 00:00 до 23:59"}'; return 1 ;; esac
-			case "$m" in ''|*[!0-9]*|???*) echo '{"error":"введите время от 00:00 до 23:59"}'; return 1 ;; esac
+			case "$h" in ''|*[!0-9]*|???*) echo "$errt"; return 1 ;; esac
+			case "$m" in ''|*[!0-9]*|???*) echo "$errt"; return 1 ;; esac
 			case "$h" in 0?) h="${h#0}" ;; esac
 			case "$m" in 0?) m="${m#0}" ;; esac
-			[ "$h" -le 23 ] && [ "$m" -le 59 ] || { echo '{"error":"введите время от 00:00 до 23:59"}'; return 1; }
+			[ "$h" -le 23 ] && [ "$m" -le 59 ] || { echo "$errt"; return 1; }
 			spec="$m $h * * *"
 			if [ "$m" = 0 ]; then keep="daily:$h"; elif [ "$m" -lt 10 ]; then keep="daily:$h:0$m"; else keep="daily:$h:$m"; fi ;;
 		*) echo '{"error":"неизвестный режим"}'; return 1 ;;
@@ -39247,49 +39252,51 @@ _st_mqfix_set() {
 	printf '{"ok":true}\n'
 }
 
-_st_mqfix_tick() {   # cron: связь через MASQUE пропала — пересоздать ключи
-	local now since tries
-	_st_mqfix_on || return 0
-	_st_installed || return 0
-	[ -f "$ST_OFF" ] && return 0
-	[ -n "$(_st_blocker)" ] && return 0
+# Сторожу можно работать: включён, steer стоит, не выключен, MASQUE — выход, ничего не идёт.
+# Если MASQUE перестал быть выходом — старое «связи нет» больше не в счёт.
+_st_mqfix_ready() {
+	_st_mqfix_on || return 1
+	_st_installed || return 1
+	[ -f "$ST_OFF" ] && return 1
+	[ -n "$(_st_blocker)" ] && return 1
 	if ! _st_masque_on || ! _st_masque_in_spec || [ "$(_st_exit)" != masque ]; then
-		rm -f "$ST_MQFIX_STATE"     # MASQUE не выход — старое «связи нет» больше не в счёт
-		return 0
+		rm -f "$ST_MQFIX_STATE"
+		return 1
 	fi
-	_st_running && return 0
+	_st_running && return 1
+	return 0
+}
+
+_st_mqfix_tick() {   # cron: связь через MASQUE пропала — пересоздать ключи
+	local now since tries recheck="${ST_MQFIX_RECHECK:-15}"
+	_st_mqfix_ready || return 0
 	now="$(date +%s)"
 	mkdir -p "$ST_RUN"; echo "$now" > "$ST_RUN/mqfix.last"
 	if _st_mqfix_alive; then
 		[ -s "$ST_MQFIX_STATE" ] && { rm -f "$ST_MQFIX_STATE"; _st_mqfix_say "MASQUE снова работает"; }
 		return 0
 	fi
-	# Первая проверка не прошла. Ждём ST_MQFIX_RECHECK секунд и проверяем ещё раз: одна
-	# неудача бывает случайной (узел моргнул, пакет потерялся), две подряд — уже повод
-	# пересоздавать ключи. Раньше между проверками ждали 10 минут.
-	_st_mqfix_say "связи через MASQUE нет — проверяем ещё раз через ${ST_MQFIX_RECHECK:-15} с"
-	sleep "${ST_MQFIX_RECHECK:-15}"
-	_st_mqfix_on || return 0
-	_st_installed || return 0
-	[ -f "$ST_OFF" ] && return 0
-	if _st_mqfix_alive; then
-		_st_mqfix_say "связи через MASQUE нет — но через ${ST_MQFIX_RECHECK:-15} с связь вернулась, ключи не трогаем"
-		return 0
-	fi
-	since=""; tries=""
+	since=""; tries=0
 	[ -s "$ST_MQFIX_STATE" ] && { since="$(_st_mqfix_get 1)"; tries="$(_st_mqfix_get 2)"; }
-	[ -n "$since" ] || since="$now"
-	if [ "${tries:-0}" -ge "$ST_MQFIX_TRIES" ]; then
-		_st_mqfix_put "$since" "${tries:-0}" 0
+	case "$tries" in ''|*[!0-9]*) tries=0 ;; esac
+	[ "$tries" -ge "$ST_MQFIX_TRIES" ] && return 0     # попытки кончились — ждём «Попробовать снова»
+	# Одна неудача бывает случайной (узел моргнул, пакет потерялся): ждём recheck секунд
+	# и проверяем ещё раз. Две неудачи подряд — пересоздаём ключи сразу.
+	[ -n "$since" ] || _st_mqfix_say "связи через MASQUE нет — проверяем ещё раз через $recheck с"
+	sleep "$recheck"
+	_st_mqfix_ready || return 0
+	if _st_mqfix_alive; then
+		_st_mqfix_say "связи через MASQUE нет — но через $recheck с связь вернулась, ключи не трогаем"
 		return 0
 	fi
+	[ -n "$since" ] || since="$now"
 	if ! _st_wfix_net_ok; then
-		_st_mqfix_put "$since" "${tries:-0}" 0
+		_st_mqfix_put "$since" "$tries" 0
 		[ -f "$ST_RUN/mqfix.nonet" ] || { touch "$ST_RUN/mqfix.nonet"; _st_mqfix_say "нет интернета — пересоздание отложено"; }
 		return 0
 	fi
 	rm -f "$ST_RUN/mqfix.nonet"
-	_st_mqfix_put "$since" $(( ${tries:-0} + 1 )) "$now"
+	_st_mqfix_put "$since" $((tries + 1)) "$now"
 	job_start steer do_steer_mqfix "$since" >/dev/null
 }
 
@@ -63381,6 +63388,9 @@ return view.extend({
 			var rH = (rm === 'daily' && !isNaN(rn)) ? rn : 3, rM = (rm === 'daily' && !isNaN(rmn)) ? rmn : 0;
 			if (rH < 0 || rH > 23) rH = 3;
 			if (rM < 0 || rM > 59) rM = 0;
+			var rCurTxt = rm === 'every' && !isNaN(rn) ? 'Сейчас — каждые ' + rn + ' ч'
+				: rm === 'everym' && !isNaN(rn) ? 'Сейчас — каждые ' + rn + ' мин'
+				: rm === 'daily' ? 'Сейчас — раз в сутки' : 'Сейчас пересоздание по расписанию выключено';
 			function rDo(v) {
 				if (busy) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return; }
 				zm.steerAction('masque_recreate', v).then(function(res) {
@@ -63392,6 +63402,7 @@ return view.extend({
 			var rTime = E('input', { 'type': 'time', 'lang': 'ru', 'class': 'cbi-input-text zm-ab-time', 'value': rTwo(rH) + ':' + rTwo(rM), 'aria-label': 'Время пересоздания MASQUE' });
 			var rHint = E('p', { 'class': 'zm-hint zm-unit-hint' });
 			var rWord = E('span', { 'class': 'zm-label' }, 'Во сколько');
+			var rTile = null;
 			function rNow() {
 				var m = /^(\d{1,2}):(\d{1,2})/.exec(rTime.value || '');
 				if (!m) return '';
@@ -63401,8 +63412,11 @@ return view.extend({
 			}
 			function rSync() {
 				var t = rNow();
-				rHint.textContent = t ? 'Ключи пересоздаются раз в сутки — в ' + t + '.' : 'Введите время от 00:00 до 23:59.';
+				if (!t) rHint.textContent = 'Введите время от 00:00 до 23:59.';
+				else if (rm === 'daily') rHint.textContent = 'Ключи пересоздаются раз в сутки — в ' + t + '.';
+				else rHint.textContent = rCurTxt + '. После сохранения — раз в сутки, в ' + t + '.';
 				rHint.classList.toggle('zm-ab-warn', !t);
+				if (rTile) rTile.textContent = rm === 'daily' && t ? 'В ' + t : 'Свой интервал';
 			}
 			rTime.addEventListener('input', rSync);
 			function rSave() {
@@ -63411,11 +63425,10 @@ return view.extend({
 				rDo('daily:' + t);
 			}
 			rTime.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); rSave(); } });
-			rSync();
 			var rCustomRow = E('div', { 'style': rId === 'custom' ? '' : 'display:none' }, [
 				E('div', { 'class': 'zm-actions zm-unit-row' }, [
 					rWord, rTime,
-					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': rSave }, rId === 'custom' ? 'Сохранить время' : 'Включить')
+					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': rSave }, rm === 'daily' ? 'Сохранить время' : 'Включить')
 				]),
 				rHint
 			]);
@@ -63423,15 +63436,17 @@ return view.extend({
 				[ 'every6', 'Каждые 6 часов', 'every:6' ], [ 'every12', 'Каждые 12 часов', 'every:12' ], [ 'every24', 'Раз в сутки', 'every:24' ] ].map(function(t) {
 				return E('div', { 'class': 'zm-tile' + (rId === t[0] ? ' zm-active' : ''), 'click': function() { if (rId !== t[0]) rDo(t[2]); } }, t[1]);
 			}));
-			rGrid.appendChild(E('div', { 'class': 'zm-tile' + (rId === 'custom' ? ' zm-active' : ''), 'click': function() {
+			rTile = E('div', { 'class': 'zm-tile' + (rId === 'custom' ? ' zm-active' : ''), 'click': function() {
 				if (rId === 'custom') return;
 				rCustomRow.style.display = '';
 				rTime.focus();
-			} }, rId === 'custom' ? (rm === 'daily' && rNow() ? 'В ' + rNow() : 'Свой интервал') : 'Свой интервал'));
+			} }, 'Свой интервал');
+			rGrid.appendChild(rTile);
 			mqCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Пересоздание ключей по расписанию'));
 			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Ключи MASQUE пересоздаются сами — как кнопкой «Пересоздать MASQUE». Связь прервётся на пару секунд. Помогает, если Cloudflare перестал пускать.'));
 			mqCard.appendChild(rGrid);
 			mqCard.appendChild(rCustomRow);
+			rSync();
 			// Сторож MASQUE: проверяет связь и пересоздаёт ключи, если её нет (как кнопка «Пересоздать MASQUE»)
 			var fx = mq.fix || {}, fxOn = !!fx.on, fxMax = parseInt(fx.max, 10) || 3;
 			var fxTries = parseInt(fx.tries, 10) || 0, fxSince = parseInt(fx.since, 10) || 0;
