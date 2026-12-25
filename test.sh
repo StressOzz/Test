@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.186
+# Version: 5.190
 ZM_VERSION_EOF
 set -e
 
@@ -7048,6 +7048,13 @@ _stl_ctl() {
 	if [ -S "$STL_SOCK" ]; then _stl_t "$t" steer ctl --socket "$STL_SOCK" "$@"; return $?; fi
 	_stl_t "$t" steer "$@"
 }
+# `steer ctl --socket` отвечает конвертом: {"v":1,"cmd":"…","code":0,"stdout":"<ответ>"}.
+# Достаём сам ответ; отказ (error) — пусто и код 1.
+_stl_ctl_unwrap() {
+	case "$1" in *'"v":'*'"cmd":'*) ;; *) printf '%s' "$1"; return 0 ;; esac
+	case "$1" in *'"error":'*) return 1 ;; esac
+	printf '%s' "$1" | jsonfilter -e '@.stdout' 2>/dev/null
+}
 _stl_json_ok() {
 	# Ответ ctl --socket принимаем, только если в нём есть ожидаемые поля.
 	case "$1" in
@@ -7059,6 +7066,7 @@ _stl_json_ok() {
 _stl_ctl_json() {
 	local t="$1" o; shift
 	o="$(_stl_ctl "$t" "$@" 2>/dev/null)"
+	o="$(_stl_ctl_unwrap "$o")"
 	case "$o" in '{'*) _stl_json_ok "$1" "$o" && { printf '%s' "$o"; return 0; } ;; esac
 	o="$(_stl_t "$t" steer "$@" 2>/dev/null)"
 	case "$o" in '{'*) printf '%s' "$o"; return 0 ;; esac
@@ -7069,6 +7077,7 @@ _stl_steer_explain() {
 	local t="$1" o; shift
 	if [ -S "$STL_SOCK" ] && [ "$#" -eq 1 ]; then
 		o="$(_stl_t "$t" steer ctl --socket "$STL_SOCK" explain "$1" 2>&1)"
+		o="$(_stl_ctl_unwrap "$o")"
 		case "$o" in *' -> '*) printf '%s\n' "$o"; return 0 ;; esac
 	fi
 	_stl_t "$t" steer explain "$@"
@@ -7099,6 +7108,7 @@ stl_version() {
 	local o v=""
 	if [ -S "$STL_SOCK" ]; then
 		o="$(_stl_t 10 steer ctl --socket "$STL_SOCK" version 2>/dev/null)"
+		o="$(_stl_ctl_unwrap "$o")"
 		case "$o" in '{'*) v="$(printf '%s' "$o" | jsonfilter -e '@.core' 2>/dev/null)" ;; esac
 		[ -n "$v" ] || v="$(printf '%s\n' "$o" | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }')"
 		[ -n "$v" ] && { printf '%s\n' "$v"; return 0; }
@@ -7328,6 +7338,45 @@ stl_diag() {
 	local d
 	d="$(_stl_ctl_json 30 diag | tr '\n' ' ')"
 	case "$d" in '{'*'}'*) printf '%s' "$d" ;; *) echo null ;; esac
+}
+
+# Строки вывода ядра (steer outputs) — в JSON-массив.
+_st_outs_json() {
+	[ -n "$1" ] || return 0
+	printf '%s\n' "$1" | awk 'NF { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "%s\"%s\"", (k++ ? "," : ""), $0 }'
+}
+# Имена выходов, которые наша спека объявляет: ключи объекта "outputs".
+_st_spec_outs_json() {
+	local f="${1:-$STL_SPEC}"
+	[ -s "$f" ] || return 0
+	awk '
+	{ buf = buf $0 }
+	END {
+		p = index(buf, "\"outputs\":{")
+		if (p == 0) exit
+		i = p + 11; n = length(buf); d = 1
+		while (i <= n && d > 0) {
+			c = substr(buf, i, 1)
+			if (c == "\"") {
+				s = ""; i++
+				while (i <= n) {
+					c = substr(buf, i, 1)
+					if (c == "\\") { s = s substr(buf, i, 2); i += 2; continue }
+					if (c == "\"") break
+					s = s c; i++
+				}
+				i++
+				j = i
+				while (j <= n && (substr(buf, j, 1) == " " || substr(buf, j, 1) == "\t" || substr(buf, j, 1) == "\n")) j++
+				if (d == 1 && substr(buf, j, 1) == ":") { k[++nk] = s }
+				continue
+			}
+			if (c == "{") d++
+			else if (c == "}") d--
+			i++
+		}
+		for (t = 1; t <= nk; t++) { printf "%s\"%s\"", (t > 1 ? "," : ""), k[t] }
+	}' "$f"
 }
 _stl_diag_tsv() {
 	local n i=0
@@ -9563,6 +9612,22 @@ steer_action() {
 			printf '%s\n' "$w" > "$ST_RUN/dnslog.$$"
 			_st_dnslog_fix "$ST_RUN/dnslog.$$" 2>/dev/null | grep . || printf '%s\n' "$w"
 			rm -f "$ST_RUN/dnslog.$$" ;;
+		outs)
+			stl_present && stl_running || { echo '{"error":"Steer не запущен"}'; return 1; }
+			w="$(_stl_t 10 steer outputs 2>/dev/null | tr -d '\r' | grep .)"
+			[ -n "$w" ] || { echo '{"error":"ядро Steer не отдало список выходов — нужна версия 2.1 или новее"}'; return 1; }
+			printf '{"outputs":[%s],"spec":[%s],"devices":[%s]}\n' \
+				"$(_st_outs_json "$w")" "$(_st_spec_outs_json)" \
+				"$(_st_outs_json "$(_stl_t 10 steer outputs --devices 2>/dev/null | tr -d '\r' | grep .)")" ;;
+		stllog)
+			stl_present && stl_running || { echo '{"error":"Steer не запущен"}'; return 1; }
+			case "$mode" in
+				''|get) ;;
+				*[!a-z:,]*) echo '{"error":"уровень журнала — error, warn, info или debug"}'; return 1 ;;
+				*) _stl_t 10 steer log-level "$mode" --save >/dev/null 2>&1 || _stl_t 10 steer log-level "$mode" >/dev/null 2>&1 ;;
+			esac
+			w="$(_stl_t 10 steer log-level 2>/dev/null | head -n 1)"
+			printf '{"level":"%s"}\n' "$(esc "$w")" ;;
 		mqfix_reset)
 			rm -f "$ST_MQFIX_STATE"; printf '{"ok":true}\n' ;;
 		wfix_reset)
@@ -36247,6 +36312,7 @@ _stl_check() {
 	local r c
 	if stl_running && [ -S "$STL_SOCK" ]; then
 		r="$(_stl_t 150 steer ctl --socket "$STL_SOCK" check 2>/dev/null < "$1")"
+		case "$r" in *'"error":'*) r="" ;; esac
 		c="$(printf '%s' "$r" | jsonfilter -e '@.code' 2>/dev/null)"
 		if [ -z "$c" ]; then
 			r="$(_stl_t 150 steer ctl check 2>/dev/null < "$1")"
@@ -36254,7 +36320,9 @@ _stl_check() {
 		fi
 		case "$c" in
 			0) return 0 ;;
-			[1-9]*) printf '%s' "$r" | jsonfilter -e '@.stderr' 2>/dev/null; return 1 ;;
+			[1-9]*) c="$(printf '%s' "$r" | jsonfilter -e '@.stderr' 2>/dev/null)"
+				[ -n "$c" ] || c="$(printf '%s' "$r" | jsonfilter -e '@.stdout' 2>/dev/null)"
+				printf '%s' "$c"; return 1 ;;
 		esac
 	fi
 	_stl_t 150 steer apply --dry-run --spec "$1" 2>&1 >/dev/null
@@ -44037,7 +44105,11 @@ steer_explain() {
 	fi
 	local xs="" xsrc=""
 	# 1. Ядро назвало набор, по которому повело трафик: у секций он с id вида «s2_geoblock» — секция в имени.
-	[ -n "$STL_X_SET" ] && case "$STL_X_SET" in s[2-9]_*) xs="${STL_X_SET%%_*}"; xsrc=set ;; esac
+	#    Ядро 2.8.2 зовёт наборы по выходу: «zm_vpn2_dom_c0r», «zmv2_vless_dom_c0» — секция тоже в имени.
+	[ -n "$STL_X_SET" ] && case "$STL_X_SET" in
+		s[2-9]_*) xs="${STL_X_SET%%_*}"; xsrc=set ;;
+		zm_vpn[2-9]*|zm_if[2-9]*|zmv[2-9]_*) xs="s$(printf '%s' "$STL_X_SET" | tr -cd '0-9' | cut -c1)"; xsrc=set ;;
+	esac
 	_st_sec_ok "$xs" || { xs=""; xsrc=""; }
 	# 2. Выход, который бывает только у секции (zm_vpn2, zm_if2, zmv2_*).
 	[ -n "$xs" ] || case "$STL_X_OUT" in zm_vpn[2-9]|zm_if[2-9]|zmv[2-9]_*) xs="s$(printf '%s' "$STL_X_OUT" | tr -cd '0-9' | cut -c1)"; xsrc=out ;; esac
@@ -59544,7 +59616,7 @@ return view.extend({
 		data = data || {};
 		var wrap = E('div', { 'class': 'zm-wrap' });
 		var hostsWarn = zm.hostsWarn('Steer');
-		var busy = false, lastAction = '', pick = null, autoBusy = false, diagRes = null, diagBusy = false, chkRes = null, chkBusy = false, chkOpen = {}, viewKind = null, viewRes = null, viewBusy = false;
+		var busy = false, lastAction = '', pick = null, autoBusy = false, diagRes = null, diagBusy = false, chkRes = null, chkBusy = false, chkOpen = {}, viewKind = null, viewRes = null, viewBusy = false, logLevel = null, logBusy = false;
 		var warpPick = null, ownTa = null, ownOpen = false, ownLoaded = false;
 		var extPick = null, awgData = null, awgAt = 0, awgBusy = false;
 		function awgLoad(force) {
@@ -61355,12 +61427,15 @@ return view.extend({
 			if (!data.installed || data.blocker) return;
 			checkCard.appendChild(E('h3', {}, 'Проверка'));
 			checkCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Одна кнопка проверяет всё сразу: ядро и службу, подключение, правила и DNS.'));
+			loadLogLevel();
 			var busyAll = diagBusy || chkBusy;
 			checkCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 				E('button', { 'class': 'cbi-button cbi-button-action zm-chk-run', 'disabled': busyAll || busy ? '' : null, 'click': function() { runDiag(false); } },
 					busyAll ? 'Проверяем…' : 'Проверить всё'),
 				E('button', { 'class': 'cbi-button' + (viewKind === 'conns' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('conns'); } }, 'Соединения'),
 				E('button', { 'class': 'cbi-button' + (viewKind === 'dnslog' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('dnslog'); } }, 'Недавние сайты'),
+				E('button', { 'class': 'cbi-button' + (viewKind === 'outs' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('outs'); } }, 'Выходы ядра'),
+				E('button', { 'class': 'cbi-button' + (logLevel === 'debug' ? ' cbi-button-action' : ''), 'disabled': busy ? '' : null, 'click': function() { setLogLevel(logLevel === 'debug' ? 'info' : 'debug'); } }, logLevel === 'debug' ? 'Журнал: подробный' : 'Журнал: обычный'),
 				viewKind ? E('button', { 'class': 'cbi-button', 'click': function() { viewKind = null; viewRes = null; renderCheck(); } }, 'Скрыть') : ''
 			]));
 			if (busyAll) {
@@ -61406,13 +61481,25 @@ return view.extend({
 				checkCard.appendChild(sec);
 			});
 			if (!viewKind) return;
-			checkCard.appendChild(E('p', { 'class': 'zm-hint' }, viewKind === 'conns'
+			checkCard.appendChild(E('p', { 'class': 'zm-hint' }, viewKind === 'outs'
+				? 'Выходы, которые ядро Steer применило (steer outputs). Зелёные — есть и у нас в спеке, красные — спека их просит, а ядро не видит.'
+				: viewKind === 'conns'
 				? 'Что прямо сейчас идёт через туннель: устройство, адрес назначения и выход. Список берётся из памяти роутера в момент нажатия, никуда не сохраняется и не отправляется.'
 				: 'Какие сайты недавно запрашивались и попали ли они в туннель. Журнал живёт только в памяти Steer, на диск не пишется, никуда не отправляется и обнуляется при перезапуске; кто именно спрашивал, в нём нет.'));
 			if (viewBusy || !viewRes) { checkCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Загружаем…')); return; }
 			if (viewRes.error) { checkCard.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, viewRes.error)); return; }
 			var lines = [], total = 0, LIMIT = 200;
-			if (viewKind === 'conns') {
+			if (viewKind === 'outs') {
+				var so = viewRes.outputs || [], sp = viewRes.spec || [], sd = viewRes.devices || [];
+				total = so.length;
+				so.slice(0, LIMIT).forEach(function(nm) {
+					var notours = sp.length && sp.indexOf(nm) < 0;
+					lines.push([ badge(notours ? 'zm-warn' : 'zm-ok', outName(nm) || nm), String(nm) + (notours ? ' · в нашей спеке его нет' : '') ]);
+				});
+				sp.forEach(function(nm) { if (so.indexOf(nm) < 0) lines.push([ badge('zm-bad', 'нет в ядре'), String(nm) ]); });
+				if (!total) checkCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Ядро не перечислило ни одного выхода — проверьте, что спека применена.'));
+				else checkCard.appendChild(row('Выходов в ядре', E('span', {}, String(total) + (sp.length ? ' · в спеке ' + sp.length : '') + (sd.length ? ' · устройств ' + sd.length : ''))));
+			} else if (viewKind === 'conns') {
 				var agg = {}, keys = [];
 				(viewRes.conns || []).forEach(function(c) {
 					var k = [ c.src, c.dst, c.dport || '', c.proto, c.out || '' ].join('|');
@@ -61448,6 +61535,25 @@ return view.extend({
 			}
 		}
 
+		function loadLogLevel() {
+			if (logBusy || logLevel !== null) return;
+			logBusy = true;
+			zm.steerAction('stllog', 'get').then(function(r) {
+				logBusy = false;
+				if (r && r.level != null && String(r.level) !== '') { logLevel = String(r.level).replace(/^\s+/, '').split(/[:\s]/)[0].toLowerCase(); renderCheck(); }
+			}).catch(function() { logBusy = false; });
+		}
+		function setLogLevel(v) {
+			if (busy) return;
+			busy = true;
+			zm.steerAction('stllog', v).then(function(res) {
+				busy = false;
+				if (res && res.error) { zm.toast(res.error, 'warning'); renderCheck(); return; }
+				logLevel = (res && res.level) ? String(res.level).replace(/^\s+/, '').split(/[:\s]/)[0].toLowerCase() : v;
+				zm.toast(logLevel === 'debug' ? 'Журнал Steer подробный — смотрите logread -e steer' : 'Журнал Steer обычный', 'info');
+				renderCheck();
+			}).catch(function() { busy = false; zm.toast('Роутер не ответил', 'error'); renderCheck(); });
+		}
 		function loadView(kind) {
 			if (viewBusy) return;
 			viewKind = kind; viewRes = null; viewBusy = true;
