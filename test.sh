@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.193
+# Version: 5.197
 ZM_VERSION_EOF
 set -e
 
@@ -7031,6 +7031,32 @@ _st_dnsmode() { [ "$(cat /etc/zm-steer/dns.mode 2>/dev/null)" = router ] && echo
 _st_realip() { [ "$(cat /etc/zm-steer/realip.mode 2>/dev/null)" = off ] && echo off || echo on; }
 _st_torrent() { case "$(cat /etc/zm-steer/torrent.mode 2>/dev/null)" in direct) echo direct ;; block) echo block ;; *) echo allow ;; esac; }
 _st_quic() { [ "$(cat /etc/zm-steer/quic.mode 2>/dev/null)" = block ] && echo block || echo allow; }
+# Уровень журнала ядра steer: error (тихий, по умолчанию), info (обычный), debug (подробный).
+_st_loglvl() { case "$(cat "$ST_DIR/log.mode" 2>/dev/null)" in info) echo info ;; debug) echo debug ;; *) echo error ;; esac; }
+_st_loglvl_core() { _stl_t 10 steer log-level 2>/dev/null | head -n 1 | tr 'A-Z' 'a-z' | sed -n 's/.*\(error\|warn\|info\|debug\).*/\1/p'; }
+_st_loglvl_use() {
+	local lv="$1"
+	stl_present && stl_running || return 0
+	[ "$(_st_loglvl_core)" = "$lv" ] && return 0
+	_stl_t 10 steer log-level "$lv" --save >/dev/null 2>&1 || _stl_t 10 steer log-level "$lv" >/dev/null 2>&1
+	return 0
+}
+_st_loglvl_set() {
+	local lv
+	case "$1" in error|info|debug) lv="$1" ;; *) lv=error ;; esac
+	mkdir -p "$ST_DIR" 2>/dev/null
+	printf '%s\n' "$lv" > "$ST_DIR/log.mode" 2>/dev/null
+	_st_loglvl_use "$lv"
+	return 0
+}
+_st_loglvl_sync() {
+	# Файла выбора нет — ставим самый тихий режим (только ошибки).
+	local lv
+	lv="$(_st_loglvl)"
+	[ -f "$ST_DIR/log.mode" ] || { mkdir -p "$ST_DIR" 2>/dev/null; printf '%s\n' "$lv" > "$ST_DIR/log.mode" 2>/dev/null; }
+	_st_loglvl_use "$lv"
+	return 0
+}
 _stl_tq() {
 	[ -n "$ZM_STL_NOTQ" ] && return 0
 	[ -n "$1" ] && return 0
@@ -7428,6 +7454,7 @@ BEGIN {
 	FS = "\t"; OFS = U
 	while ((getline l < M) > 0) { split(l, a, "\t"); LB[a[1]] = a[2]; ST[a[1]] = a[3]; IF[a[1]] = a[4] }
 	close(M)
+	if (Z != "") { while ((getline l < Z) > 0) { gsub(/^[ \t]+|[ \t]+$/, "", l); if (l != "") ZD[l] = 1 } close(Z) }
 	T = "(zm_vpn[2-9]?|zmv[2-9]?_[A-Za-z0-9]+|zm_warp[0-9]*|zmwarp[0-9]*)"
 }
 {
@@ -7444,6 +7471,11 @@ BEGIN {
 		else if (o == "zm_direct") lab = "Мимо Steer"
 		else if (o ~ /^zm_fo[0-9]+$/) lab = "Запасной путь секций"
 		if (lab != "") {
+			if (rest ~ ("^" T " вне зоны фаервола$")) {
+				d = rest; sub(/ вне зоны фаервола$/, "", d)
+				if (d in ZD) next     # на самом деле в зоне — ядро смотрит только network-списки, это не ошибка
+				if (s != "" && ST[s] != "" && ST[s] != "work") next   # секция не работает — на работу это не влияет
+			}
 			sub("^устройство " T " в зоне, NAT есть$", "туннель подключён, NAT есть", rest)
 			sub("^устройство " T " в зоне$", "туннель подключён", rest)
 			sub("^устройства " T " нет$", "туннель не поднят", rest)
@@ -9627,14 +9659,12 @@ steer_action() {
 				"$(_st_outs_json "$w")" "$(_st_spec_outs_json)" \
 				"$(_st_outs_json "$(_stl_t 10 steer outputs --devices 2>/dev/null | tr -d '\r' | grep .)")" ;;
 		stllog)
-			stl_present && stl_running || { echo '{"error":"Steer не запущен"}'; return 1; }
 			case "$mode" in
-				''|get) ;;
-				*[!a-z:,]*) echo '{"error":"уровень журнала — error, warn, info или debug"}'; return 1 ;;
-				*) _stl_t 10 steer log-level "$mode" --save >/dev/null 2>&1 || _stl_t 10 steer log-level "$mode" >/dev/null 2>&1 ;;
+				''|get) _st_loglvl_sync ;;
+				error|info|debug) _st_loglvl_set "$mode" ;;
+				*) echo '{"error":"уровень журнала — error, info или debug"}'; return 1 ;;
 			esac
-			w="$(_stl_t 10 steer log-level 2>/dev/null | head -n 1)"
-			printf '{"level":"%s"}\n' "$(esc "$w")" ;;
+			printf '{"level":"%s"}\n' "$(_st_loglvl)" ;;
 		mqfix_reset)
 			rm -f "$ST_MQFIX_STATE"; printf '{"ok":true}\n' ;;
 		wfix_reset)
@@ -22500,8 +22530,39 @@ _wgr_lan_cidr() {
 _wgr_up() { ifstatus "$WGR_IF" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null | grep -qx true && echo 1; }
 _wgr_ifup() { ifup "$WGR_IF" >/dev/null 2>&1 || ubus call "network.interface.$WGR_IF" up >/dev/null 2>&1; }
 _wgr_ifdown() { ifdown "$WGR_IF" >/dev/null 2>&1 || ubus call "network.interface.$WGR_IF" down >/dev/null 2>&1; }
-# применить изменённый конфиг: netifd подхватывает новых пиров и порт только после перезапуска интерфейса
-_wgr_ifreload() { _wgr_ifdown; sleep 1; _wgr_ifup; }
+# netifd читает протоколы из /lib/netifd/proto только при запуске: пакет wireguard-tools,
+# поставленный только что, без перезапуска сети в списке протоколов не появится —
+# LuCI пишет «Unsupported protocol type», а ifup не находит интерфейс
+_wgr_proto_ok() { ubus call network get_proto_handlers 2>/dev/null | grep -q '"wireguard"'; }
+# полный перезапуск сети: netifd заново читает протоколы и /etc/config/network,
+# поэтому подхватывает и новый интерфейс zmwg, и протокол wireguard
+_wgr_net_restart() {
+	_rb_say "Перезапускаем сеть — страница может ненадолго пропасть"
+	_zm_run 90 /etc/init.d/network restart >/dev/null 2>&1
+	_zm_sleep 8
+	_rb_rpcd_ensure
+	return 0
+}
+_wgr_up_wait() { local w=0 n="${1:-20}"; while [ "$w" -lt "$n" ]; do [ -n "$(_wgr_up)" ] && return 0; sleep 1; w=$((w + 1)); done; return 1; }
+# применить изменённый конфиг: netifd перечитывает /etc/config/network (ubus reload),
+# поэтому новые пиры и порт подхватываются без перезапуска всей сети
+_wgr_ifreload() {
+	ubus call network reload >/dev/null 2>&1
+	_wgr_up_wait 6 && return 0
+	_wgr_ifdown; sleep 1; _wgr_ifup
+	_wgr_up_wait 10
+	return 0
+}
+# поднять интерфейс после того, как uci уже изменён: если netifd не знает протокол
+# wireguard — перезапускаем сеть целиком, иначе хватает reload
+_wgr_apply_up() {
+	if ! _wgr_proto_ok; then _wgr_net_restart; _wgr_up_wait 25; return 0; fi
+	_wgr_ifreload
+	[ -n "$(_wgr_up)" ] && return 0
+	_wgr_net_restart
+	_wgr_up_wait 25
+	return 0
+}
 _wgr_default_subnet() {
 	local lan wan i
 	lan="$(_wgr_lan_cidr 2>/dev/null)"
@@ -22895,8 +22956,15 @@ do_wgr_install() {
 	echo "==> Интерфейс $WGR_IF: адрес $subnet, порт UDP $port"
 	if _wgr_fw_apply; then _wgr_fw_reload; fi
 	echo "==> Интерфейс в домашней зоне firewall, UDP $port открыт с WAN"
-	_wgr_enabled && _wgr_ifreload
-	sleep 2
+	# Интерфейс только что создан в uci, а пакеты WireGuard могли быть поставлены только что:
+	# netifd узнаёт новый интерфейс и протокол wireguard только при запуске.
+	# Поэтому перезапускаем сеть целиком — reload и ifup тут не подходят.
+	if _wgr_enabled; then
+		_wgr_net_restart
+		_wgr_up_wait 25
+	else
+		_wgr_ifreload
+	fi
 	if [ -n "$(_wgr_up)" ]; then
 		echo "==> Готово: WireGuard работает"
 	else
@@ -22917,6 +22985,8 @@ do_wgr_remove() {
 	uci commit network 2>/dev/null
 	uci commit firewall 2>/dev/null
 	_wgr_fw_reload
+	# интерфейс удалён из uci — чтобы netifd его отпустил, перезапускаем сеть
+	_wgr_net_restart
 	rm -rf "$WGR_DIR"
 	others="$(uci -q show network 2>/dev/null | grep -c "\.proto='wireguard'")"
 	if [ "${others:-0}" = 0 ]; then
@@ -22943,7 +23013,7 @@ wgr_action() {
 	case "$a" in
 		start)
 			[ "$(uci -q get "network.$WGR_IF.auto")" = 0 ] && { uci -q delete "network.$WGR_IF.auto"; uci commit network 2>/dev/null; }
-			_wgr_ifreload; sleep 2
+			_wgr_apply_up
 			[ -n "$(_wgr_up)" ] || { echo '{"error":"интерфейс не поднялся — смотрите журнал роутера: logread | grep zmwg"}'; return 1; }
 			printf '{"ok":true}\n' ;;
 		stop)
@@ -22952,7 +23022,7 @@ wgr_action() {
 			printf '{"ok":true}\n' ;;
 		restart)
 			[ "$(uci -q get "network.$WGR_IF.auto")" = 0 ] && { uci -q delete "network.$WGR_IF.auto"; uci commit network 2>/dev/null; }
-			_wgr_ifreload; sleep 2
+			_wgr_apply_up
 			[ -n "$(_wgr_up)" ] || { echo '{"error":"интерфейс не поднялся — смотрите журнал роутера: logread | grep zmwg"}'; return 1; }
 			printf '{"ok":true}\n' ;;
 		set) _wgr_set "$m" ;;
@@ -35413,20 +35483,30 @@ _st_dnsopt_save() {
 # "quic":"block" в правилах с srs, поэтому UDP/443 на tun-интерфейсы
 # режем в nft напрямую — клиенты сразу идут по TCP/HTTPS.
 _st_quic_nft_sync() {
-	local f="/usr/share/nftables.d/chain-pre/forward/40-zm-steer-quic.nft" d t new old
+	local base="${ST_NFT_D:-/usr/share/nftables.d}" f t d new old
+	f="$base/chain-pre/forward/40-zm-steer-quic.nft"
 	command -v nft >/dev/null 2>&1 || return 0
-	[ -d /usr/share/nftables.d ] || return 0
+	[ -d "$base" ] || return 0
 	if [ "$(_st_quic)" = block ] && _st_installed && [ ! -f "$ST_OFF" ] \
 		&& { _st_work || _st_owns "steer-spec"; }; then
-		t="$f.$$.zm"; : > "$t"; new=""
+		# Временный файл — в свой каталог: писать рядом с целью нельзя, каталога chain-pre/forward
+		# может не быть (ядро пакета без подкаталогов), и тогда `: > файл` роняет весь скрипт.
+		mkdir -p "$ST_RUN" 2>/dev/null
+		t="$ST_RUN/quic.$$.nft"
+		( : > "$t" ) 2>/dev/null || return 0
 		for d in $(_st_out_tun_devs 2>/dev/null); do
 			printf 'oifname "%s" udp dport 443 counter reject comment "zm-steer-quic"\n' "$d" >> "$t"
 			new=1
 		done
 		if [ -z "$new" ]; then rm -f "$t" "$f"; return 0; fi
-		mkdir -p /usr/share/nftables.d/chain-pre/forward
+		mkdir -p "${f%/*}" 2>/dev/null
 		old="$(cat "$f" 2>/dev/null)"
-		cat "$t" > "$f"; rm -f "$t"; chmod 644 "$f"
+		if ! cp "$t" "$f.$$.zm" 2>/dev/null || ! mv -f "$f.$$.zm" "$f" 2>/dev/null; then
+			rm -f "$t" "$f.$$.zm"
+			_rb_warn "Не удалось записать правило QUIC в $base/chain-pre/forward — пропускаем блокировку QUIC"
+			return 0
+		fi
+		rm -f "$t"; chmod 644 "$f" 2>/dev/null
 		[ "$old" = "$(cat "$f")" ] || _zm_fw_reload >/dev/null 2>&1
 	else
 		[ -f "$f" ] && { rm -f "$f"; _zm_fw_reload >/dev/null 2>&1; }
@@ -36480,12 +36560,35 @@ _st_diag_map() {
 	done
 }
 
+# Имена интерфейсов и устройств, которые сейчас в зонах firewall: списки device и network в uci
+# плюс имена из живых правил fw4. Нужно, чтобы не показывать ложное «вне зоны фаервола» от ядра:
+# оно смотрит только network-списки зон, а VPN-туннели лежат в зоне zmvpn списком device.
+_st_fw_zone_devs() {
+	local z v out=""
+	if [ -n "${ZM_FW_ZDEV+x}" ]; then printf '%s\n' "$ZM_FW_ZDEV"; return 0; fi
+	for z in $(uci -q -X show firewall 2>/dev/null | sed -n "s/^firewall\.\([^.=]*\)=zone\$/\1/p"); do
+		for v in $(uci -q get "firewall.$z.device") $(uci -q get "firewall.$z.network"); do
+			case "$v" in ''|*[!A-Za-z0-9_.-]*) continue ;; esac
+			out="$out$v
+"
+		done
+	done
+	if command -v nft >/dev/null 2>&1; then
+		out="$out$(nft list chain inet fw4 input 2>/dev/null | grep -o '"[A-Za-z0-9_.-]*"' | tr -d '"')
+"
+	fi
+	ZM_FW_ZDEV="$out"
+	printf '%s\n' "$ZM_FW_ZDEV"
+	return 0
+}
+
 _st_diag_human() {
-	local m="$ST_RUN/diag.map.$$"
+	local m="$ST_RUN/diag.map.$$" zf="$ST_RUN/diag.zones.$$"
 	mkdir -p "$ST_RUN"
 	_st_diag_map > "$m" 2>/dev/null
-	awk -v M="$m" -v U="$(printf '\037')" "$ZM_ST_DIAG_AWK"
-	rm -f "$m"
+	_st_fw_zone_devs > "$zf" 2>/dev/null
+	awk -v M="$m" -v Z="$zf" -v U="$(printf '\037')" "$ZM_ST_DIAG_AWK"
+	rm -f "$m" "$zf"
 }
 
 _st_outs_text() {
@@ -39447,6 +39550,7 @@ _st_cat_fresh() {
 _st_apply0() {
 	local sel
 	_st_tun_hook
+	_st_loglvl_sync
 	rm -f "$ST_RUN"/dl.*
 	if [ ! -f "$ST_CAT_OFF" ] && _st_cat_fresh; then
 		_rb_say "Каталог списков $(sed -n 's/^version=//p' "$ST_CAT_META" 2>/dev/null) свежий (наборов $(sed -n 's/^sets=//p' "$ST_CAT_META" 2>/dev/null)) — не перекачиваем"
@@ -59722,6 +59826,7 @@ return view.extend({
 		var panes = { conn: E('div', {}), svc: E('div', {}), dev: E('div', {}), byp: E('div', {}), set: E('div', {}) };
 		var setCard = E('div', { 'class': 'zm-card' });
 		var keepCard = E('div', { 'class': 'zm-card' });
+		var lgCard = E('div', { 'class': 'zm-card' });
 		function renderKeep() {
 			keepCard.innerHTML = '';
 			var warpHas = !!(data.warp_on || data.warp_own_saved), vpnHas = !!data.has_sub, tunHas = data.exit_want === 'iface' && !!data.main_tun, mqHas = !!(data.masque && data.masque.have);
@@ -61462,7 +61567,6 @@ return view.extend({
 			if (!data.installed || data.blocker) return;
 			checkCard.appendChild(E('h3', {}, 'Проверка'));
 			checkCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Одна кнопка проверяет всё сразу: ядро и службу, подключение, правила и DNS.'));
-			loadLogLevel();
 			var busyAll = diagBusy || chkBusy;
 			checkCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 				E('button', { 'class': 'cbi-button cbi-button-action zm-chk-run', 'disabled': busyAll || busy ? '' : null, 'click': function() { runDiag(false); } },
@@ -61470,7 +61574,6 @@ return view.extend({
 				E('button', { 'class': 'cbi-button' + (viewKind === 'conns' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('conns'); } }, 'Соединения'),
 				E('button', { 'class': 'cbi-button' + (viewKind === 'dnslog' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('dnslog'); } }, 'Недавние сайты'),
 				E('button', { 'class': 'cbi-button' + (viewKind === 'outs' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('outs'); } }, 'Выходы ядра'),
-				E('button', { 'class': 'cbi-button' + (logLevel === 'debug' ? ' cbi-button-action' : ''), 'disabled': busy ? '' : null, 'click': function() { setLogLevel(logLevel === 'debug' ? 'info' : 'debug'); } }, logLevel === 'debug' ? 'Журнал: подробный' : 'Журнал: обычный'),
 				viewKind ? E('button', { 'class': 'cbi-button', 'click': function() { viewKind = null; viewRes = null; renderCheck(); } }, 'Скрыть') : ''
 			]));
 			if (busyAll) {
@@ -61570,24 +61673,53 @@ return view.extend({
 			}
 		}
 
-		function loadLogLevel() {
-			if (logBusy || logLevel !== null) return;
+		function logLvlNorm(v) { var m = String(v == null ? '' : v).toLowerCase().match(/error|info|debug/); return m ? m[0] : ''; }
+		function logLvlTitle(v) { return v === 'debug' ? 'подробный' : v === 'info' ? 'обычный' : 'только ошибки'; }
+		function luciLogsUrl() { return window.location.protocol + '//' + window.location.hostname + '/cgi-bin/luci/admin/status/logs'; }
+		function loadLogLevel(force) {
+			if (logBusy || (!force && logLevel !== null)) return;
 			logBusy = true;
 			zm.steerAction('stllog', 'get').then(function(r) {
 				logBusy = false;
-				if (r && r.level != null && String(r.level) !== '') { logLevel = String(r.level).replace(/^\s+/, '').split(/[:\s]/)[0].toLowerCase(); renderCheck(); }
-			}).catch(function() { logBusy = false; });
+				logLevel = logLvlNorm(r && r.level) || 'error';
+				renderLog();
+			}).catch(function() { logBusy = false; logLevel = logLevel || 'error'; renderLog(); });
 		}
 		function setLogLevel(v) {
-			if (busy) return;
-			busy = true;
+			if (busy || logBusy) return;
+			busy = true; logBusy = true;
 			zm.steerAction('stllog', v).then(function(res) {
-				busy = false;
-				if (res && res.error) { zm.toast(res.error, 'warning'); renderCheck(); return; }
-				logLevel = (res && res.level) ? String(res.level).replace(/^\s+/, '').split(/[:\s]/)[0].toLowerCase() : v;
-				zm.toast(logLevel === 'debug' ? 'Журнал Steer подробный — смотрите logread -e steer' : 'Журнал Steer обычный', 'info');
-				renderCheck();
-			}).catch(function() { busy = false; zm.toast('Роутер не ответил', 'error'); renderCheck(); });
+				busy = false; logBusy = false;
+				if (res && res.error) { zm.toast(res.error, 'warning'); renderLog(); return; }
+				logLevel = logLvlNorm(res && res.level) || v;
+				zm.toast('Журнал Steer: ' + logLvlTitle(logLevel), 'info');
+				renderLog();
+			}).catch(function() { busy = false; logBusy = false; zm.toast('Роутер не ответил', 'error'); renderLog(); });
+		}
+		function renderLog() {
+			lgCard.innerHTML = '';
+			lgCard.style.display = data.installed && !data.blocker ? '' : 'none';
+			if (lgCard.style.display) return;
+			var cur = logLevel || 'error';
+			lgCard.appendChild(E('h3', {}, 'Журнал Steer'));
+			lgCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Насколько подробно ядро Steer пишет в системный журнал роутера. По умолчанию — только ошибки: меньше записей и нагрузки.'));
+			lgCard.appendChild(seg('Уровень', [
+				[ cur === 'error', 'Тихий', function() { setLogLevel('error'); } ],
+				[ cur === 'info', 'Обычный', function() { setLogLevel('info'); } ],
+				[ cur === 'debug', 'Подробный', function() { setLogLevel('debug'); } ]
+			]));
+			lgCard.appendChild(E('p', { 'class': 'zm-hint' }, cur === 'debug'
+				? 'Пишутся все подробности: соединения, правила, DNS, смена выходов. Так ловят причину проблемы — после проверки верните «Тихий»: записей много.'
+				: cur === 'info' ? 'Пишутся обычные события: запуск, смена выхода, ошибки.'
+				: 'Пишутся только ошибки — для повседневной работы этого достаточно.'));
+			lgCard.appendChild(E('h4', { 'style': 'margin:14px 0 6px' }, 'Как посмотреть'));
+			lgCard.appendChild(E('p', { 'class': 'zm-hint' }, [ 'Строки Steer в системном журнале помечены «steer». В LuCI это «Состояние → Журнал системы», по SSH — команда ', E('code', {}, 'logread -e steer'), '.' ]));
+			lgCard.appendChild(E('div', { 'class': 'zm-actions' }, [
+				E('a', { 'class': 'cbi-button cbi-button-action', 'href': luciLogsUrl(), 'target': '_blank', 'rel': 'noopener' }, 'Открыть журнал в LuCI'),
+				E('button', { 'type': 'button', 'class': 'cbi-button', 'click': function() { zm.copyText('logread -e steer', 'Команда скопирована'); } }, 'Скопировать команду')
+			]));
+			lgCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Журнал живёт в памяти роутера и очищается при перезагрузке. ' + (cur === 'debug' ? 'Подробный режим лучше выключать сразу после проверки.' : 'Если Steer работает неправильно, включите «Подробный», повторите проблему и откройте журнал.')));
+			if (logLevel === null) loadLogLevel();
 		}
 		function loadView(kind) {
 			if (viewBusy) return;
@@ -63538,6 +63670,7 @@ return view.extend({
 			renderSub();
 			renderMain();
 			renderSet();
+			renderLog();
 			renderKeep();
 			renderDns();
 			renderLists();
@@ -63555,7 +63688,7 @@ return view.extend({
 		if (tab === 'dev' && !data.blocker && data.installed) loadDevs();
 		[ connCard, warpCard, wfixCard, subCard, checkCard, routeCard ].forEach(function(n) { panes.conn.appendChild(n); });
 		[ listCard, customCard ].forEach(function(n) { panes.svc.appendChild(n); });
-		[ setCard, keepCard, autoCard ].forEach(function(n) { panes.set.appendChild(n); });
+		[ setCard, lgCard, keepCard, autoCard ].forEach(function(n) { panes.set.appendChild(n); });
 		panes.dev.appendChild(devCard);
 		panes.dev.appendChild(devMapCard);
 		panes.byp.appendChild(exclCard);
