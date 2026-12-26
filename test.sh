@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.215
+# Version: 5.216
 ZM_VERSION_EOF
 set -e
 
@@ -6884,10 +6884,10 @@ _rb_rpcd_ensure() {
 
 ST_DIR="/etc/zm-steer"
 ST_OWNED="$ST_DIR/owned"
-# Пакет-помощник ставится только ради ключа P-256 в MASQUE. Сначала пробуем лёгкий mbedtls-util
-# (~33 КБ, gen_key + cert_req; libmbedtls обычно уже стоит с wpad-mbedtls), и только если его нет
-# в фиде — openssl-util (300 КБ, но тянет за собой libopenssl3 ~1.7 МБ флеша).
-# Сюда пишем, что приехало вместе с ним, — чтобы убрать всё это при удалении Steer.
+# 5.216: пакет-помощник ради ключа P-256 больше не ставим — ключ считаем сами на busybox awk
+# (только /dev/urandom + awk, они есть в любом OpenWrt). Если openssl или mbedtls-util (gen_key)
+# уже стоят — берём их, но при их отсутствии ничего не устанавливаем.
+# Здесь — только для уборки того, что поставили прошлые версии (до 5.216): убираем при удалении Steer.
 ST_SSL_DEPS="$ST_DIR/ssl.pkg"
 ST_SSL_NAME="$ST_DIR/ssl.name"
 ST_SSL_HELPERS="openssl-util mbedtls-util"
@@ -37554,6 +37554,15 @@ _st_mq_b64hex() {   # hex → base64 одной строкой (только т�
 			print r
 		}'
 }
+_st_mq_rand32() {   # 32 случайных байта hex (64 символа): hexdump → od → uuid из /proc
+	local h=""
+	if command -v hexdump >/dev/null 2>&1; then h="$(hexdump -v -e '1/1 "%02x"' -n 32 /dev/urandom 2>/dev/null | tr -d ' \n')"
+	elif command -v od >/dev/null 2>&1; then h="$(od -An -v -tx1 -N 32 /dev/urandom 2>/dev/null | tr -d ' \n')"
+	fi
+	[ "${#h}" = 64 ] || h="$( (cat /proc/sys/kernel/random/uuid 2>/dev/null; cat /proc/sys/kernel/random/uuid 2>/dev/null) | tr -d '-\n' )"
+	[ "${#h}" = 64 ] || h=""
+	printf '%s' "$h"
+}
 _st_mq_hexf() {   # файл → hex одной строкой: hexdump (в busybox OpenWrt он есть, а od и base64 — нет)
 	local f="$1" h=""
 	[ -s "$f" ] || return 0
@@ -37585,7 +37594,7 @@ _st_mq_b64d() {   # base64 (одной строкой) → hex: в OpenWrt busyb
 		}'
 }
 
-_st_mq_kind() {   # чем создаём ключ P-256: openssl | mbedtls (gen_key) | пусто
+_st_mq_kind() {   # чем создаём ключ P-256: openssl | mbedtls (gen_key) | пусто (тогда awk, см. _st_mq_keygen_awk)
 	if command -v openssl >/dev/null 2>&1; then echo openssl; return 0; fi
 	if command -v gen_key >/dev/null 2>&1; then echo mbedtls; return 0; fi
 	return 1
@@ -37665,47 +37674,207 @@ _st_mq_keygen_mbedtls() {   # gen_key (+ cert_req запасным путём): 
 	rm -f "$der"
 	return 0
 }
+_st_mq_keygen_awk() {   # ключ P-256 на busybox awk: /dev/urandom + awk, без пакетов и без openssl
+	# Считает P-256 сам: умножение точки G на случайное d (256 бит) в 16-битных лимбах awk.
+	# На роутере это заметные секунды (десятки), поэтому только когда openssl/gen_key недоступны.
+	local hex out d x y sec1 spki i ok="" N="ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+	i=0
+	while [ "$i" -lt 4 ]; do
+		i=$((i + 1))
+		hex="$(_st_mq_rand32)"
+		[ "${#hex}" = 64 ] || { echo "   нет 32 случайных байт из /dev/urandom"; return 1; }
+		out="$(awk -v D="$hex" '
+# P-256 (secp256r1) keygen на busybox awk: d из -v D=<64 hex> → печатает d, X, Y (hex)
+# Только целочисленная арифметика в double (лимбы 16 бит, произведения < 2^53): без пакетов.
+function norm(t, n,   i, x, r) {
+	for (i = 0; i < n; i++) {
+		x = t[i]; r = x % 65536; if (r < 0) r += 65536
+		t[i] = r; t[i+1] += (x - r) / 65536
+	}
+}
+function geqp(a,   i) {
+	for (i = 15; i >= 0; i--) {
+		if (a[i] > P[i]) return 1
+		if (a[i] < P[i]) return 0
+	}
+	return 1
+}
+function subp(a,   i, x, br) {
+	br = 0
+	for (i = 0; i < 16; i++) {
+		x = a[i] - P[i] - br
+		if (x < 0) { x += 65536; br = 1 } else br = 0
+		a[i] = x
+	}
+}
+function cp(a, b,   i) { for (i = 0; i < 16; i++) b[i] = a[i] }
+function zero(a,   i) { for (i = 0; i < 16; i++) a[i] = 0 }
+function isz(a,   i) { for (i = 0; i < 16; i++) if (a[i] != 0) return 0; return 1 }
+function fmul(a, b, r,   t, i, j, ai, W, H, x, h, c, rr, any) {
+	for (i = 0; i < 34; i++) t[i] = 0
+	for (i = 0; i < 16; i++) {
+		ai = a[i]; if (ai == 0) continue
+		for (j = 0; j < 16; j++) t[i+j] += ai * b[j]
+	}
+	norm(t, 34)
+	for (i = 0; i < 16; i++) W[i] = t[2*i] + 65536 * t[2*i+1]
+	while (1) {
+		any = 0
+		for (i = 8; i < 16; i++) if (W[i] != 0) { any = 1; break }
+		if (!any) break
+		for (i = 0; i < 8; i++) { H[i] = W[i+8]; W[i+8] = 0 }
+		for (i = 0; i < 8; i++) { h = H[i]; W[i] += h; W[i+3] -= h; W[i+6] -= h; W[i+7] += h }
+		for (i = 0; i < 16; i++) {
+			x = W[i]; c = int(x / 4294967296); rr = x - c * 4294967296
+			if (rr < 0) { rr += 4294967296; c-- }
+			W[i] = rr; W[i+1] += c
+		}
+	}
+	for (i = 0; i < 8; i++) { r[2*i] = W[i] % 65536; r[2*i+1] = int(W[i] / 65536) }
+	while (geqp(r)) subp(r)
+}
+function fadd(a, b, r,   i, s, c) {
+	c = 0
+	for (i = 0; i < 16; i++) { s = a[i] + b[i] + c; if (s >= 65536) { s -= 65536; c = 1 } else c = 0; r[i] = s }
+	if (c) { c = 0; for (i = 0; i < 16; i++) { s = r[i] + C[i] + c; if (s >= 65536) { s -= 65536; c = 1 } else c = 0; r[i] = s } }
+	while (geqp(r)) subp(r)
+}
+function fsub(a, b, r,   i, s, br, c) {
+	br = 0
+	for (i = 0; i < 16; i++) { s = a[i] - b[i] - br; if (s < 0) { s += 65536; br = 1 } else br = 0; r[i] = s }
+	if (br) { c = 0; for (i = 0; i < 16; i++) { s = r[i] + P[i] + c; if (s >= 65536) { s -= 65536; c = 1 } else c = 0; r[i] = s } }
+}
+function fpow(base, eh, r,   i, k, b, v, t) {
+	zero(r); r[0] = 1
+	for (i = 1; i <= length(eh); i++) {
+		v = index("0123456789abcdef", substr(eh, i, 1)) - 1
+		for (k = 3; k >= 0; k--) {
+			fmul(r, r, t); cp(t, r)
+			if (int(v / (2 ^ k)) % 2) { fmul(r, base, t); cp(t, r) }
+		}
+	}
+}
+function dbl(   d, g, be, al, t1, t2, x3, y3, z3) {
+	if (isz(PZ)) return
+	fmul(PZ, PZ, d)
+	fmul(PY, PY, g)
+	fmul(PX, g, be)
+	fsub(PX, d, t1); fadd(PX, d, t2); fmul(t1, t2, al)
+	fadd(al, al, t1); fadd(t1, al, al)
+	fmul(al, al, x3)
+	fadd(be, be, t1); fadd(t1, t1, t2); fadd(t2, t2, t1)
+	fsub(x3, t1, x3)
+	fadd(PY, PZ, t1); fmul(t1, t1, z3); fsub(z3, g, z3); fsub(z3, d, z3)
+	fadd(be, be, t1); fadd(t1, t1, t2)
+	fsub(t2, x3, t1); fmul(al, t1, y3)
+	fmul(g, g, t2); fadd(t2, t2, t1); fadd(t1, t1, t2); fadd(t2, t2, t1)
+	fsub(y3, t1, y3)
+	cp(x3, PX); cp(y3, PY); cp(z3, PZ)
+}
+function madd(x2, y2,   zz, u2, s2, h, hh, ii, jj, r, v, t, x3, y3, z3, t1) {
+	if (isz(PZ)) { cp(x2, PX); cp(y2, PY); zero(PZ); PZ[0] = 1; return }
+	fmul(PZ, PZ, zz)
+	fmul(x2, zz, u2)
+	fmul(PZ, zz, t)
+	fmul(y2, t, s2)
+	fsub(u2, PX, h)
+	if (isz(h)) {
+		fsub(s2, PY, t1)
+		if (isz(t1)) { dbl(); return }
+		zero(PX); zero(PY); zero(PZ); return
+	}
+	fmul(h, h, hh)
+	fadd(hh, hh, ii); fadd(ii, ii, ii)
+	fmul(h, ii, jj)
+	fsub(s2, PY, t); fadd(t, t, r)
+	fmul(PX, ii, v)
+	fmul(r, r, x3); fsub(x3, jj, x3); fsub(x3, v, x3); fsub(x3, v, x3)
+	fsub(v, x3, t); fmul(r, t, y3)
+	fmul(PY, jj, t); fadd(t, t, t); fsub(y3, t, y3)
+	fadd(PZ, h, t); fmul(t, t, z3); fsub(z3, zz, z3); fsub(z3, hh, z3)
+	cp(x3, PX); cp(y3, PY); cp(z3, PZ)
+}
+function hex2limb(h,   i, v) { for (i = 1; i <= 16; i++) v[i-1] = 0 }
+function fromhex(h, a,   i, v, off) {
+	for (i = 0; i < 16; i++) a[i] = hexval(substr(h, 64 - 4 * i - 3, 4))
+}
+function hexval(s,   i, v, o) {
+	v = 0
+	for (i = 1; i <= length(s); i++) v = v * 16 + (index("0123456789abcdef", substr(s, i, 1)) - 1)
+	return v
+}
+function tohex(a,   i, s) {
+	s = ""
+	for (i = 15; i >= 0; i--) s = s sprintf("%04x", a[i])
+	return s
+}
+BEGIN {
+	split("65535 65535 65535 65535 65535 65535 0 0 0 0 0 0 1 0 65535 65535", L, " ")
+	for (i = 0; i < 16; i++) P[i] = L[i+1]
+	split("1 0 0 0 0 0 65535 65535 65535 65535 65535 65535 65534 65535 0 0", L, " ")
+	for (i = 0; i < 16; i++) C[i] = L[i+1]
+	split("49814 55448 14661 62625 13216 11755 32129 30467 16626 25508 59109 63676 16967 57644 53746 27415", L, " ")
+	for (i = 0; i < 16; i++) GX[i] = L[i+1]
+	split("20981 14271 16488 52150 24270 27441 13143 11214 40470 31759 60234 36583 32667 65050 17122 20451", L, " ")
+	for (i = 0; i < 16; i++) GY[i] = L[i+1]
+	EXP = "ffffffff00000001000000000000000000000000fffffffffffffffffffffffd"
+	fromhex(D, dd)
+	zero(PX); zero(PY); zero(PZ)
+	for (i = 1; i <= 64; i++) {
+		v = index("0123456789abcdef", substr(D, i, 1)) - 1
+		for (k = 3; k >= 0; k--) {
+			dbl()
+			if (int(v / (2 ^ k)) % 2) madd(GX, GY)
+		}
+	}
+	fpow(PZ, EXP, zi)
+	fmul(zi, zi, zi2)
+	fmul(PX, zi2, ax)
+	fmul(zi2, zi, zi3)
+	fmul(PY, zi3, ay)
+	print tohex(dd)
+	print tohex(ax)
+	print tohex(ay)
+}
+' 2>/dev/null)" || { echo "   awk не посчитал ключ P-256"; return 1; }
+		d="$(printf '%s\n' "$out" | sed -n 1p)"
+		x="$(printf '%s\n' "$out" | sed -n 2p)"
+		y="$(printf '%s\n' "$out" | sed -n 3p)"
+		[ "${#d}" = 64 ] && [ "${#x}" = 64 ] && [ "${#y}" = 64 ] || { echo "   awk не посчитал ключ P-256"; return 1; }
+		# d должно быть 1..n-1: ноль и d >= n отбрасываем (вероятность ~2^-32), берём новые байты
+		[ "$d" = "0000000000000000000000000000000000000000000000000000000000000000" ] && continue
+		[ "$(printf '%s\n%s\n' "$d" "$N" | sort | head -n 1)" = "$d" ] || continue
+		ok=1; break
+	done
+	[ -n "$ok" ] || { echo "   не удалось получить d из диапазона 1..n-1"; return 1; }
+	# SEC1 ECPrivateKey DER (121 Б): 30 77 02 01 01 04 20 | d | a0 0a 06 08 <oid P-256> | a1 44 03 42 00 | 04 X Y
+	sec1="30770201010420${d}a00a06082a8648ce3d030107a14403420004${x}${y}"
+	# SubjectPublicKeyInfo DER (91 Б): <заголовок P-256 SPKI> | 04 X Y
+	spki="3059301306072a8648ce3d020106082a8648ce3d03010703420004${x}${y}"
+	M_PRIV="$(_st_mq_b64hex "$sec1")"
+	M_PUB="$(_st_mq_b64hex "$spki")"
+	[ -n "$M_PRIV" ] && [ -n "$M_PUB" ]
+}
 _st_masque_keygen() {
 	local kind
-	kind="$(_st_mq_kind)"
-	if [ -z "$kind" ]; then
-		# openssl-util тянет libopenssl3 (≈1.7 МБ флеша), а mbedtls-util — ≈33 КБ, и libmbedtls обычно уже стоит (wpad-mbedtls)
-		echo "   ставим mbedtls-util — им создаём ключ P-256 (≈33 КБ против ≈300 КБ + libopenssl3 у openssl-util)"
-		_st_ssl_snap "/tmp/zm-ssl-before.$$"
-		$UPDATE >/dev/null 2>&1
-		$INSTALL mbedtls-util >&2 || true
-		_st_ssl_track "/tmp/zm-ssl-before.$$"
-		kind="$(_st_mq_kind)"
-	fi
-	if [ -z "$kind" ]; then
-		echo "   mbedtls-util не встал — ставим openssl-util"
-		_st_ssl_snap "/tmp/zm-ssl-before.$$"
-		$INSTALL openssl-util >&2 || true
-		_st_ssl_track "/tmp/zm-ssl-before.$$"
-		kind="$(_st_mq_kind)"
-	fi
 	mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
 	M_PRIV=""; M_PUB=""
+	kind="$(_st_mq_kind)"
 	if [ "$kind" = openssl ]; then
-		_st_mq_keygen_openssl "$(command -v openssl 2>/dev/null)" || { M_PRIV=""; M_PUB=""; return 1; }
+		_st_mq_keygen_openssl "$(command -v openssl 2>/dev/null)" || { M_PRIV=""; M_PUB=""; }
 	elif [ "$kind" = mbedtls ]; then
-		if ! _st_mq_keygen_mbedtls; then
-			# gen_key не смог — последний шанс: openssl-util
-			echo "   mbedtls-util не смог создать ключ — пробуем openssl-util"
-			_st_ssl_snap "/tmp/zm-ssl-before.$$"
-			$INSTALL openssl-util >&2 || true
-			_st_ssl_track "/tmp/zm-ssl-before.$$"
-			_st_mq_keygen_openssl "$(command -v openssl 2>/dev/null)" || { M_PRIV=""; M_PUB=""; return 1; }
-		fi
-	else
-		echo "   нет ни openssl, ни mbedtls-util (gen_key) — ключ P-256 создать нечем"; return 1
+		_st_mq_keygen_mbedtls || { M_PRIV=""; M_PUB=""; }
 	fi
 	if [ -z "$M_PRIV" ] || [ -z "$M_PUB" ]; then
-		if command -v base64 >/dev/null 2>&1 || command -v hexdump >/dev/null 2>&1 || command -v od >/dev/null 2>&1; then
-			echo "   $kind не отдал ключ P-256"
-		else
-			echo "   $kind не отдал ключ P-256 — на роутере нет ни base64, ни hexdump, ни od: ключ не во что перевести"
-		fi
+		# ничего готового нет (или готовое не смогло) — считаем P-256 сами на busybox awk.
+		# Пакеты не ставим: mbedtls-util/openssl-util больше не нужны.
+		[ -n "$kind" ] && echo "   $kind не создал ключ P-256 — считаем сами на awk (пакеты не ставим)"
+		kind="awk"
+		[ -z "$(_st_mq_kind)" ] && echo "   ключ P-256 считаем сами на awk (без mbedtls-util и openssl-util)"
+		_st_mq_keygen_awk || { echo "   ключ P-256 сделать нечем: awk не посчитал (ошибка выше)"; M_PRIV=""; M_PUB=""; return 1; }
+	fi
+	if [ -z "$M_PRIV" ] || [ -z "$M_PUB" ]; then
+		echo "   $kind не отдал ключ P-256"
 		M_PRIV=""; M_PUB=""
 		return 1
 	fi
@@ -37844,8 +38013,9 @@ _st_masque_register() {
 	mkdir -p "$ST_MASQUE_DIR"
 	_st_masque_keygen || return 1
 	via="$(_st_masque_via 2>/dev/null || true)"
-	wg="$("${tool:-openssl}" rand -base64 32 2>/dev/null | tr -d '\n\r ')"
-	[ -n "$wg" ] || wg="$(head -c 32 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -d '\n\r ')"
+	wg=""
+	[ -n "$tool" ] && wg="$("$tool" rand -base64 32 2>/dev/null | tr -d '\n\r ')"
+	[ -n "$wg" ] || wg="$(_st_mq_b64hex "$(_st_mq_rand32)")"
 	[ -n "$wg" ] || wg="$M_PUB"
 	ser="$(tr -d '-' < /proc/sys/kernel/random/uuid 2>/dev/null | cut -c1-16)"
 	[ -n "$ser" ] || ser="$(date +%s)"
