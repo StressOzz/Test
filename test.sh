@@ -7014,6 +7014,8 @@ ST_MASQUE_ON="$ST_MASQUE_DIR/on"
 # Настройки MASQUE (порт входа, точка входа, SNI рукопожатия, проверка рукопожатия) — отдельно от creds:
 # там ключи и адреса, выданные Cloudflare, и перезапись creds не должна терять выбор пользователя.
 ST_MASQUE_SET="$ST_MASQUE_DIR/settings"
+# Итог последней проверки точек входа: ts=…, port=…, далее строки «адрес ok секунды»
+ST_MASQUE_PTEST="$ST_MASQUE_DIR/ptest"
 # Пересоздание ключей MASQUE по расписанию (как кнопка «Пересоздать MASQUE»): отдельная cron-строка со своим тегом.
 ST_MQ_CRON_TAG="# zm-masque"
 ST_MQ_CRON_CMD="/opt/zapret-manager-luci/backend.sh steer_action masque_cron x >/dev/null 2>&1"
@@ -9643,7 +9645,7 @@ steer_action() {
 		masque_recreate) _st_mq_cron_set "$mode" ;;
 		masque_cron) _st_mq_cron_tick ;;
 		lan_list) steer_lan_list ;;
-		masque_status|masque_register|masque_remove|masque_set|masque_autoport) stl_masque_action "$action" "$mode" ;;
+		masque_status|masque_register|masque_remove|masque_set|masque_autoport|masque_ptest) stl_masque_action "$action" "$mode" ;;
 		spec_history) _stl_hist_json ;;
 		spec_restore) _stl_hist_restore "$mode" ;;
 		fw_check)
@@ -37508,9 +37510,9 @@ _st_masque_status_json() {
 	[ "$(_st_masque_autoport)" = 1 ] && auto=true
 	[ "$(_st_masque_probe)" = 1 ] && probe=true
 	pko="$(_st_masque_setv port_ok)"; case "$pko" in ''|*[!0-9]*) pko=0 ;; esac
-	printf '{"on":%s,"have":%s,"server":"%s","srv_set":"%s","srv_ok":"%s","servers":"%s","port":%s,"port_ok":%s,"address":"%s","sni":"%s","auto":%s,"probe":%s,"ports":"%s","recreate":"%s","fix":%s}' \
+	printf '{"on":%s,"have":%s,"server":"%s","srv_set":"%s","srv_ok":"%s","servers":"%s","port":%s,"port_ok":%s,"address":"%s","sni":"%s","auto":%s,"probe":%s,"ports":"%s","recreate":"%s","fix":%s,"ptest":%s}' \
 		"$on" "$have" "$(esc "$(_st_masque_srv)")" "$(esc "$(_st_masque_setv server)")" "$(esc "$(_st_masque_setv srv_ok)")" "$STL_MASQUE_SERVERS" "$(_st_masque_port)" "$pko" \
-		"$(esc "$(_st_masque_val address)")" "$(esc "$(_st_masque_sni)")" "$auto" "$probe" "$STL_MASQUE_PORTS" "$(esc "$(_st_mq_cron_get)")" "$(_st_mqfix_json)"
+		"$(esc "$(_st_masque_val address)")" "$(esc "$(_st_masque_sni)")" "$auto" "$probe" "$STL_MASQUE_PORTS" "$(esc "$(_st_mq_cron_get)")" "$(_st_mqfix_json)" "$(_st_masque_ptest_json)"
 }
 
 _st_masque_zone() {
@@ -38077,6 +38079,61 @@ _st_masque_autoport_run() {
 	return 0
 }
 
+_st_masque_ptest_json() {   # итог последней проверки точек входа: {"ts":..,"port":..,"items":[{"ep":..,"ok":true,"sec":..}]}
+	local f="$ST_MASQUE_PTEST" ts=0 port=0 ep ok sec sep=""
+	if [ -s "$f" ]; then
+		ts="$(sed -n 's/^ts=//p' "$f" 2>/dev/null | head -n 1)"
+		port="$(sed -n 's/^port=//p' "$f" 2>/dev/null | head -n 1)"
+		case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+		case "$port" in ''|*[!0-9]*) port=0 ;; esac
+	fi
+	printf '{"ts":%s,"port":%s,"items":[' "$ts" "$port"
+	if [ -s "$f" ]; then
+		while read -r ep ok sec; do
+			case "$ep" in ''|*=*) continue ;; esac
+			case "$ok" in 0|1) ;; *) continue ;; esac
+			case "$sec" in ''|*[!0-9]*) sec=0 ;; esac
+			printf '%s{"ep":"%s","ok":%s,"sec":%s}' "$sep" "$(esc "$ep")" "$([ "$ok" = 1 ] && echo true || echo false)" "$sec"
+			sep=","
+		done < "$f"
+	fi
+	printf ']}'
+}
+
+_st_masque_ptest_run() {     # проверить каждую точку входа рукопожатием; прежние настройки и туннель вернуть как были
+	local bak="$ST_MASQUE_DIR/ptest.bak.$$" res="$ST_MASQUE_PTEST.tmp.$$" had=0
+	local srv port sni pko t0 ok dt any=0
+	mkdir -p "$ST_MASQUE_DIR" || return 1
+	if [ -f "$ST_MASQUE_SET" ] && cp -f "$ST_MASQUE_SET" "$bak" 2>/dev/null; then had=1; else : > "$bak"; fi
+	port="$(_st_masque_port)"; sni="$(_st_masque_setv sni)"; pko="$(_st_masque_setv port_ok)"
+	printf 'ts=%s\nport=%s\n' "$(date +%s)" "$port" > "$res"
+	_rb_say "Проверяем точки входа MASQUE: $STL_MASQUE_SERVERS — по очереди, на порту $port"
+	for srv in $STL_MASQUE_SERVERS; do
+		_st_masque_set_write "$port" "$srv" "$sni" 1 "$pko" "" || { echo "ОШИБКА: не удалось сохранить настройки в $ST_MASQUE_SET"; break; }
+		_rb_say "Точка входа $srv: проверяем рукопожатие…"
+		t0="$(date +%s)"; ok=0
+		if _st_masque_apply && _st_masque_wait_up 14; then ok=1; fi
+		dt=$(( $(date +%s) - t0 ))
+		printf '%s %s %s\n' "$srv" "$ok" "$dt" >> "$res"
+		if [ "$ok" = 1 ]; then any=1; _rb_say "Точка входа $srv: рукопожатие прошло за $dt с"
+		else _rb_say "Точка входа $srv: рукопожатие не прошло за $dt с"; fi
+	done
+	# возвращаем настройки, которые были до проверки, и поднимаем туннель как было
+	if [ "$had" = 1 ]; then cp -f "$bak" "$ST_MASQUE_SET"; else rm -f "$ST_MASQUE_SET"; fi
+	rm -f "$bak"
+	mv -f "$res" "$ST_MASQUE_PTEST" 2>/dev/null || rm -f "$res"
+	_rb_say "Возвращаем прежние настройки MASQUE: $(_st_masque_srv):$(_st_masque_port)"
+	_st_masque_apply
+	if _st_masque_wait_up 14; then return 0; fi
+	if [ "$any" = 1 ]; then
+		_rb_say "Туннель на прежних настройках не поднялся — подбираем рабочий порт"
+		_st_masque_autoport_run "$port"
+		return $?
+	fi
+	echo "ОШИБКА: ни одна точка входа не прошла рукопожатие ($STL_MASQUE_SERVERS, порт $port) — проверьте сеть и SNI"
+	return 1
+}
+
 _st_masque_heal() {          # после apply/перезапуска: порт «авто», а туннель не поднялся — подобрать рабочий
 	_st_masque_on || return 0
 	[ "$(_st_masque_autoport)" = 1 ] || return 0
@@ -38131,6 +38188,14 @@ do_steer_masque_autoport() {
 	_st_masque_autoport_run
 }
 
+do_steer_masque_ptest() {
+	_st_phase rules
+	_st_masque_on || { echo "ОШИБКА: ключи MASQUE ещё не получены — сначала «Подключить MASQUE»"; return 1; }
+	_st_installed && [ ! -f "$ST_OFF" ] && [ -z "$(_st_blocker)" ] || { echo "ОШИБКА: Steer не запущен — проверять точки входа нечего"; return 1; }
+	_st_masque_in_spec || { echo "ОШИБКА: MASQUE сейчас не выбран выходом — включите MASQUE и повторите"; return 1; }
+	_st_masque_ptest_run
+}
+
 stl_masque_action() {
 	local a="$1"
 	case "$a" in
@@ -38152,6 +38217,10 @@ stl_masque_action() {
 			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
 			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
 			job_start steer do_steer_masque_autoport ;;
+		masque_ptest)
+			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
+			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+			job_start steer do_steer_masque_ptest ;;
 		*) echo '{"error":"неизвестное действие"}'; return 1 ;;
 	esac
 }
@@ -60537,6 +60606,7 @@ return view.extend({
 			else if (lastAction === 'engine_ver') msg = 'Версия ядра steer сменена';
 			else if (lastAction === 'masque_set') msg = 'Настройки MASQUE сохранены и применены';
 			else if (lastAction === 'masque_autoport') msg = 'Порт MASQUE подобран';
+			else if (lastAction === 'masque_ptest') msg = 'Точки входа проверены';
 			else if (lastAction === 'lists_bg') msg = 'Готово, свежие списки работают';
 			else if (lastAction === 'sec_kind') msg = 'Подключение секции «' + secName(secCur) + '» применено';
 			else if (lastAction === 'sec_del') msg = 'Секция удалена';
@@ -64031,6 +64101,42 @@ return view.extend({
 			srvIn.addEventListener('input', function() { d.server = srvIn.value; sync(); });
 			mqCard.appendChild(row('Точка входа', srvIn));
 			mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Пусто — подбирается автоматически: ' + (mq.servers ? String(mq.servers).split(' ').join(', ') : '162.159.198.1, 162.159.198.2') + '. Сейчас используется ' + String(mq.server || '162.159.198.1') + (mq.srv_ok ? ' — она прошла рукопожатие' : '') + '.'));
+			var pt = mq.ptest || {}, ptItems = pt && pt.items && pt.items.length ? pt.items : [];
+			if (ptItems.length) {
+				var ptPort = String(pt.port || mq.port || '443');
+				var ptAge = pt.ts ? Math.max(0, Math.round(Date.now() / 1000 - (+pt.ts || 0))) : 0;
+				var ptWhen = !pt.ts ? '' : ptAge < 90 ? 'только что' : ptAge < 3600 ? Math.round(ptAge / 60) + ' мин назад' : Math.round(ptAge / 3600) + ' ч назад';
+				var ptHead = E('div', { 'class': 'zm-mq-pt-hd' }, [
+					E('span', { 'class': 'zm-mq-pt-title' }, 'Проверка точек входа'),
+					E('span', { 'class': 'zm-mq-pt-sub' }, 'порт ' + ptPort + (ptWhen ? ' · ' + ptWhen : ''))
+				]);
+				if (String(mq.srv_set || '')) ptHead.appendChild(E('button', { 'class': 'cbi-button cbi-button-action zm-mq-pt-auto', 'disabled': busy ? '' : null, 'title': 'Очистить точку входа — панель снова подберёт её сама', 'click': function() {
+					if (busy) return;
+					mqDraft = null;
+					act('masque_set', 'port=' + (mq.auto ? 'auto' : String(mq.port || '443')) + '|server=|sni=' + String(mq.sni || '') + '|probe=' + (mq.probe === false ? '0' : '1'), 'Возвращаем автоподбор точки входа');
+				} }, 'Авто'));
+				mqCard.appendChild(ptHead);
+				var ptList = E('div', { 'class': 'zm-mq-pt-list' });
+				ptItems.forEach(function(it) {
+					var ep = String(it.ep || '');
+					if (!ep) return;
+					var cur = ep === String(mq.server || '');
+					var prow = E('div', { 'class': 'zm-mq-pt-row' + (cur ? ' zm-mq-pt-on' : '') }, [
+						badge(it.ok ? 'zm-ok' : 'zm-off', it.ok ? 'ок' : 'нет'),
+						E('b', { 'class': 'zm-mq-pt-ep' }, ep),
+						E('span', { 'class': 'zm-mq-pt-time' }, it.ok ? (String(it.sec || 0) + ' с') : ('не прошло за ' + String(it.sec || 0) + ' с'))
+					]);
+					if (cur) prow.appendChild(E('span', { 'class': 'zm-mq-pt-cur' }, 'сейчас'));
+					else if (it.ok) prow.appendChild(E('button', { 'class': 'cbi-button cbi-button-action zm-mq-pt-use', 'disabled': busy ? '' : null, 'click': function() {
+						if (busy) return;
+						mqDraft = null;
+						act('masque_set', 'port=' + (mq.auto ? 'auto' : String(mq.port || '443')) + '|server=' + ep + '|sni=' + String(mq.sni || '') + '|probe=' + (mq.probe === false ? '0' : '1'), 'Выбираем точку входа ' + ep);
+					} }, 'Выбрать'));
+					ptList.appendChild(prow);
+				});
+				mqCard.appendChild(ptList);
+				mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:6px 0 12px' }, 'Проверка идёт по очереди настоящим рукопожатием MASQUE — связь на это время прерывается на несколько секунд. «Выбрать» сразу сохраняет точку входа' + (String(mq.srv_set || '') ? ', «Авто» возвращает автоподбор' : '') + '.'));
+			}
 			var sniIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'autocomplete': 'off', 'spellcheck': 'false', 'autocapitalize': 'off', 'placeholder': 'google.com', 'style': 'width:340px; max-width:100%', 'aria-label': 'SNI рукопожатия MASQUE' });
 			sniIn.value = d.sni;
 			sniIn.addEventListener('input', function() { d.sni = sniIn.value; sync(); });
@@ -64050,7 +64156,15 @@ return view.extend({
 				mqDraft = null;
 				act('masque_autoport', '', 'Подбираем порт MASQUE — перебираем порты Cloudflare');
 			} }, 'Подобрать порт');
-			mqCard.appendChild(E('div', { 'class': 'zm-actions' }, [ saveBtn, pickBtn ]));
+			var testBtn = E('button', { 'class': 'cbi-button', 'disabled': (busy || !mq.on) ? '' : null, 'click': function() {
+				if (busy) return;
+				zm.ask('Проверить точки входа MASQUE? Связь через MASQUE на это время прервётся на несколько секунд: панель по очереди проверит каждую точку входа рукопожатием. Настройки останутся прежними.').then(function(ok) {
+					if (!ok) return;
+					mqDraft = null;
+					act('masque_ptest', '', 'Проверяем точки входа MASQUE — по очереди');
+				});
+			} }, 'Проверить точки входа');
+			mqCard.appendChild(E('div', { 'class': 'zm-actions' }, [ saveBtn, pickBtn, testBtn ]));
 			// Пересоздание ключей по расписанию — то же, что кнопка «Пересоздать MASQUE»
 			var rv = String(mq.recreate || ''), rp = rv.split(':'), rm = rp[0], rn = parseInt(rp[1], 10), rmn = parseInt(rp[2] || '0', 10);
 			var rId = 'off';
@@ -73277,6 +73391,17 @@ html.zm-theme-dark .zm-wn-list li { background: rgba(255,255,255,.05); }
 .zm-mq-i { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 9px 12px; border-radius: 10px; border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.06); }
 .zm-mq-k { font-size: 11px; letter-spacing: .04em; text-transform: uppercase; opacity: .6; }
 .zm-mq-v { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.zm-mq-pt-hd { display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap; margin: 0 0 6px; font-size: 12px; }
+.zm-mq-pt-title { font-weight: 600; }
+.zm-mq-pt-sub { opacity: .65; }
+.zm-mq-pt-auto { margin-left: auto; padding: 2px 10px !important; font-size: 12px; }
+.zm-mq-pt-list { display: flex; flex-direction: column; gap: 6px; margin: 0 0 4px; }
+.zm-mq-pt-row { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; padding: 7px 10px; border-radius: 10px; border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.06); }
+.zm-mq-pt-on { border-color: rgba(80,170,110,.55); }
+.zm-mq-pt-ep { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.zm-mq-pt-time { font-size: 12px; opacity: .7; font-variant-numeric: tabular-nums; }
+.zm-mq-pt-cur { margin-left: auto; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; opacity: .6; }
+.zm-mq-pt-use { margin-left: auto; padding: 3px 12px !important; font-size: 12px; }
 @media (max-width: 600px) { .zm-mq-info { grid-template-columns: minmax(0, 1fr); } }
 .zm-st-secdel { margin-top: 16px; }
 .zm-st-ext-link { font-size: 13px; color: inherit; opacity: .75; text-decoration: underline; text-underline-offset: 2px; }
