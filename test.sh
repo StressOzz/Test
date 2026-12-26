@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.201
+# Version: 5.206
 ZM_VERSION_EOF
 set -e
 
@@ -191,7 +191,12 @@ if [ "$1" = zm_watch ]; then
 				break
 			done
 		fi
-		{ [ -e /usr/bin/netshift ] || [ -e /usr/lib/netshift ]; } && return 1
+		# 5.206: полуустановленный/повреждённый Forkozz — не пустой роутер:
+		# каталоги стадии подмены, проверенная копия или настройки остались —
+		# значит zm_watch должен дойти до _fk_heal_files и починить их. Пути — литералами: ZM_STATE_DIR здесь ещё не определён.
+		{ [ -e /usr/bin/netshift ] || [ -e /usr/lib/netshift ] \
+		  || [ -d /usr/lib/netshift.zm-new ] || [ -d /usr/lib/netshift.zm-old ] || [ -d /usr/lib/netshift.zm-bad ] \
+		  || [ -s /opt/zapret-manager-luci/state/fk.good.tgz ] || [ -s /etc/config/netshift ]; } && return 1
 		if command -v steer >/dev/null 2>&1 && grep -qxF -e engine -e 'pkg steer' -e 'net zmwarp' -e 'net zmwarp4' "$e/owned" 2>/dev/null; then
 			[ ! -f "$e/stopped" ] && [ -s "$e/sub.txt" ] && grep -qxF steer-spec "$e/owned" 2>/dev/null && return 1
 			if [ ! -f "$e/stopped" ] && [ -s "$e/warp.up" ]; then
@@ -1579,6 +1584,7 @@ _fk_latest_fetch() { _zmL forkozz && _fk_latest_fetch "$@"; }
 _fk_fwd_sync() { _zmL forkozz && _fk_fwd_sync "$@"; }
 _fk_naive_auto() { _zmL forkozz && _fk_naive_auto "$@"; }
 _fk_restore_old() { _zmL forkozz && _fk_restore_old "$@"; }
+_fk_heal_files() { _zmL forkozz && _fk_heal_files "$@"; }
 _fk_sb_pkg_switch() { _zmL forkozz && _fk_sb_pkg_switch "$@"; }
 _fk_sb_init_write() { _zmL forkozz && _fk_sb_init_write "$@"; }
 _fk_dnsmasq_clean() { _zmL forkozz && _fk_dnsmasq_clean "$@"; }
@@ -10103,15 +10109,114 @@ FK_SB_PKGS="sing-box sing-box-tiny sing-box-extended podkop-engine podkop-engine
 FK_DEPS_OWN="$ZM_STATE_DIR/netshift.deps"
 FK_DL_NFT="/usr/share/nftables.d/table-post/90-zm-dnsloop.nft"
 FK_DL_CHAIN="zm_dnsloop"
-FK_FILES="/usr/lib/netshift /usr/lib/netshift.zm-old /etc/netshift /usr/bin/netshift /etc/init.d/netshift /etc/rc.d/*netshift /etc/config/netshift /etc/config/netshift-opkg /etc/config/netshift-070 /etc/config/netshift.apk-new \
+FK_FILES="/usr/lib/netshift /usr/lib/netshift.zm-old /usr/lib/netshift.zm-new /usr/lib/netshift.zm-bad /etc/netshift /usr/bin/netshift /etc/init.d/netshift /etc/rc.d/*netshift /etc/config/netshift /etc/config/netshift-opkg /etc/config/netshift-070 /etc/config/netshift.apk-new \
 /etc/init.d/netshift-naive /etc/rc.d/*netshift-naive /var/run/netshift* /var/lock/netshift* /tmp/netshift* /tmp/local-ruleset.json /tmp/local-ruleset.srs /tmp/sing-box-config.json /tmp/sing-box/rulesets /tmp/sing-box/subscription* \
 /www/luci-static/resources/view/netshift /usr/share/luci/menu.d/luci-app-netshift.json /usr/share/rpcd/acl.d/luci-app-netshift.json \
 /usr/bin/netshift-read /usr/share/nftables.d/chain-pre/input/90-netshift-tproxy.nft /var/run/netshift-fw4 \
 /tmp/zm-fk-* /tmp/zm-zash /tmp/zm-zash.zip /opt/zapret-manager-luci/fk-rs $FK_DL_NFT"
 
 _fk_say() { echo "==> $*"; }
-_fk_installed() { [ -x /usr/bin/netshift ] && [ -f /usr/lib/netshift/constants.sh ]; }
+_fk_installed() { [ -s /usr/bin/netshift ] && [ -x /usr/bin/netshift ] && [ -f /usr/lib/netshift/constants.sh ] && [ -x /etc/init.d/netshift ]; }
+
+# 5.202: файлы, записанные на флеш без sync, остаются в кэше страниц и пропадают при
+# внезапном отключении питания (так Forkozz «сам удалялся», а поставленный пакетом
+# sing-box оставался). Поэтому новая версия сначала пишется целиком в сторону
+# (zm-new), на место ставится только после sync, старая (zm-old) живёт до конца
+# установки, а недоделанная установка чинится на загрузке в _fk_heal_files.
+_fk_sync() { sync 2>/dev/null; return 0; }
+
+# 5.202: установка прервана посреди раскладки — внутри дерева остались .bin/.init/.naive
+_fk_put_need() { local d="${1:-/usr/lib/netshift}"; [ -d "$d" ] && { [ -s "$d/.bin" ] || [ -s "$d/.init" ] || [ -s "$d/.naive" ]; }; }
+
+# разложить бинарник и init-скрипты из дерева (.bin/.init/.naive) по местам
+_fk_put_bins() {
+	local d="$1"
+	[ -s "$d/.bin" ] && { mv -f "$d/.bin" /usr/bin/netshift && chmod 0755 /usr/bin/netshift; }
+	[ -s "$d/.init" ] && { mv -f "$d/.init" /etc/init.d/netshift && chmod 0755 /etc/init.d/netshift; }
+	[ -s "$d/.naive" ] && { mv -f "$d/.naive" /etc/init.d/netshift-naive && chmod 0755 /etc/init.d/netshift-naive; }
+	return 0
+}
 _fk_version() { sed -n 's/^NETSHIFT_VERSION="\([^"]*\)".*/\1/p' /usr/lib/netshift/constants.sh 2>/dev/null | head -n1; }
+
+# 5.205: атомарная и надёжная запись файлов движка. Раньше патчи переписывали /usr/bin/netshift и
+# /usr/lib/netshift/*.sh прямо на месте (cat tmp > файл, sed -i) и без sync: обрыв питания в этот момент
+# оставлял пустой или обрезанный файл — Forkozz «пропадал» (sing-box, поставленный пакетом, оставался).
+_fk_put_file() { # $1 = файл, новое содержимое — со stdin
+	local f="$1" t="$1.zm-put"
+	rm -f "$t"
+	cat > "$t" 2>/dev/null || { rm -f "$t"; return 1; }
+	[ -s "$t" ] || { rm -f "$t"; return 1; }
+	_fk_sync
+	mv -f "$t" "$f" 2>/dev/null || { rm -f "$t"; return 1; }
+	_fk_sync
+	return 0
+}
+
+# 5.205: проверенная копия установленного Forkozz (движок + бинарник + init) на флеше.
+# Если файлы движка всё же пропали (обрыв питания, сбой флеша), _fk_heal_files вернёт их из неё —
+# без интернета и без переустановки.
+FK_GOOD="$ZM_STATE_DIR/fk.good.tgz"
+FK_GOOD_VER="$ZM_STATE_DIR/fk.good.ver"
+_fk_good_save() {
+	local t="$FK_GOOD.zm-put" v list="usr/lib/netshift usr/bin/netshift etc/init.d/netshift"
+	_fk_installed || return 0
+	v="$(_fk_version)"
+	[ -n "$v" ] || return 0
+	[ -f /etc/init.d/netshift-naive ] && list="$list etc/init.d/netshift-naive"
+	mkdir -p "$ZM_STATE_DIR"
+	rm -f "$t"
+	tar -czf "$t" -C / $list 2>/dev/null || { rm -f "$t"; return 1; }
+	[ -s "$t" ] || { rm -f "$t"; return 1; }
+	_fk_sync
+	mv -f "$t" "$FK_GOOD" 2>/dev/null || { rm -f "$t"; return 1; }
+	printf '%s\n' "$v" > "$FK_GOOD_VER.zm-put" 2>/dev/null && mv -f "$FK_GOOD_VER.zm-put" "$FK_GOOD_VER" 2>/dev/null
+	rm -f "$FK_GOOD_VER.zm-put"
+	_fk_sync
+	return 0
+}
+_fk_good_need() {
+	local v
+	[ -s "$FK_GOOD" ] || return 0
+	v="$(cat "$FK_GOOD_VER" 2>/dev/null)"
+	[ "$v" = "$(_fk_version)" ] && return 1
+	return 0
+}
+_fk_good_restore() {
+	local t=/usr/lib/netshift.zm-good d=/usr/lib/netshift old=/usr/lib/netshift.zm-old
+	[ -s "$FK_GOOD" ] || return 1
+	rm -rf "$t"
+	mkdir -p "$t" || return 1
+	if ! gzip -dc "$FK_GOOD" 2>/dev/null | tar -xf - -C "$t" 2>/dev/null; then rm -rf "$t"; return 1; fi
+	if [ ! -s "$t/usr/bin/netshift" ] || [ ! -f "$t/usr/lib/netshift/constants.sh" ] || [ ! -x "$t/etc/init.d/netshift" ]; then
+		rm -rf "$t"; return 1
+	fi
+	rm -rf "$d.zm-new"
+	mkdir -p "$d.zm-new" || { rm -rf "$t"; return 1; }
+	if ! { cp -R "$t/usr/lib/netshift/." "$d.zm-new/" 2>/dev/null &&
+		cp "$t/usr/bin/netshift" "$d.zm-new/.bin" 2>/dev/null &&
+		cp "$t/etc/init.d/netshift" "$d.zm-new/.init" 2>/dev/null; }; then
+		rm -rf "$t" "$d.zm-new"; return 1
+	fi
+	[ -f "$t/etc/init.d/netshift-naive" ] && cp "$t/etc/init.d/netshift-naive" "$d.zm-new/.naive" 2>/dev/null
+	chmod 0755 "$d.zm-new/.bin" "$d.zm-new/.init" 2>/dev/null
+	chmod -R a+rX "$d.zm-new" 2>/dev/null
+	: > "$d.zm-new/.ready"
+	_fk_sync
+	rm -rf "$t"
+	rm -rf "$old"
+	[ -d "$d" ] && mv "$d" "$old" 2>/dev/null
+	rm -rf "$d"
+	if ! mv "$d.zm-new" "$d" 2>/dev/null; then rm -rf "$d.zm-new"; _fk_sync; return 1; fi
+	rm -f "$d/.ready"
+	_fk_put_bins "$d"
+	chmod 0755 /usr/bin/netshift /etc/init.d/netshift 2>/dev/null
+	[ -f /etc/init.d/netshift-naive ] && chmod 0755 /etc/init.d/netshift-naive 2>/dev/null
+	chmod -R a+rX "$d" 2>/dev/null
+	_fk_sync
+	rm -rf "$old"
+	_fk_sync
+	_fk_installed
+}
 _fk_enabled() { ls /etc/rc.d/S*netshift >/dev/null 2>&1; }
 FK_SB_PROCS="sing-box sing-box-core"
 _fk_sb_alive() { pidof $FK_SB_PROCS >/dev/null 2>&1; }
@@ -15436,14 +15541,99 @@ _fk_naive_auto() {
 }
 
 _fk_restore_old() {
+	local bad=/usr/lib/netshift.zm-bad
 	[ -d /usr/lib/netshift.zm-old ] || return 0
-	rm -rf /usr/lib/netshift
-	mv /usr/lib/netshift.zm-old/.bin /usr/bin/netshift 2>/dev/null
-	mv /usr/lib/netshift.zm-old/.init /etc/init.d/netshift 2>/dev/null
-	rm -f /etc/init.d/netshift-naive
-	mv /usr/lib/netshift.zm-old/.naive /etc/init.d/netshift-naive 2>/dev/null
-	mv /usr/lib/netshift.zm-old /usr/lib/netshift
+	[ -f /usr/lib/netshift.zm-old/constants.sh ] || return 0
+	# 5.202: не удаляем текущее дерево «в никуда»: сначала отодвигаем, потом возвращаем
+	# старое — если питание пропадёт и здесь, на месте останется хоть что-то целое.
+	rm -rf "$bad"
+	[ -d /usr/lib/netshift ] && mv /usr/lib/netshift "$bad" 2>/dev/null
+	[ -s /usr/lib/netshift.zm-old/.naive ] || rm -f /etc/init.d/netshift-naive
+	_fk_put_bins /usr/lib/netshift.zm-old
+	mv /usr/lib/netshift.zm-old /usr/lib/netshift 2>/dev/null
+	rm -rf "$bad"
+	_fk_sync
 	_fk_say "Вернули прежнюю версию Forkozz"
+}
+
+# 5.202: лечение Forkozz после сбоя питания. Вызывается из zm_watch (в т.ч. сразу после
+# загрузки). Разбирает то, что могло остаться от прерванной установки:
+#   zm-new без .ready — копия недописана: мусор (если он свежий, а Forkozz не установлен,
+#                       не трогаем — вдруг установка ещё идёт);
+#   zm-new с .ready   — новая версия записана целиком, доводим замену;
+#   .bin/.init/.naive внутри дерева — раскладываем по местам (питание пропало на раскладке);
+#   netshift не на месте, а zm-old есть — возвращаем прежнюю версию.
+_fk_heal_files() {
+	local nw=/usr/lib/netshift.zm-new old=/usr/lib/netshift.zm-old bad=/usr/lib/netshift.zm-bad d=/usr/lib/netshift
+	_job_running forkop && return 0
+	[ -d "$nw" ] || [ -d "$old" ] || [ -d "$bad" ] || _fk_put_need "$d" || _fk_installed || [ -s "$FK_GOOD" ] || [ -s /etc/config/netshift ] || return 0
+	# копия недописана (нет .ready) — убираем мусор; свежую не трогаем, если Forkozz не установлен
+	if [ -d "$nw" ] && [ ! -f "$nw/.ready" ]; then
+		if _fk_installed || [ -z "$(find "$nw" -maxdepth 0 -mmin -30 2>/dev/null)" ]; then
+			rm -rf "$nw"
+			_fk_sync
+		fi
+	fi
+	# новая версия записана целиком (есть .ready) — доводим замену
+	if [ -d "$nw" ] && [ -f "$nw/.ready" ]; then
+		logger -t zapret-manager "Forkozz: установка прервана сбоем питания — доводим замену файлов"
+		# на месте лежит текущая версия: отодвигаем её в zm-old (прежняя резервная копия устарела)
+		if [ -d "$d" ]; then
+			rm -rf "$old"
+			mv "$d" "$old" 2>/dev/null
+		fi
+		[ -d "$d" ] || mv "$nw" "$d" 2>/dev/null
+		_fk_sync
+	fi
+	# дерево на месте, но бинарник и init остались внутри — раскладываем по местам
+	if _fk_put_need "$d"; then
+		logger -t zapret-manager "Forkozz: установка прервана сбоем питания — раскладываем файлы"
+		_fk_put_bins "$d"
+		chmod 0755 /usr/bin/netshift /etc/init.d/netshift 2>/dev/null
+		[ -f /etc/init.d/netshift-naive ] && chmod 0755 /etc/init.d/netshift-naive
+		chmod -R a+rX "$d" 2>/dev/null
+		_fk_sync
+	fi
+	rm -f "$d/.ready"
+	if _fk_installed; then
+		# 5.205: держим на флеше проверенную копию движка — из неё же лечим, если файлы пропадут
+		_fk_good_need && _fk_good_save
+		# установка дошла до конца — прежняя версия больше не нужна.
+		# 30 минут не трогаем: вдруг установка ещё идёт (её запускают и не через задание).
+		if [ -d "$old" ] && [ -z "$(find "$old" -maxdepth 0 -mmin -30 2>/dev/null)" ]; then
+			rm -rf "$old"
+			_fk_sync
+		fi
+		if [ -d "$bad" ]; then
+			rm -rf "$bad"
+			_fk_sync
+		fi
+		return 0
+	fi
+	if [ -d "$old" ] && [ -f "$old/constants.sh" ]; then
+		logger -t zapret-manager "Forkozz: файлы пропали после сбоя питания — возвращаем прежнюю версию"
+		_fk_restore_old
+		rm -rf "$nw" "$bad"
+		_fk_sync
+	elif [ -d "$old" ] && [ -z "$(find "$old" -maxdepth 0 -mmin -30 2>/dev/null)" ]; then
+		# битый zm-old (нет constants.sh) восстановить нечем — просто убираем
+		rm -rf "$old"
+		_fk_sync
+	fi
+	# 5.205: файлы движка пропали или повреждены (обрыв питания при обновлении патчей, сбой флеша):
+	# возвращаем проверенную копию, а если её нет — ставим Forkozz заново (настройки на месте).
+	if ! _fk_installed && [ -s /etc/config/netshift ]; then
+		if [ -s "$FK_GOOD" ] && _fk_good_restore; then
+			logger -t zapret-manager "Forkozz: файлы движка пропали — восстановили из резервной копии"
+			rm -rf "$nw" "$bad"
+			_fk_sync
+		elif [ -n "$(_fk_sb_ver)" ] && ! _job_running forkop && [ -z "$(find "$JOBS_DIR/fk.reinst" -mmin -30 2>/dev/null)" ]; then
+			: > "$JOBS_DIR/fk.reinst"
+			logger -t zapret-manager "Forkozz: файлы движка пропали, резервной копии нет — ставим заново"
+			job_start forkop do_fk_install reinstall >/dev/null 2>&1
+		fi
+	fi
+	return 0
 }
 
 _fk_sb_pkg_switch() {
@@ -15970,7 +16160,7 @@ _fk_subck_patch() {
 			grep -q -- '--header "X-HWID: \$req_hwid"' "$f" || { rm -f "$b"; return 0; }
 		sed -i 's/^_wget_subscription_request() {$/zm__wget_subscription_request_raw() {/' "$f"
 	fi
-	grep -q '^zm__wget_subscription_request_raw() {$' "$f" || { cat "$b" > "$f"; rm -f "$b"; return 0; }
+	grep -q '^zm__wget_subscription_request_raw() {$' "$f" || { _fk_put_file "$f" < "$b"; rm -f "$b"; return 0; }
 	cat >> "$f" << 'ZM_FK_SUBCK_EOF'
 # zm-subck-begin 1
 zm_subck_host() {
@@ -16024,8 +16214,9 @@ ZM_FK_SUBCK_EOF
 		rm -f "$b"
 		logger -t zapret-manager "$(_fk_name): подписки за проверкой cookie качаются через curl"
 	else
-		cat "$b" > "$f"; rm -f "$b"
+		_fk_put_file "$f" < "$b"; rm -f "$b"
 	fi
+	_fk_sync
 	return 0
 }
 
@@ -16053,10 +16244,11 @@ _fk_hdr_patch() {
 			rm -f "$b"
 			logger -t zapret-manager "$(_fk_name): серверы подписки показываются как в приложении — каждый пункт под своим именем"
 		else
-			cat "$b" > "$f"; rm -f "$b"
+			_fk_put_file "$f" < "$b"; rm -f "$b"
 		fi
 		rm -f "$t.jq" "$t.json"
 	fi
+	_fk_sync
 	_fk_wspath_patch
 	return 0
 }
@@ -16076,9 +16268,10 @@ _fk_wspath_patch() {
 		rm -f "$b"
 		logger -t zapret-manager "$(_fk_name): серверы WebSocket с путём вида /путь?ed=… больше не теряют путь"
 	else
-		cat "$b" > "$f"; rm -f "$b"
+		_fk_put_file "$f" < "$b"; rm -f "$b"
 	fi
 	rm -f "$t.jq" "$t.json"
+	_fk_sync
 	return 0
 }
 
@@ -16987,7 +17180,7 @@ ZM_FK_DESYNC_EOF
 			}
 			{ print }
 			END { exit c == 1 ? 0 : 1 }' "$k" > "$k.zm-desync" &&
-		sh -n "$k.zm-desync" && cat "$k.zm-desync" > "$k" && new=1
+		sh -n "$k.zm-desync" && _fk_put_file "$k" < "$k.zm-desync" && new=1
 		rm -f "$k.zm-desync"
 	fi
 	if [ -n "$new" ] && command -v nft >/dev/null 2>&1; then
@@ -17783,6 +17976,28 @@ do_fk_install() {
 	fi
 
 	_fk_say "Копируем файлы движка Forkozz в систему"
+	# 5.202: новая версия пишется целиком в сторону (zm-new) и только потом заменяет
+	# старую. Пока она не записана и не сброшена на флеш (sync), старая остаётся как
+	# была — пропадание питания посреди установки не оставляет роутер без Forkozz.
+	# .ready внутри zm-new — признак, что копия записана полностью.
+	rm -rf /usr/lib/netshift.zm-new
+	mkdir -p /usr/lib/netshift.zm-new /etc/netshift || true
+	if ! cp -R "$src/usr/lib/." /usr/lib/netshift.zm-new/ ||
+		! cp "$src/usr/bin/netshift" /usr/lib/netshift.zm-new/.bin ||
+		! cp "$src/etc/init.d/netshift" /usr/lib/netshift.zm-new/.init ||
+		! { [ ! -f "$src/etc/init.d/netshift-naive" ] || cp "$src/etc/init.d/netshift-naive" /usr/lib/netshift.zm-new/.naive; } ||
+		! cp "$src/etc/config/netshift" /usr/lib/netshift.zm-new/default.config ||
+		! chmod 0755 /usr/lib/netshift.zm-new/.bin /usr/lib/netshift.zm-new/.init ||
+		! chmod -R a+rX /usr/lib/netshift.zm-new ||
+		! { : > /usr/lib/netshift.zm-new/.ready; }; then
+		rm -rf /usr/lib/netshift.zm-new
+		rm -rf "$tmp"
+		_fk_resume "$was_en" "$was_run"
+		echo "ОШИБКА: файлы не записались — похоже, кончилась память"
+		return 1
+	fi
+	_fk_sync
+	# старая резервная копия (если осталась от прошлого раза) — заменим своей
 	rm -rf /usr/lib/netshift.zm-old
 	if [ -d /usr/lib/netshift ]; then
 		mv /usr/lib/netshift /usr/lib/netshift.zm-old
@@ -17791,21 +18006,19 @@ do_fk_install() {
 		[ -f /etc/init.d/netshift-naive ] && mv /etc/init.d/netshift-naive /usr/lib/netshift.zm-old/.naive
 	fi
 	rm -f /etc/init.d/netshift-naive
-	mkdir -p /usr/lib/netshift /etc/netshift
-	if ! cp -R "$src/usr/lib/." /usr/lib/netshift/ ||
-		! cp "$src/usr/bin/netshift" /usr/bin/netshift ||
-		! cp "$src/etc/init.d/netshift" /etc/init.d/netshift ||
-		! { [ ! -f "$src/etc/init.d/netshift-naive" ] || cp "$src/etc/init.d/netshift-naive" /etc/init.d/netshift-naive; } ||
-		! cp "$src/etc/config/netshift" /usr/lib/netshift/default.config; then
+	if ! mv /usr/lib/netshift.zm-new /usr/lib/netshift; then
+		echo "ОШИБКА: не удалось заменить файлы Forkozz — возвращаем прежнюю версию"
 		_fk_restore_old
+		rm -rf /usr/lib/netshift.zm-new
 		rm -rf "$tmp"
 		_fk_resume "$was_en" "$was_run"
-		echo "ОШИБКА: файлы не записались — похоже, кончилась память"
 		return 1
 	fi
-	chmod 0755 /usr/bin/netshift /etc/init.d/netshift
+	rm -f /usr/lib/netshift/.ready
+	_fk_put_bins /usr/lib/netshift
 	[ -f /etc/init.d/netshift-naive ] && chmod 0755 /etc/init.d/netshift-naive
 	chmod -R a+rX /usr/lib/netshift
+	_fk_sync
 	_fk_fast_patch
 	_fk_mlkem_patch
 	_fk_serial_patch
@@ -17824,6 +18037,7 @@ do_fk_install() {
 	_fk_hdr_patch
 	_fk_dnslan_patch noreload
 	_fk_dnsloop_patch noreload
+	_fk_sync
 	rm -rf "$tmp"
 
 	if [ ! -s /etc/config/netshift ]; then
@@ -17843,6 +18057,7 @@ do_fk_install() {
 	fi
 	chmod 0644 /etc/config/netshift
 	_fk_log_default
+	_fk_sync
 
 	if ! _fk_device_setup; then
 		if [ -d /usr/lib/netshift.zm-old ]; then
@@ -17852,7 +18067,6 @@ do_fk_install() {
 		fi
 		return 1
 	fi
-	rm -rf /usr/lib/netshift.zm-old
 	echo "$tag" > "$FK_MARK"
 	rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* /var/luci-indexcache* 2>/dev/null
 
@@ -17866,6 +18080,9 @@ do_fk_install() {
 		_fk_wait_up 90 || echo "!! Forkozz не запустился — нажмите «Проверить»"
 		_fk_fwd_sync
 	fi
+	rm -rf /usr/lib/netshift.zm-old
+	_fk_sync
+	_fk_good_save
 	if [ "$mode" = reinstall ] && [ "$fresh" = 0 ]; then
 		_fk_say "Готово: Forkozz $tag переустановлен, настройки сохранены"
 	elif [ "$fresh" = 1 ]; then
@@ -18010,7 +18227,7 @@ do_fk_remove() {
 		/etc/init.d/cron restart >/dev/null 2>&1
 	fi
 	_zm_wipe $FK_FILES "$JOBS_DIR/netshift-src" $(_fk_naive_own) \
-		"$FK_MARK" "$ZM_STATE_DIR/latest.netshift" "$ZM_STATE_DIR"/fk.sub.* "$ZM_STATE_DIR"/fk.fell* "$ZM_STATE_DIR"/fk.home.* "$ZM_STATE_DIR"/fk.grp.* "$ZM_STATE_DIR"/fk.pin.* "$FK_AG_FILE" "$JOBS_DIR/fk.ag.try" "$ZM_STATE_DIR/fk.dnsfo" "$ZM_STATE_DIR/fk.watch" "$ZM_STATE_DIR/fk.zash.fail" "$FK_EXT_FAIL" "$FK_NAIVE_FAIL" "$JOBS_DIR/netshift.conf.bak" \
+		"$FK_MARK" "$ZM_STATE_DIR/latest.netshift" "$ZM_STATE_DIR"/fk.sub.* "$ZM_STATE_DIR"/fk.fell* "$ZM_STATE_DIR"/fk.home.* "$ZM_STATE_DIR"/fk.grp.* "$ZM_STATE_DIR"/fk.pin.* "$FK_AG_FILE" "$JOBS_DIR/fk.ag.try" "$ZM_STATE_DIR/fk.dnsfo" "$ZM_STATE_DIR/fk.watch" "$ZM_STATE_DIR/fk.zash.fail" "$FK_GOOD" "$FK_GOOD_VER" "$JOBS_DIR/fk.reinst" "$FK_EXT_FAIL" "$FK_NAIVE_FAIL" "$JOBS_DIR/netshift.conf.bak" \
 		"$JOBS_DIR"/fk.heal* "$JOBS_DIR"/fk-* "$JOBS_DIR"/fkdns.* "$JOBS_DIR/forkop-svc.out" "$JOBS_DIR/forkop-sb.json" "$JOBS_DIR/forkop-lists.out" &&
 		echo "   ✓ Файлы, настройки, кэш и задания расписания удалены" || rc=1
 	if [ "$sbmode" = keep ]; then _fk_sb_park; else _fk_sb_purge || rc=1; fi
@@ -19642,6 +19859,7 @@ zm_watch() {
 	_test_recover >/dev/null 2>&1
 	_zm_net_orphan && _zm_net_restore force >/dev/null 2>&1
 	_zm_alloff_on && return 0
+	_fk_heal_files
 	if ! _fk_installed || ! _fk_foreign; then
 		_fk_installed && [ ! -d /etc/sing-box ] && mkdir -p /etc/sing-box
 		_fk_watch
@@ -19666,6 +19884,7 @@ zm_watch() {
 		_fk_ru_watch
 		_fk_rs_watch
 		_fk_autogrp_watch
+		_fk_sync
 		if _fk_installed && _fk_enabled && _fk_up && _fk_fip_stale && ! _job_running forkop && [ -z "$(find "$JOBS_DIR/fk.fip.try" -mmin -30 2>/dev/null)" ]; then
 			: > "$JOBS_DIR/fk.fip.try"
 			logger -t zapret-manager "$(_fk_name): пул Fake IP изменился — перезапускаем"
@@ -55849,8 +56068,9 @@ function warnDialog(o) {
 		cb.addEventListener('change', sync);
 		var ico = o.kind === 'info' ? 'i' : '!';
 		function li(it) {
-			return E('li', it[3] ? { 'class': 'zm-wn-' + it[3] } : {}, [ E('i', { 'aria-hidden': 'true' }, it[2] || ico), E('div', {}, [ E('b', {}, it[0]), it[1] ? E('span', {}, ' — ' + it[1]) : '' ]) ]);
+			return E('li', it[3] ? { 'class': 'zm-wn-' + it[3] } : {}, [ E('i', { 'aria-hidden': 'true' }, it[2] || ico), E('div', {}, it[1] ? [ E('b', {}, it[0]), E('span', {}, ' — ' + it[1]) ] : [ it[0] ]) ]);
 		}
+
 		wrap = E('div', { 'class': 'zm-dlg-wrap zm-wn-wrap', 'role': 'dialog', 'aria-modal': 'true', 'aria-labelledby': id + '-t',
 			'click': function(ev) { if (ev.target === wrap && !o.info) close(false); } }, [
 			E('div', { 'class': 'zm-card zm-dlg zmw-modal zm-wn' + (o.kind === 'info' ? ' zm-wn-info' : ''), 'tabindex': '-1' }, [
@@ -55894,20 +56114,37 @@ function warnOnce(key, open) {
 // Торрент-переключатели (Steer, Forkozz, Podkop) не дают 100% защиты от P2P-трафика.
 // Одноразовое полноэкранное предупреждение с галочкой — как у остальных warn-окон.
 function torrentWarn() {
-	return warnOnce('warn_torrent', function() {
+	return warnOnce('warn_torrent2', function() {
 		return warnDialog({
-			title: 'Торренты — не полная защита',
-			lead: 'Переключатель помогает торрент-трафику идти нужным путём, но 100% гарантии не даёт: часть P2P-трафика всё равно может пройти мимо него.',
-			items: [
-				[ 'Обновления игр и Windows', 'загрузка игр из сети идёт теми же портами и протоколами, что и торренты — по признакам трафика их не отличить' ],
-				[ 'Списки из раздела «Сервисы»', 'в них есть адреса хостингов и CDN: OVH, DigitalOcean, Amazon CloudFront, Hetzner, Cloudflare, H.O.D.C.A. — трафик на них идёт по правилам этих списков, и торрент может уйти в туннель или мимо него' ],
-				[ 'Шифрованный обмен', 'ядро узнаёт торренты только по признакам (uTP, DHT, трекеры): часть обмена может остаться незамеченной' ]
+			title: 'Важно: маршрутизация торрент-трафика',
+			lead: 'Переключатель не гарантирует 100% изоляцию торрент-трафика.',
+			groups: [
+				{ title: 'Почему это происходит:', items: [
+					[ 'Обновления игр и Windows', 'Могут использовать те же порты и протоколы, что и торренты.' ],
+					[ 'Списки в разделе «Сервисы»', 'Хостинги и CDN (OVH, DigitalOcean, Amazon CloudFront, Hetzner, Cloudflare, H.O.D.C.A. и другие) могут использоваться торрент-клиентами. В таком случае трафик пойдёт по правилам соответствующих списков.' ],
+					[ 'Шифрование и скрытые соединения', 'uTP, DHT, трекеры и шифрование могут мешать распознаванию части торрент-соединений.' ],
+					[ 'Flow offloading', 'Включённое ускорение сетевого трафика может обходить механизмы маршрутизации и мешать правильной обработке соединений.' ]
+				] },
+				{ title: 'Рекомендации:', items: [
+					[ 'Выключайте торрент-клиент, когда он не нужен.', null, '→' ],
+					[ 'Проверьте списки в разделе «Сервисы».', null, '→' ],
+					[ 'Для более предсказуемой маршрутизации отключите Flow offloading.', null, '→' ]
+				] }
 			],
-			tip: { title: 'Если нужна гарантия:', text: 'выключите торрент-клиент, пока он не нужен, и проверьте, не отмечены ли в «Сервисах» хостинги и CDN.' },
 			check: 'Понял: 100% защиты от торрент-трафика нет',
 			okText: 'Понятно'
 		});
 	});
+}
+
+// Та же подсказка, но при открытии страницы — для тех, у кого переключатель
+// уже включён (в т.ч. до этой версии). Один раз за сессию: если окно закрыть
+// без галочки, повторно оно не появится до перезагрузки страницы.
+var _torrentWarnAuto = false;
+function torrentWarnAuto() {
+	if (_torrentWarnAuto) return Promise.resolve(false);
+	_torrentWarnAuto = true;
+	return torrentWarn();
 }
 
 var TS_CMD = 'netsh int tcp set global timestamps=enabled';
@@ -56474,6 +56711,7 @@ return baseclass.extend({
 	warnDialog: warnDialog,
 	warnOnce: warnOnce,
 	torrentWarn: torrentWarn,
+	torrentWarnAuto: torrentWarnAuto,
 	warnSeen: warnSeen,
 	copyText: copyText,
 	uiFlagSet: uiFlagSet,
@@ -60706,6 +60944,7 @@ return view.extend({
 				: 'Адрес сервиса живёт в туннеле столько, сколько разрешает DNS-ответ (часто минуту). Если приложение подвисает — поставьте 5 или 15 минут.'));
 			var v21 = !data.version || !verLt(String(data.version), '2.1.0'), need = v21 ? '' : data.pin ? ' В закреплённом ядре steer ' + data.version + ' этого нет — есть в последней версии («Сменить версию» в карточке Steer).' : ' Нужно ядро steer 2.1 — обновите его в карточке ядра.';
 			var tor = data.torrent || 'allow';
+			if (tor !== 'allow') zm.torrentWarnAuto();
 			var srsLim = (tor !== 'allow' || data.quic === 'block')
 				? ' Правила из наборов (srs) этот режим пока не получают: ядро steer принимает его только у правил с доменами, префиксами и у устройств целиком.'
 				: '';
@@ -81410,6 +81649,7 @@ return view.extend({
 					all: 'QUIC выключен во всей сети — и через VPN, и напрямую: приложения сразу переходят на обычный HTTPS. Помогает, если какие-то сервисы через раз открываются мимо VPN.' }[qm], 0));
 			} else miscCard.appendChild(sw(draft.quic_off, 'Отключить QUIC для выбранных сервисов', 'Приложения перейдут на обычный HTTPS — через сервер так стабильнее.', function() { set('quic_off', !draft.quic_off); }));
 			miscCard.appendChild(sw(draft.excl_bt, 'Торренты — напрямую', 'Трафик BitTorrent пойдёт мимо VPN, даже если устройство выбрано в секции. Некоторые сервисы блокируют подписку, заметив торренты.', function() { if (draft.excl_bt) { set('excl_bt', false); return; } zm.torrentWarn().then(function(ok) { if (ok) set('excl_bt', true); }); }));
+			if (draft.excl_bt) zm.torrentWarnAuto();
 			if (draft.excl_bt) {
 				miscCard.appendChild(row('Порт торрент-клиента', inp('bt_ports', '51413', 160, 'необязательно')));
 				miscCard.appendChild(hint('Зашифрованные соединения и DHT по протоколу не распознать — укажите порт из настроек клиента (qBittorrent: «Соединение»), и они тоже пойдут мимо VPN.', 0));
@@ -84353,6 +84593,7 @@ function mainCard(st, draw) {
 	var QUIC_MODES = [ [ 0, 'Не отключать' ], [ 1, 'Отключить' ] ];
 	var DNS_MODES = [ [ 'quad9', 'DoH Quad9' ], [ 'provider', 'DNS провайдера' ], [ 'yandex', 'UDP Яндекс' ] ];
 	function paintSet() {
+		if (S.bt && S.bt !== 'off') zm.torrentWarnAuto();
 		fillTiles(btBox, BT_MODES, S.bt, function(v) {
 			var go = function() { S.bt = v; paintSet(); saveAll('BitTorrent: ' + tileText(BT_MODES, v).toLowerCase()); };
 			if (v === 'off') { go(); return; }
