@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.214
+# Version: 5.215
 ZM_VERSION_EOF
 set -e
 
@@ -37554,9 +37554,40 @@ _st_mq_b64hex() {   # hex → base64 одной строкой (только т�
 			print r
 		}'
 }
-_st_mq_kind() {   # чем создаём ключ P-256: openssl | mbedtls (gen_key + cert_req) | пусто
+_st_mq_hexf() {   # файл → hex одной строкой: hexdump (в busybox OpenWrt он есть, а od и base64 — нет)
+	local f="$1" h=""
+	[ -s "$f" ] || return 0
+	if command -v hexdump >/dev/null 2>&1; then h="$(hexdump -v -e '1/1 "%02x"' "$f" 2>/dev/null | tr -d ' \n')"
+	elif command -v od >/dev/null 2>&1; then h="$(od -An -v -tx1 "$f" 2>/dev/null | tr -d ' \n')"
+	fi
+	printf '%s' "$h"
+}
+_st_mq_b64d() {   # base64 (одной строкой) → hex: в OpenWrt busybox нет base64 -d, поэтому сами на awk
+	printf '%s' "$1" | tr -d '\r\n \t' | awk '
+		BEGIN { b6 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; hx = "0123456789abcdef" }
+		{ s = s $0 }
+		END {
+			gsub(/[^A-Za-z0-9+\/]/, "", s)
+			n = length(s); out = ""
+			for (i = 1; i <= n; i += 4) {
+				v1 = index(b6, substr(s, i, 1)) - 1
+				v2 = (i + 1 <= n) ? index(b6, substr(s, i + 1, 1)) - 1 : 0
+				v3 = (i + 2 <= n) ? index(b6, substr(s, i + 2, 1)) - 1 : 0
+				v4 = (i + 3 <= n) ? index(b6, substr(s, i + 3, 1)) - 1 : 0
+				if (v1 < 0 || v2 < 0 || v3 < 0 || v4 < 0) exit 1
+				b1 = v1 * 4 + int(v2 / 16); b2 = (v2 % 16) * 16 + int(v3 / 4); b3 = (v3 % 4) * 64 + v4
+				out = out substr(hx, int(b1 / 16) + 1, 1) substr(hx, b1 % 16 + 1, 1)
+				if (i + 2 <= n) out = out substr(hx, int(b2 / 16) + 1, 1) substr(hx, b2 % 16 + 1, 1)
+				if (i + 3 <= n) out = out substr(hx, int(b3 / 16) + 1, 1) substr(hx, b3 % 16 + 1, 1)
+			}
+			if (out == "") exit 1
+			print out
+		}'
+}
+
+_st_mq_kind() {   # чем создаём ключ P-256: openssl | mbedtls (gen_key) | пусто
 	if command -v openssl >/dev/null 2>&1; then echo openssl; return 0; fi
-	if command -v gen_key >/dev/null 2>&1 && command -v cert_req >/dev/null 2>&1; then echo mbedtls; return 0; fi
+	if command -v gen_key >/dev/null 2>&1; then echo mbedtls; return 0; fi
 	return 1
 }
 _st_mq_keygen_openssl() {   # $1 — путь к openssl; кладёт M_PRIV/M_PUB: SEC1 DER 121 Б → base64, SPKI DER 91 Б → base64
@@ -37588,35 +37619,54 @@ _st_mq_keygen_openssl() {   # $1 — путь к openssl; кладёт M_PRIV/M_
 	rm -f "$pem" "$der" "$pder"
 	return 0
 }
-_st_mq_keygen_mbedtls() {   # gen_key + cert_req из mbedtls-util: те же 121 Б SEC1 DER и 91 Б SPKI DER, что у openssl
-	local gk cr pem der hex pubhex pre
+_st_mq_keygen_mbedtls() {   # gen_key (+ cert_req запасным путём): те же 121 Б SEC1 DER и 91 Б SPKI DER, что у openssl
+	local gk cr pem der out b64 hex x y pubhex pre
 	pre='3059301306072a8648ce3d020106082a8648ce3d030107034200'
 	gk="$(command -v gen_key 2>/dev/null)"; cr="$(command -v cert_req 2>/dev/null)"
-	[ -n "$gk" ] && [ -n "$cr" ] || return 1
+	[ -n "$gk" ] || return 1
 	pem="$ST_MASQUE_DIR/key.$$.pem"; der="$ST_MASQUE_DIR/key.$$.priv.der"
 	rm -f "$pem" "$der"
-	# gen_key печатает приватный ключ (D, X, Y) в stdout — глушим, чтобы он не утёк в лог и панель
-	( umask 077; "$gk" type=ec ec_curve=secp256r1 filename="$der" format=der ) >/dev/null 2>&1
+	# gen_key печатает приватный ключ (D, X, Y) в stdout — перехватываем в переменную и наружу не отдаём
+	out="$( ( umask 077; "$gk" type=ec ec_curve=secp256r1 filename="$der" format=der ) 2>/dev/null )"
 	[ -s "$der" ] || { rm -f "$der"; echo "   gen_key не создал ключ P-256"; return 1; }
-	# Свой открытый ключ gen_key не отдаёт — берём SPKI из CSR, который делает cert_req (он умеет только PEM)
-	( umask 077; "$cr" filename="$der" output_file="$pem" subject_name=CN=zm ) >/dev/null 2>&1
-	[ -s "$pem" ] || { rm -f "$der" "$pem"; echo "   cert_req не сделал CSR для ключа P-256"; return 1; }
-	# CSR PEM → DER → hex; SPKI P-256 узнаём по фиксированному префиксу (26 Б) и берём 91 Б = 182 hex-символа
-	hex="$(grep -v -- '-----' "$pem" 2>/dev/null | tr -d '\r\n ' | base64 -d 2>/dev/null | od -An -v -tx1 2>/dev/null | tr -d ' \n')"
-	pubhex="$(printf '%s' "$hex" | awk -v pre="$pre" '{ t = tolower($0); i = index(t, pre); if (i < 1) exit 1; print substr(t, i, 182) }')"
-	rm -f "$pem"
+	# Открытый ключ — из X_Q/Y_Q, которые gen_key печатает: hex без ведущих нулей, добиваем до 32 Б.
+	# SPKI P-256 = префикс (26 Б) + 04 + X (32 Б) + Y (32 Б) = 91 Б.
+	pubhex="$(printf '%s\n' "$out" | awk -v pre="$pre" '
+		{ l = $1; v = $2 }
+		l == "X_Q:" { x = v } l == "Y_Q:" { y = v }
+		END {
+			x = tolower(x); y = tolower(y)
+			gsub(/[^0-9a-f]/, "", x); gsub(/[^0-9a-f]/, "", y)
+			if (x == "" || y == "") exit 1
+			while (length(x) < 64) x = "0" x
+			while (length(y) < 64) y = "0" y
+			if (length(x) != 64 || length(y) != 64) exit 1
+			print pre "04" x y
+		}')"
+	out=""
+	# Запасной путь, если в выводе gen_key не нашлось X_Q/Y_Q: SPKI из CSR, который делает cert_req (он умеет только PEM)
+	if [ -z "$pubhex" ] && [ -n "$cr" ]; then
+		( umask 077; "$cr" filename="$der" output_file="$pem" subject_name=CN=zm ) >/dev/null 2>&1
+		if [ -s "$pem" ]; then
+			b64="$(grep -v -- '-----' "$pem" 2>/dev/null | tr -d '\r\n \t')"
+			hex="$(_st_mq_b64d "$b64")"
+			pubhex="$(printf '%s' "$hex" | awk -v pre="$pre" '{ t = tolower($0); i = index(t, pre); if (i < 1) exit 1; print substr(t, i, 182) }')"
+		fi
+		rm -f "$pem"
+	fi
 	case "$pubhex" in
 		"$pre"*) [ "${#pubhex}" = 182 ] || pubhex="" ;;
 		*) pubhex="" ;;
 	esac
-	if [ -z "$pubhex" ]; then rm -f "$der"; echo "   в CSR не найден открытый ключ P-256"; return 1; fi
+	if [ -z "$pubhex" ]; then rm -f "$der"; echo "   не удалось получить открытый ключ P-256 из gen_key"; return 1; fi
 	M_PRIV="$(_st_masque_b64f "$der" "")"
+	[ -n "$M_PRIV" ] || M_PRIV="$(_st_mq_b64hex "$(_st_mq_hexf "$der")")"
 	M_PUB="$(_st_mq_b64hex "$pubhex")"
 	rm -f "$der"
 	return 0
 }
 _st_masque_keygen() {
-	local kind tool
+	local kind
 	kind="$(_st_mq_kind)"
 	if [ -z "$kind" ]; then
 		# openssl-util тянет libopenssl3 (≈1.7 МБ флеша), а mbedtls-util — ≈33 КБ, и libmbedtls обычно уже стоит (wpad-mbedtls)
@@ -37634,17 +37684,28 @@ _st_masque_keygen() {
 		_st_ssl_track "/tmp/zm-ssl-before.$$"
 		kind="$(_st_mq_kind)"
 	fi
-	[ -n "$kind" ] || { echo "   нет ни openssl, ни mbedtls-util (gen_key/cert_req) — ключ P-256 создать нечем"; return 1; }
 	mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
 	M_PRIV=""; M_PUB=""
 	if [ "$kind" = openssl ]; then
-		tool="$(command -v openssl 2>/dev/null)"
-		_st_mq_keygen_openssl "$tool" || { M_PRIV=""; M_PUB=""; return 1; }
+		_st_mq_keygen_openssl "$(command -v openssl 2>/dev/null)" || { M_PRIV=""; M_PUB=""; return 1; }
+	elif [ "$kind" = mbedtls ]; then
+		if ! _st_mq_keygen_mbedtls; then
+			# gen_key не смог — последний шанс: openssl-util
+			echo "   mbedtls-util не смог создать ключ — пробуем openssl-util"
+			_st_ssl_snap "/tmp/zm-ssl-before.$$"
+			$INSTALL openssl-util >&2 || true
+			_st_ssl_track "/tmp/zm-ssl-before.$$"
+			_st_mq_keygen_openssl "$(command -v openssl 2>/dev/null)" || { M_PRIV=""; M_PUB=""; return 1; }
+		fi
 	else
-		_st_mq_keygen_mbedtls || { M_PRIV=""; M_PUB=""; return 1; }
+		echo "   нет ни openssl, ни mbedtls-util (gen_key) — ключ P-256 создать нечем"; return 1
 	fi
 	if [ -z "$M_PRIV" ] || [ -z "$M_PUB" ]; then
-		if command -v base64 >/dev/null 2>&1; then echo "   $kind не отдал ключ P-256"; else echo "   $kind не отдал ключ P-256 — на роутере нет base64, поставьте coreutils-base64"; fi
+		if command -v base64 >/dev/null 2>&1 || command -v hexdump >/dev/null 2>&1 || command -v od >/dev/null 2>&1; then
+			echo "   $kind не отдал ключ P-256"
+		else
+			echo "   $kind не отдал ключ P-256 — на роутере нет ни base64, ни hexdump, ни od: ключ не во что перевести"
+		fi
 		M_PRIV=""; M_PUB=""
 		return 1
 	fi
