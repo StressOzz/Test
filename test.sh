@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.216
+# Version: 5.217
 ZM_VERSION_EOF
 set -e
 
@@ -7694,31 +7694,10 @@ _fw_commit() {
 }
 _st_own() { mkdir -p "$ST_DIR"; grep -qxF "$1" "$ST_OWNED" 2>/dev/null || echo "$1" >> "$ST_OWNED"; }
 _st_owns() { grep -qxF "$1" "$ST_OWNED" 2>/dev/null; }
-_st_ssl_snap() { [ -n "${1:-}" ] && _awg_pkg_list "$1" 2>/dev/null; return 0; }
 _st_ssl_name() {   # какой пакет-помощник для ключа P-256 мы поставили (установки до 5.214 — openssl-util)
 	local p=""
 	[ -f "$ST_SSL_NAME" ] && read -r p < "$ST_SSL_NAME" 2>/dev/null
 	case "$p" in openssl-util|mbedtls-util) printf '%s' "$p" ;; *) printf '%s' openssl-util ;; esac
-}
-_st_ssl_track() {   # $1 — список пакетов, снятый до установки помощника (openssl-util или mbedtls-util)
-	local b="${1:-}" now="/tmp/zm-ssl-pkg.$$" new hp hit=""
-	[ -s "$b" ] || { rm -f "$b"; return 0; }
-	_awg_pkg_list "$now" 2>/dev/null
-	[ -s "$now" ] || { rm -f "$b" "$now"; return 0; }
-	new="$(grep -vxF -f "$b" "$now" 2>/dev/null | grep . | LC_ALL=C sort -u)"
-	rm -f "$b" "$now"
-	for hp in $ST_SSL_HELPERS; do
-		printf '%s\n' "$new" | grep -qx "$hp" && hit="$hp"
-	done
-	[ -n "$hit" ] || return 0
-	mkdir -p "$ST_DIR" 2>/dev/null
-	{ cat "$ST_SSL_DEPS" 2>/dev/null; printf '%s\n' "$new"; } | awk 'NF && !s[$0]++' > "$ST_SSL_DEPS.zm" &&
-		mv -f "$ST_SSL_DEPS.zm" "$ST_SSL_DEPS"
-	chmod 644 "$ST_SSL_DEPS" 2>/dev/null
-	printf '%s\n' "$hit" > "$ST_SSL_NAME" 2>/dev/null
-	chmod 644 "$ST_SSL_NAME" 2>/dev/null
-	_st_own "pkg $hit"
-	return 0
 }
 _st_ssl_orphan() {   # 0 — пакет $1 стоит, но больше никому не нужен (пакеты-помощники для ключа P-256, которые мы убираем, не в счёт)
 	local p="${1:-}" u
@@ -7729,13 +7708,16 @@ _st_ssl_orphan() {   # 0 — пакет $1 стоит, но больше ник�
 _st_ssl_purge() {   # убрать пакет-помощник и то, что приехало с ним, если это больше никому не нужно
 	local p pass=0 gone rc=0 hp
 	[ -s "$ST_SSL_DEPS" ] || return 0
-	for hp in $ST_SSL_HELPERS; do
-		_pkg_is_installed "$hp" || continue
+	# снимаем только тот помощник, который ставили мы (а не тот, что стоял у человека до нас)
+	hp="$(_st_ssl_name)"
+	if _pkg_is_installed "$hp"; then
+		# он ещё кому-то нужен — не трогаем ничего, список оставляем на повтор
+		_st_ssl_orphan "$hp" || return 1
 		_zm_pkg_purge "$hp" >/dev/null 2>&1 || rc=1
-		# помощник остался — зависимость не трогаем, иначе он сам сломается; список оставляем на повтор
+		# помощник остался — зависимость не трогаем, иначе он сам сломается
 		_pkg_is_installed "$hp" && rc=1
 		[ "$rc" = 0 ] || return 1
-	done
+	fi
 	# apk сам снимает осиротевшие зависимости; на opkg их приходится убирать по одной и только ненужные
 	while [ "$pass" -lt 4 ]; do
 		pass=$((pass + 1)); gone=0
@@ -7751,7 +7733,10 @@ _st_ssl_purge() {   # убрать пакет-помощник и то, что �
 }
 _st_ssl_trace() {   # что показать «Очистке» как хвосты Steer: пакет-помощник и осиротевшая библиотека
 	local hp
-	for hp in $ST_SSL_HELPERS; do _pkg_is_installed "$hp" && echo "pkg:$hp"; done
+	# без списка установленного нами помощника хвостов Steer тут нет
+	[ -s "$ST_SSL_DEPS" ] || return 0
+	hp="$(_st_ssl_name)"
+	_pkg_is_installed "$hp" && echo "pkg:$hp"
 	for hp in $ST_SSL_LIBS; do _st_ssl_orphan "$hp" && echo "dep:$hp"; done
 	return 0
 }
@@ -37686,12 +37671,6 @@ _st_mq_keygen_awk() {   # ключ P-256 на busybox awk: /dev/urandom + awk, �
 		out="$(awk -v D="$hex" '
 # P-256 (secp256r1) keygen на busybox awk: d из -v D=<64 hex> → печатает d, X, Y (hex)
 # Только целочисленная арифметика в double (лимбы 16 бит, произведения < 2^53): без пакетов.
-function norm(t, n,   i, x, r) {
-	for (i = 0; i < n; i++) {
-		x = t[i]; r = x % 65536; if (r < 0) r += 65536
-		t[i] = r; t[i+1] += (x - r) / 65536
-	}
-}
 function geqp(a,   i) {
 	for (i = 15; i >= 0; i--) {
 		if (a[i] > P[i]) return 1
@@ -37710,25 +37689,35 @@ function subp(a,   i, x, br) {
 function cp(a, b,   i) { for (i = 0; i < 16; i++) b[i] = a[i] }
 function zero(a,   i) { for (i = 0; i < 16; i++) a[i] = 0 }
 function isz(a,   i) { for (i = 0; i < 16; i++) if (a[i] != 0) return 0; return 1 }
-function fmul(a, b, r,   t, i, j, ai, W, H, x, h, c, rr, any) {
-	for (i = 0; i < 34; i++) t[i] = 0
+function fmul(a, b, r,   t, i, j, ai, W, x, h, c, q, rr, pass) {
+	for (i = 0; i < 32; i++) t[i] = 0
 	for (i = 0; i < 16; i++) {
 		ai = a[i]; if (ai == 0) continue
 		for (j = 0; j < 16; j++) t[i+j] += ai * b[j]
 	}
-	norm(t, 34)
-	for (i = 0; i < 16; i++) W[i] = t[2*i] + 65536 * t[2*i+1]
-	while (1) {
-		any = 0
-		for (i = 8; i < 16; i++) if (W[i] != 0) { any = 1; break }
-		if (!any) break
-		for (i = 0; i < 8; i++) { H[i] = W[i+8]; W[i+8] = 0 }
-		for (i = 0; i < 8; i++) { h = H[i]; W[i] += h; W[i+3] -= h; W[i+6] -= h; W[i+7] += h }
-		for (i = 0; i < 16; i++) {
-			x = W[i]; c = int(x / 4294967296); rr = x - c * 4294967296
-			if (rr < 0) { rr += 4294967296; c-- }
-			W[i] = rr; W[i+1] += c
+	# 16-битные лимбы -> 32-битные слова; W[16] всегда 0 (произведение < 2^512)
+	c = 0
+	for (i = 0; i < 16; i++) {
+		x = t[2*i] + 65536 * t[2*i+1] + c
+		q = int(x / 4294967296); W[i] = x - q * 4294967296; c = q
+	}
+	W[16] = c
+	# 2^256 = 2^224 - 2^192 - 2^96 + 1 (mod p): старшие слова уводим вниз за один проход сверху вниз
+	for (i = 16; i >= 8; i--) {
+		h = W[i]; if (h == 0) continue
+		W[i] = 0
+		W[i-8] += h; W[i-5] -= h; W[i-2] -= h; W[i-1] += h
+	}
+	# младшие 8 слов нормализуем; перенос снова уводим вниз — он мал, хватает пары кругов
+	for (pass = 0; pass < 8; pass++) {
+		c = 0
+		for (i = 0; i < 8; i++) {
+			x = W[i] + c; q = int(x / 4294967296); rr = x - q * 4294967296
+			if (rr < 0) { rr += 4294967296; q-- }
+			W[i] = rr; c = q
 		}
+		if (c == 0) break
+		W[0] += c; W[3] -= c; W[6] -= c; W[7] += c
 	}
 	for (i = 0; i < 8; i++) { r[2*i] = W[i] % 65536; r[2*i+1] = int(W[i] / 65536) }
 	while (geqp(r)) subp(r)
@@ -37744,7 +37733,7 @@ function fsub(a, b, r,   i, s, br, c) {
 	for (i = 0; i < 16; i++) { s = a[i] - b[i] - br; if (s < 0) { s += 65536; br = 1 } else br = 0; r[i] = s }
 	if (br) { c = 0; for (i = 0; i < 16; i++) { s = r[i] + P[i] + c; if (s >= 65536) { s -= 65536; c = 1 } else c = 0; r[i] = s } }
 }
-function fpow(base, eh, r,   i, k, b, v, t) {
+function fpow(base, eh, r,   i, k, v, t) {
 	zero(r); r[0] = 1
 	for (i = 1; i <= length(eh); i++) {
 		v = index("0123456789abcdef", substr(eh, i, 1)) - 1
@@ -37794,11 +37783,10 @@ function madd(x2, y2,   zz, u2, s2, h, hh, ii, jj, r, v, t, x3, y3, z3, t1) {
 	fadd(PZ, h, t); fmul(t, t, z3); fsub(z3, zz, z3); fsub(z3, hh, z3)
 	cp(x3, PX); cp(y3, PY); cp(z3, PZ)
 }
-function hex2limb(h,   i, v) { for (i = 1; i <= 16; i++) v[i-1] = 0 }
-function fromhex(h, a,   i, v, off) {
+function fromhex(h, a,   i) {
 	for (i = 0; i < 16; i++) a[i] = hexval(substr(h, 64 - 4 * i - 3, 4))
 }
-function hexval(s,   i, v, o) {
+function hexval(s,   i, v) {
 	v = 0
 	for (i = 1; i <= length(s); i++) v = v * 16 + (index("0123456789abcdef", substr(s, i, 1)) - 1)
 	return v
@@ -37837,13 +37825,13 @@ BEGIN {
 	print tohex(ay)
 }
 ' 2>/dev/null)" || { echo "   awk не посчитал ключ P-256"; return 1; }
-		d="$(printf '%s\n' "$out" | sed -n 1p)"
-		x="$(printf '%s\n' "$out" | sed -n 2p)"
-		y="$(printf '%s\n' "$out" | sed -n 3p)"
+		set -- $out
+		d="$1"; x="$2"; y="$3"
 		[ "${#d}" = 64 ] && [ "${#x}" = 64 ] && [ "${#y}" = 64 ] || { echo "   awk не посчитал ключ P-256"; return 1; }
 		# d должно быть 1..n-1: ноль и d >= n отбрасываем (вероятность ~2^-32), берём новые байты
-		[ "$d" = "0000000000000000000000000000000000000000000000000000000000000000" ] && continue
-		[ "$(printf '%s\n%s\n' "$d" "$N" | sort | head -n 1)" = "$d" ] || continue
+		[ "$d" != "0000000000000000000000000000000000000000000000000000000000000000" ] || continue
+		# d < n: строки одной длины, поэтому сравниваем посимвольно (как строки, не как числа)
+		awk -v d="$d" -v n="$N" 'BEGIN { exit !(("x" d) < ("x" n)) }' || continue
 		ok=1; break
 	done
 	[ -n "$ok" ] || { echo "   не удалось получить d из диапазона 1..n-1"; return 1; }
@@ -37868,9 +37856,12 @@ _st_masque_keygen() {
 	if [ -z "$M_PRIV" ] || [ -z "$M_PUB" ]; then
 		# ничего готового нет (или готовое не смогло) — считаем P-256 сами на busybox awk.
 		# Пакеты не ставим: mbedtls-util/openssl-util больше не нужны.
-		[ -n "$kind" ] && echo "   $kind не создал ключ P-256 — считаем сами на awk (пакеты не ставим)"
+		if [ -n "$kind" ]; then
+			echo "   $kind не создал ключ P-256 — считаем сами на awk (пакеты не ставим)"
+		else
+			echo "   ключ P-256 считаем сами на awk (без mbedtls-util и openssl-util)"
+		fi
 		kind="awk"
-		[ -z "$(_st_mq_kind)" ] && echo "   ключ P-256 считаем сами на awk (без mbedtls-util и openssl-util)"
 		_st_mq_keygen_awk || { echo "   ключ P-256 сделать нечем: awk не посчитал (ошибка выше)"; M_PRIV=""; M_PUB=""; return 1; }
 	fi
 	if [ -z "$M_PRIV" ] || [ -z "$M_PUB" ]; then
