@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.209
+# Version: 5.146
 ZM_VERSION_EOF
 set -e
 
@@ -7002,6 +7002,10 @@ STL_MASQUE_OUT="zm_masque"
 STL_MASQUE_API="https://api.cloudflareclient.com/v0a4471/reg"
 STL_MASQUE_CFV="a-6.35-4471"
 STL_MASQUE_SRV="162.159.198.1"
+# Точки входа Cloudflare для MASQUE — перебор с автовыбором (гонка endpoint'ов, как в VelaMirel/usque).
+# 162.159.198.1/.2 — входы H3/H2 (проба VelaMirel), 162.159.197.3/.4 — пресеты libmasquevpn.so (anycast, :443).
+# Перебор работает, только когда точка входа не задана вручную (server= пусто в настройках MASQUE).
+STL_MASQUE_SERVERS="162.159.198.1 162.159.198.2 162.159.197.3 162.159.197.4"
 STL_MASQUE_SNI="google.com"
 STL_MASQUE_PORT=443
 ST_MASQUE_DIR="$ST_DIR/masque"
@@ -13463,10 +13467,9 @@ _pg_trace() {
 		tgproxy) echo "pkg:tg-ws-proxy /usr/bin/tg-ws-proxy /etc/init.d/tg-ws-proxy /etc/tg-ws-proxy /etc/tg-ws-proxy.conf /etc/config/tg-ws-proxy $TG_BIN_GO $TG_BIN_GO.new $TG_INIT_GO $TG_BIN_RS $TG_INIT_RS $TG_SECRET_RS_FILE $TG_VER_GO_FILE $TG_VER_RS_FILE /etc/config/tg-ws-proxy-rs $TG_WATCH_FLAG $TG_EXT_FILE uci:firewall.zm_tg_mtproto uci:firewall.zm_tg_rust /tmp/tg-ws-proxy.ipk /tmp/tg-ws-proxy.apk /etc/rc.d/*tg-ws-proxy* cron:zm-tg-auto cronrx:tg-ws-proxy" ;;
 		stgws) echo "pkg:tgws /etc/init.d/tgws /usr/sbin/tgws /usr/sbin/stgws /etc/config/tgws /etc/rc.d/*tgws* /var/lib/tgws /var/lib/stgws nft:tgws nft:stgws cronrx:tgws" ;;
 		tailscale) echo "cron:zm-tailscale $ZM_STATE_DIR/latest.tsc pkg:luci-i18n-tailscale-community-ru pkg:luci-app-tailscale-community /etc/init.d/tailscale-settings /etc/rc.d/*tailscale-settings /www/luci-static/resources/view/tailscale.js /usr/share/luci/menu.d/luci-app-tailscale-community.json /usr/share/rpcd/acl.d/luci-app-tailscale-community.json /usr/share/rpcd/ucode/tailscale.uc pkg:tailscale /usr/sbin/tailscale /usr/sbin/tailscaled /etc/init.d/tailscale /etc/rc.d/*tailscale /etc/config/tailscale /etc/config/tailscale-opkg /etc/config/tailscale.apk-new /etc/tailscale /var/lib/tailscale $TSC_NFT $TSC_DNS_NFT $TSC_HOOK $TSC_SYSCTL $TSC_DIR $TSC_UPLOG uci:network.$TSC_NET uci:firewall.$TSC_FW_RULE" ;;
-		# 5.209: только то, что ставит сам PodKapot. /usr/libexec/podkoplite, /usr/libexec/rpcd/podkoplite,
-		# /www/luci-static/resources/view/zapret-manager/podkoplite.js — файлы панели (они есть всегда, даже если
-		# PodKapot никогда не ставили), /tmp/podkoplite и /etc/podkoplite — состояние страницы панели
-		# (каталог создаётся при любом вызове core.sh). Всё это — «хвосты панели», а не PodKapot.
+		# 5.209: только то, что ставит сам PodKapot. Файлы панели (core.sh, rpcd-объект, podkoplite.js) и её
+		# состояние (/tmp/podkoplite, /etc/podkoplite) числятся за панелью (panel) — иначе плитка PodKapot
+		# всегда была бы в «хвостах», даже если его никогда не ставили.
 		podkoplite) echo "pkg:podkop-exp pkg:luci-app-podkop-exp pkg:luci-i18n-podkop-exp-ru /usr/bin/podkop /usr/share/podkop /usr/share/podkop/subscriptions /usr/share/nftables.d/chain-pre/input/30-podkop.nft /etc/config/podkop /etc/config/podkop-opkg /etc/init.d/podkop /etc/init.d/podkop-early /etc/uci-defaults/99-podkop /etc/hotplug.d/iface/50-podkop /etc/hotplug.d/ntp/60-podkop /lib/upgrade/podkop.sh /lib/upgrade/keep.d/podkop-exp /etc/podkop /etc/podkop-time /var/run/podkop /var/run/podkop.lock /var/state/podkop-ntp /var/state/podkop-ntp-synced" ;;
 		terminal) echo "pkg:luci-i18n-ttyd-ru pkg:luci-app-ttyd pkg:ttyd /usr/bin/ttyd /etc/config/ttyd /etc/config/ttyd-opkg /etc/config/ttyd.apk-new /etc/init.d/ttyd /etc/rc.d/*ttyd $(_zm_luci_files ttyd)" ;;
 		htop) echo "pkg:htop /usr/bin/htop /etc/htoprc /root/.config/htop $MON_TTYD_OWN" ;;
@@ -13553,8 +13556,8 @@ _pg_sweep() {
 
 # PodkopLite: удаление тем же путём, что и кнопка «Удалить» (core.sh pl_remove).
 # Одна правда: пакеты podkop-exp, /etc/config/podkop, /etc/podkoplite, /tmp/podkoplite.
-# 5.209: в «Очистке» эти хвосты видит только установленный PodKapot — файлы панели (core.sh, rpcd-объект,
-# podkoplite.js) и её состояние (/tmp/podkoplite, /etc/podkoplite) числятся за панелью, а не за PodKapot.
+# 5.209: в «Очистке» за PodKapot числится только то, что ставит он сам, — файлы панели (core.sh, rpcd-объект,
+# podkoplite.js) и её состояние (/tmp/podkoplite, /etc/podkoplite) числятся за панелью (см. _pg_trace panel).
 do_podkoplite_remove() {
 	local rc=0 out
 	_bk_auto do_podkoplite_remove
@@ -37459,6 +37462,9 @@ _st_masque_on() { [ -f "$ST_MASQUE_ON" ] && _st_masque_have; }
 _st_masque_setv() { sed -n "s/^$1=//p" "$ST_MASQUE_SET" 2>/dev/null | head -n 1; }
 _st_masque_srv() {
 	local v; v="$(_st_masque_setv server)"
+	# Точка входа не задана вручную — берём ту, что последней прошла рукопожатие (srv_ok),
+	# иначе выданную Cloudflare при регистрации (creds), иначе пресет.
+	[ -n "$v" ] || v="$(_st_masque_setv srv_ok)"
 	[ -n "$v" ] || v="$(_st_masque_val server)"
 	[ -n "$v" ] || v="$STL_MASQUE_SRV"
 	printf '%s' "$v"
@@ -37502,8 +37508,8 @@ _st_masque_status_json() {
 	[ "$(_st_masque_autoport)" = 1 ] && auto=true
 	[ "$(_st_masque_probe)" = 1 ] && probe=true
 	pko="$(_st_masque_setv port_ok)"; case "$pko" in ''|*[!0-9]*) pko=0 ;; esac
-	printf '{"on":%s,"have":%s,"server":"%s","srv_set":"%s","port":%s,"port_ok":%s,"address":"%s","sni":"%s","auto":%s,"probe":%s,"ports":"%s","recreate":"%s","fix":%s}' \
-		"$on" "$have" "$(esc "$(_st_masque_srv)")" "$(esc "$(_st_masque_setv server)")" "$(_st_masque_port)" "$pko" \
+	printf '{"on":%s,"have":%s,"server":"%s","srv_set":"%s","srv_ok":"%s","servers":"%s","port":%s,"port_ok":%s,"address":"%s","sni":"%s","auto":%s,"probe":%s,"ports":"%s","recreate":"%s","fix":%s}' \
+		"$on" "$have" "$(esc "$(_st_masque_srv)")" "$(esc "$(_st_masque_setv server)")" "$(esc "$(_st_masque_setv srv_ok)")" "$STL_MASQUE_SERVERS" "$(_st_masque_port)" "$pko" \
 		"$(esc "$(_st_masque_val address)")" "$(esc "$(_st_masque_sni)")" "$auto" "$probe" "$STL_MASQUE_PORTS" "$(esc "$(_st_mq_cron_get)")" "$(_st_mqfix_json)"
 }
 
@@ -37818,6 +37824,9 @@ _st_masque_register() {
 			case "$epp" in ''|*[!0-9]*) epp="$STL_MASQUE_PORT" ;; esac
 			printf 'port=%s\n' "$epp"
 			printf 'device_id=%s\n' "$id"
+			# token и id устройства — чтобы потом обновлять ключи по прежней идентичности
+			# (PATCH /<api>/reg/{id}), а не регистрировать новое устройство каждый раз.
+			printf 'token=%s\n' "$tok"
 			if [ -n "${STL_MASQUE_PATH:-}" ]; then printf 'api=%s\n' "$STL_MASQUE_PATH"; fi
 			if [ -n "${STL_MASQUE_CFV:-}" ]; then printf 'cfv=%s\n' "$STL_MASQUE_CFV"; fi
 		} > "$ST_MASQUE_CRED"
@@ -37827,16 +37836,96 @@ _st_masque_register() {
 	return 0
 }
 
+# Обновление ключей по сохранённой идентичности: PATCH /<api>/reg/{id} с новым ключом P-256 и прежним
+# token (как refreshIdentity в VelaMirel). Не создаёт новое устройство и не упирается в HTTP 429;
+# при любой неудаче возвращает 1 — тогда вызывающий делает полную регистрацию.
+_st_masque_refresh() {
+	local tok id api base cfv reg via code pre pk v4 v6 ep epp eph
+	tok="$(_st_masque_val token)"; id="$(_st_masque_val device_id)"
+	[ -n "$tok" ] && [ -n "$id" ] || return 1
+	api="$(_st_masque_val api)"; [ -n "$api" ] || api="${STL_MASQUE_PATH:-v0a4471}"
+	api="${api%/reg}"
+	cfv="$(_st_masque_val cfv)"; [ -n "$cfv" ] || cfv="$STL_MASQUE_CFV"
+	base="$(_st_masque_base "$api")"
+	mkdir -p "$ST_MASQUE_DIR" || return 1
+	_st_masque_keygen || return 1
+	via="$(_st_masque_via 2>/dev/null || true)"
+	reg="$ST_MASQUE_DIR/rekey.$$.json"; rm -f "$reg"
+	MQ_PREFER="$via"; MQ_QUIET=1
+	if _st_mq_http PATCH "$base/$id" "{\"key\":\"$M_PUB\",\"key_type\":\"secp256r1\",\"tunnel_type\":\"masque\"}" "$reg" "$tok" "$cfv"; then code=200; else code="${MQ_CODE:-000}"; fi
+	MQ_PREFER=""; MQ_QUIET=""
+	case "$code" in
+		200|201) ;;
+		*) echo "   обновление ключей по token: HTTP ${code:-000} — получаем новые ключи регистрацией"; rm -f "$reg"; return 1 ;;
+	esac
+	pk=""; v4=""; v6=""; ep=""; epp=""
+	for pre in '@.result' '@'; do
+		pk="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].public_key" 2>/dev/null)"
+		[ -n "$pk" ] || pk="$(jsonfilter -i "$reg" -e "$pre.config.peers.public_key" 2>/dev/null)"
+		v4="$(jsonfilter -i "$reg" -e "$pre.config.interface.addresses.v4" 2>/dev/null)"
+		v6="$(jsonfilter -i "$reg" -e "$pre.config.interface.addresses.v6" 2>/dev/null)"
+		ep="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.v4" 2>/dev/null)"
+		[ -n "$ep" ] || ep="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.host" 2>/dev/null)"
+		epp="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.ports[0]" 2>/dev/null)"
+		[ -n "$epp" ] || epp="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.ports" 2>/dev/null | tr -cd '0-9' | cut -c1-5)"
+		if [ -n "$pk" ] && [ -n "$v4" ]; then break; fi
+	done
+	rm -f "$reg"
+	pk="$(_st_masque_pk_clean "$pk")"
+	[ -n "$pk" ] && [ -n "$v4" ] || { echo "   в ответе на обновление ключей нет ключа сервера и адреса туннеля"; return 1; }
+	_st_masque_b64ok "$pk" || { echo "   в ответе на обновление ключей ключ сервера не похож на ключ P-256"; return 1; }
+	_st_masque_v4ok "$v4" || { echo "   в ответе на обновление ключей адрес туннеля не похож на IPv4: $v4"; return 1; }
+	case "$v6" in ''|*[!0-9A-Fa-f:.]*) v6="" ;; esac
+	[ "${#v6}" -le 64 ] || v6=""
+	# Эндпоинт из ответа; если его нет — оставляем прежний, чтобы не потерять рабочий адрес.
+	eph="$ep"; eph="${eph%%:*}"
+	[ -n "$eph" ] || eph="$(_st_masque_val server)"
+	[ -n "$eph" ] || eph="$STL_MASQUE_SRV"
+	case "$epp" in ''|*[!0-9]*) epp="$(_st_masque_val port)" ;; esac
+	case "$epp" in ''|*[!0-9]*) epp="$STL_MASQUE_PORT" ;; esac
+	( umask 077
+		{
+			printf 'private_key=%s\n' "$M_PRIV"
+			printf 'public_key=%s\n' "$pk"
+			printf 'address=%s\n' "$v4"
+			printf 'address6=%s\n' "$v6"
+			printf 'server=%s\n' "$eph"
+			printf 'port=%s\n' "$epp"
+			printf 'device_id=%s\n' "$id"
+			printf 'token=%s\n' "$tok"
+			printf 'api=%s\n' "$api"
+			printf 'cfv=%s\n' "$cfv"
+		} > "$ST_MASQUE_CRED"
+	) || { echo "   не удалось сохранить ключи в $ST_MASQUE_CRED"; return 1; }
+	chmod 600 "$ST_MASQUE_CRED" 2>/dev/null
+	echo "   ключи MASQUE обновлены по прежней идентичности: адрес $v4, точка входа $eph:$epp"
+	return 0
+}
+
+_st_masque_rekey() {   # обновить ключи по token, а если не вышло — получить новые регистрацией
+	_st_masque_refresh && return 0
+	_st_masque_register
+}
+
 do_steer_masque_register() {
 	local km="$1"
 	_st_phase rules
 	mkdir -p "$ST_MASQUE_DIR"
-	if ! _st_masque_register; then
-		echo "ОШИБКА: ключи WARP (MASQUE) не получены"
-		return 1
+	# rekey: сначала пробуем обновить ключи по сохранённой идентичности (PATCH /reg/{id}), и только
+	# при неудаче получаем новые регистрацией. Выход при этом не трогаем — как у keep.
+	if [ "$km" = rekey ]; then
+		if ! _st_masque_rekey; then
+			echo "ОШИБКА: ключи WARP (MASQUE) не получены"
+			return 1
+		fi
+	else
+		if ! _st_masque_register; then
+			echo "ОШИБКА: ключи WARP (MASQUE) не получены"
+			return 1
+		fi
 	fi
 	: > "$ST_MASQUE_ON"
-	if [ "$km" != keep ]; then echo masque > "$ST_EXIT"; _st_vpn_zone off; fi
+	if [ "$km" != keep ] && [ "$km" != rekey ]; then echo masque > "$ST_EXIT"; _st_vpn_zone off; fi
 	_st_installed || { _rb_say "Ключи MASQUE сохранены — включите Steer и выберите MASQUE"; return 0; }
 	[ -f "$ST_OFF" ] && { _rb_say "Ключи MASQUE сохранены — Steer выключен, MASQUE включится вместе с ним"; return 0; }
 	[ -z "$(_st_blocker)" ] || { _rb_say "Ключи MASQUE сохранены — применим, когда ядро steer освободится"; return 0; }
@@ -37892,6 +37981,7 @@ do_steer_masque_remove() {
 #   port=auto|1..65535   порт входа; auto — подбирать перебором (результат в port_ok)
 #   port_ok=1..65535     последний порт, где рукопожатие прошло (нужен только при port=auto)
 #   server=              точка входа; пусто — 162.159.198.1 (или выданная Cloudflare при регистрации)
+#   srv_ok=              точка входа, последней прошедшая рукопожатие (пишется перебором при port=auto)
 #   sni=                 SNI рукопожатия; пусто — google.com (STL_MASQUE_SNI)
 #   probe=0|1            после применения проверять, что туннель поднялся (1 — по умолчанию)
 _st_masque_port_ok() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
@@ -37901,8 +37991,12 @@ _st_masque_host_ok() {
 	printf '%s' "$1" | grep -q '\.\.' && return 1
 	[ "${#1}" -le 253 ]
 }
-_st_masque_set_write() {    # $1=port(auto|N) $2=server $3=sni $4=probe(0|1) $5=port_ok
-	local d="$ST_MASQUE_DIR" f
+_st_masque_set_write() {    # $1=port(auto|N) $2=server $3=sni $4=probe(0|1) $5=port_ok $6=srv_ok(точка входа, прошедшая рукопожатие; "-" — очистить, пусто — не трогать)
+	local d="$ST_MASQUE_DIR" f srvok="$6"
+	# Явно выбранная точка входа и есть проверенная; пустой server — сохраняем прежнюю srv_ok.
+	if [ -n "$2" ]; then srvok="$2"; else
+		case "$srvok" in -) srvok="" ;; '') srvok="$(_st_masque_setv srv_ok)" ;; esac
+	fi
 	mkdir -p "$d" 2>/dev/null || return 1
 	f="$ST_MASQUE_SET.$$"
 	( umask 077
@@ -37912,6 +38006,7 @@ _st_masque_set_write() {    # $1=port(auto|N) $2=server $3=sni $4=probe(0|1) $5=
 			printf 'server=%s\n' "$2"
 			printf 'sni=%s\n' "$3"
 			printf 'probe=%s\n' "$4"
+			printf 'srv_ok=%s\n' "$srvok"
 		} > "$f" ) || { rm -f "$f"; return 1; }
 	mv -f "$f" "$ST_MASQUE_SET" || { rm -f "$f"; return 1; }
 	chmod 600 "$ST_MASQUE_SET" 2>/dev/null
@@ -37927,6 +38022,17 @@ _st_masque_ports_order() {   # текущий порт первым, дальш�
 		printf '%s ' "$p"
 	done
 }
+
+_st_masque_servers_order() {   # текущая точка входа первой, дальше остальные из списка; $1 — уже проверенная (не подошла)
+	local cur s seen=" " skip="${1:-}"
+	cur="$(_st_masque_srv)"
+	for s in $cur $STL_MASQUE_SERVERS; do
+		[ -n "$skip" ] && [ "$s" = "$skip" ] && continue
+		case "$seen" in *" $s "*) continue ;; esac
+		seen="$seen$s "
+		printf '%s ' "$s"
+	done
+}
 _st_masque_wait_up() {       # $1 — сколько секунд ждать; 0 — выход MASQUE есть и он поднят
 	local n="${1:-14}" i=0
 	while [ "$i" -lt "$n" ]; do
@@ -37938,25 +38044,36 @@ _st_masque_wait_up() {       # $1 — сколько секунд ждать; 0 
 _st_masque_in_spec() { grep -q "\"$STL_MASQUE_OUT\":" "$STL_SPEC" 2>/dev/null; }
 _st_masque_apply() { _st_spec_quick || _st_apply; }
 _st_masque_autoport_run() {
-	local p ok="" probe srv sni prev skip="${1:-}"
-	probe="$(_st_masque_probe)"; srv="$(_st_masque_setv server)"; sni="$(_st_masque_setv sni)"
-	prev="$(_st_masque_setv port_ok)"
+	local item p s ok="" probe srv sni prev prevsrv srvset skip="${1:-}" cand=""
+	probe="$(_st_masque_probe)"; sni="$(_st_masque_setv sni)"
+	srvset="$(_st_masque_setv server)"; srv="$(_st_masque_srv)"
+	prev="$(_st_masque_setv port_ok)"; prevsrv="$(_st_masque_setv srv_ok)"
 	[ "$skip" = "$prev" ] && skip=""
-	_rb_say "Подбираем порт MASQUE — перебираем: $STL_MASQUE_PORTS"
-	for p in $(_st_masque_ports_order "$skip"); do
-		_st_masque_set_write auto "$srv" "$sni" "$probe" "$p" || { echo "ОШИБКА: не удалось сохранить настройки в $ST_MASQUE_SET"; return 1; }
-		_rb_say "Порт $p: проверяем рукопожатие…"
-		if _st_masque_apply && _st_masque_wait_up 14; then ok="$p"; break; fi
-		_rb_say "Порт $p: рукопожатие не прошло"
+	# 1) все порты на текущей точке входа; 2) если ни один порт не прошёл — остальные точки входа
+	# Cloudflare на порту 443 (гонка endpoint'ов). Точка входа, заданная вручную, не перебирается.
+	for p in $(_st_masque_ports_order "$skip"); do cand="$cand$srv|$p "; done
+	if [ -z "$srvset" ]; then
+		for s in $(_st_masque_servers_order "$srv"); do
+			[ "$s" = "$srv" ] && continue
+			cand="${cand}$s|443 "
+		done
+	fi
+	_rb_say "Подбираем порт MASQUE — порты: $STL_MASQUE_PORTS$([ -n "$srvset" ] || echo "; точки входа: $STL_MASQUE_SERVERS")"
+	for item in $cand; do
+		s="${item%%|*}"; p="${item#*|}"
+		_st_masque_set_write auto "$srvset" "$sni" "$probe" "$p" "$s" || { echo "ОШИБКА: не удалось сохранить настройки в $ST_MASQUE_SET"; return 1; }
+		_rb_say "Точка входа $s, порт $p: проверяем рукопожатие…"
+		if _st_masque_apply && _st_masque_wait_up 14; then ok=1; break; fi
+		_rb_say "Точка входа $s, порт $p: рукопожатие не прошло"
 	done
 	if [ -z "$ok" ]; then
 		# ничего не нашли — возвращаем прежний выбор, чтобы не оставить заведомо нерабочий порт
-		_st_masque_set_write auto "$srv" "$sni" "$probe" "$prev"
+		_st_masque_set_write auto "$srvset" "$sni" "$probe" "$prev" "${prevsrv:--}"
 		[ -n "$prev" ] && _st_masque_apply
-		echo "ОШИБКА: ни один порт не подошёл ($STL_MASQUE_PORTS) — рукопожатие MASQUE не проходит. Проверьте точку входа, SNI и сеть."
+		echo "ОШИБКА: ни одна точка входа и порт не подошли (точки входа: $STL_MASQUE_SERVERS; порты: $STL_MASQUE_PORTS) — рукопожатие MASQUE не проходит. Проверьте точку входа, SNI и сеть."
 		return 1
 	fi
-	_rb_say "MASQUE поднят на порту $ok — порт запомнен"
+	_rb_say "MASQUE поднят: $s:$p — точка входа и порт запомнены"
 	return 0
 }
 
@@ -39639,7 +39756,7 @@ _st_mq_cron_tick() {   # cron: пересоздать ключи, если MASQU
 	_st_running && return 0
 	logger -t zm-masque "плановое пересоздание ключей MASQUE" 2>/dev/null
 	# keep: пересоздание ключей не меняет выбранный выход (без keep он писал masque в exit)
-	job_start steer do_steer_masque_register keep
+	job_start steer do_steer_masque_register rekey
 }
 
 # ---- сторож MASQUE: связь пропала — пересоздать ключи ----
@@ -39767,7 +39884,7 @@ do_steer_mqfix() {   # сторож: пересоздать ключи MASQUE, �
 	rm -f "$ST_STOP_FLAG"
 	mkdir -p "$ST_RUN"; echo 1 > "$ST_RUN/mqfix.busy"
 	_rb_say "Сторож MASQUE: связи нет ($durtxt) — пересоздаём ключи (попытка ${tries:-1} из $ST_MQFIX_TRIES)"
-	if do_steer_masque_register keep; then
+	if do_steer_masque_register rekey; then
 		rm -f "$ST_RUN/mqfix.busy"
 		_st_masque_wait_up 14 >/dev/null 2>&1
 		if _st_mqfix_alive; then
@@ -63913,7 +64030,7 @@ return view.extend({
 			srvIn.value = d.server;
 			srvIn.addEventListener('input', function() { d.server = srvIn.value; sync(); });
 			mqCard.appendChild(row('Точка входа', srvIn));
-			mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Пусто — 162.159.198.1. Cloudflare для MASQUE: 162.159.198.1 и 162.159.198.2.'));
+			mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Пусто — подбирается автоматически: ' + (mq.servers ? String(mq.servers).split(' ').join(', ') : '162.159.198.1, 162.159.198.2') + '. Сейчас используется ' + String(mq.server || '162.159.198.1') + (mq.srv_ok ? ' — она прошла рукопожатие' : '') + '.'));
 			var sniIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'autocomplete': 'off', 'spellcheck': 'false', 'autocapitalize': 'off', 'placeholder': 'google.com', 'style': 'width:340px; max-width:100%', 'aria-label': 'SNI рукопожатия MASQUE' });
 			sniIn.value = d.sni;
 			sniIn.addEventListener('input', function() { d.sni = sniIn.value; sync(); });
