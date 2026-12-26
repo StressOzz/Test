@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.206
+# Version: 5.209
 ZM_VERSION_EOF
 set -e
 
@@ -13338,7 +13338,7 @@ ZM_PATHS="$ZM_OPT /usr/libexec/rpcd/zapret-manager /usr/libexec/rpcd/podkoplite 
 	/tmp/zm-run.* /tmp/zm-wait.* /tmp/zm-quiet.* /tmp/zm-pkg.* /tmp/zm-rpc.* /tmp/zm_update_install.log \
 	/tmp/zm-rpcd-plugin.stamp /tmp/zm-rpcd-slow /tmp/zm-zash /tmp/zm-doh-failover.* /tmp/zm-doh.* /tmp/zm-dohfo.* \
 	/tmp/zm-adblock-stats /tmp/zm-fk-* /tmp/zm-backup-*.tar.gz /var/run/dnsmasq/zm-queries.log \
-	/etc/hosts.zmtmp /etc/hosts.zmdrop /etc/hosts.zm-bak \
+	/etc/hosts.zmtmp /etc/hosts.zmdrop /etc/hosts.zm-bak /etc/podkoplite \
 	/www/zm /www/zm-webui.html /etc/zm-warp-own.conf /usr/bin/zmw /usr/bin/zms"
 zm_try=0
 while :; do
@@ -13463,14 +13463,18 @@ _pg_trace() {
 		tgproxy) echo "pkg:tg-ws-proxy /usr/bin/tg-ws-proxy /etc/init.d/tg-ws-proxy /etc/tg-ws-proxy /etc/tg-ws-proxy.conf /etc/config/tg-ws-proxy $TG_BIN_GO $TG_BIN_GO.new $TG_INIT_GO $TG_BIN_RS $TG_INIT_RS $TG_SECRET_RS_FILE $TG_VER_GO_FILE $TG_VER_RS_FILE /etc/config/tg-ws-proxy-rs $TG_WATCH_FLAG $TG_EXT_FILE uci:firewall.zm_tg_mtproto uci:firewall.zm_tg_rust /tmp/tg-ws-proxy.ipk /tmp/tg-ws-proxy.apk /etc/rc.d/*tg-ws-proxy* cron:zm-tg-auto cronrx:tg-ws-proxy" ;;
 		stgws) echo "pkg:tgws /etc/init.d/tgws /usr/sbin/tgws /usr/sbin/stgws /etc/config/tgws /etc/rc.d/*tgws* /var/lib/tgws /var/lib/stgws nft:tgws nft:stgws cronrx:tgws" ;;
 		tailscale) echo "cron:zm-tailscale $ZM_STATE_DIR/latest.tsc pkg:luci-i18n-tailscale-community-ru pkg:luci-app-tailscale-community /etc/init.d/tailscale-settings /etc/rc.d/*tailscale-settings /www/luci-static/resources/view/tailscale.js /usr/share/luci/menu.d/luci-app-tailscale-community.json /usr/share/rpcd/acl.d/luci-app-tailscale-community.json /usr/share/rpcd/ucode/tailscale.uc pkg:tailscale /usr/sbin/tailscale /usr/sbin/tailscaled /etc/init.d/tailscale /etc/rc.d/*tailscale /etc/config/tailscale /etc/config/tailscale-opkg /etc/config/tailscale.apk-new /etc/tailscale /var/lib/tailscale $TSC_NFT $TSC_DNS_NFT $TSC_HOOK $TSC_SYSCTL $TSC_DIR $TSC_UPLOG uci:network.$TSC_NET uci:firewall.$TSC_FW_RULE" ;;
-		podkoplite) echo "pkg:podkop-exp pkg:luci-app-podkop-exp pkg:luci-i18n-podkop-exp-ru /usr/bin/podkop /usr/share/podkop /usr/share/podkop/subscriptions /usr/share/nftables.d/chain-pre/input/30-podkop.nft /etc/config/podkop /etc/config/podkop-opkg /etc/init.d/podkop /etc/init.d/podkop-early /etc/uci-defaults/99-podkop /etc/hotplug.d/iface/50-podkop /etc/hotplug.d/ntp/60-podkop /lib/upgrade/podkop.sh /lib/upgrade/keep.d/podkop-exp /etc/podkop /etc/podkop-time /var/run/podkop /var/run/podkop.lock /var/state/podkop-ntp /var/state/podkop-ntp-synced /etc/podkoplite /tmp/podkoplite /usr/libexec/podkoplite /usr/libexec/rpcd/podkoplite /www/luci-static/resources/view/zapret-manager/podkoplite.js" ;;
+		# 5.209: только то, что ставит сам PodKapot. /usr/libexec/podkoplite, /usr/libexec/rpcd/podkoplite,
+		# /www/luci-static/resources/view/zapret-manager/podkoplite.js — файлы панели (они есть всегда, даже если
+		# PodKapot никогда не ставили), /tmp/podkoplite и /etc/podkoplite — состояние страницы панели
+		# (каталог создаётся при любом вызове core.sh). Всё это — «хвосты панели», а не PodKapot.
+		podkoplite) echo "pkg:podkop-exp pkg:luci-app-podkop-exp pkg:luci-i18n-podkop-exp-ru /usr/bin/podkop /usr/share/podkop /usr/share/podkop/subscriptions /usr/share/nftables.d/chain-pre/input/30-podkop.nft /etc/config/podkop /etc/config/podkop-opkg /etc/init.d/podkop /etc/init.d/podkop-early /etc/uci-defaults/99-podkop /etc/hotplug.d/iface/50-podkop /etc/hotplug.d/ntp/60-podkop /lib/upgrade/podkop.sh /lib/upgrade/keep.d/podkop-exp /etc/podkop /etc/podkop-time /var/run/podkop /var/run/podkop.lock /var/state/podkop-ntp /var/state/podkop-ntp-synced" ;;
 		terminal) echo "pkg:luci-i18n-ttyd-ru pkg:luci-app-ttyd pkg:ttyd /usr/bin/ttyd /etc/config/ttyd /etc/config/ttyd-opkg /etc/config/ttyd.apk-new /etc/init.d/ttyd /etc/rc.d/*ttyd $(_zm_luci_files ttyd)" ;;
 		htop) echo "pkg:htop /usr/bin/htop /etc/htoprc /root/.config/htop $MON_TTYD_OWN" ;;
 		adblock) echo "$AB_DIR $AB_STATS_DIR $AB_STATS_LOG dnsconf:zm-adblock.conf dnsconf:zm-adblock-stats.conf nft:zm_adblock_free nft:zm_adblock_ip /var/run/zm-adblock-free.pid /var/etc/zm-adblock-free.conf /var/etc/zm-adblock-free.conf.macs cron:zm-adblock cron:zm-abstats" ;;
 		doh) echo "pkg:luci-i18n-https-dns-proxy-ru pkg:luci-app-https-dns-proxy pkg:https-dns-proxy /usr/sbin/https-dns-proxy /etc/uci-defaults/*https-dns-proxy* $(_zm_luci_files https-dns-proxy) /etc/config/https-dns-proxy /etc/init.d/https-dns-proxy /etc/rc.d/*https-dns-proxy /etc/config/https-dns-proxy-opkg /etc/config/https-dns-proxy.apk-new /etc/config/https-dns-proxy.zm-prev $DOH_FORCE_MODE_FILE $DOH_BOOT_FILE $DOH_FO_FILE $DOH_OWN_FILE $DOH_FO_STATE $DOH_FO_EVENTS /tmp/zm-doh-failover.lock cron:zm-dohwatch" ;;
 		dnsnet) echo "$DN_FILE $DN_OWN" ;;
 		hosts) echo "$HOSTS_FILE.zm-bak $HOSTS_FILE.bak" ;;
-		panel) echo "/opt/zapret-manager-luci /www/zm /www/zm-webui.html /usr/libexec/rpcd/zapret-manager /usr/libexec/rpcd/podkoplite /usr/libexec/podkoplite /usr/share/rpcd/acl.d/luci-app-zapret-manager.json /usr/share/luci/menu.d/luci-app-zapret-manager.json /www/luci-static/resources/view/zapret-manager /www/luci-static/resources/zapret-manager /www/luci-static/resources/bytetube /www/luci-static/resources/view/bytetube /usr/share/zm-redbtn /usr/bin/zmw /usr/bin/zms /lib/upgrade/keep.d/zapret-manager uci:uhttpd.zmweb nft:zm_parental cronrx:/opt/zapret-manager-luci/backend.sh" ;;
+		panel) echo "/opt/zapret-manager-luci /www/zm /www/zm-webui.html /usr/libexec/rpcd/zapret-manager /usr/libexec/rpcd/podkoplite /usr/libexec/podkoplite /usr/share/rpcd/acl.d/luci-app-zapret-manager.json /usr/share/luci/menu.d/luci-app-zapret-manager.json /www/luci-static/resources/view/zapret-manager /www/luci-static/resources/zapret-manager /www/luci-static/resources/bytetube /www/luci-static/resources/view/bytetube /usr/share/zm-redbtn /usr/bin/zmw /usr/bin/zms /lib/upgrade/keep.d/zapret-manager /tmp/podkoplite /etc/podkoplite uci:uhttpd.zmweb nft:zm_parental cronrx:/opt/zapret-manager-luci/backend.sh" ;;
 	esac
 }
 
@@ -13549,6 +13553,8 @@ _pg_sweep() {
 
 # PodkopLite: удаление тем же путём, что и кнопка «Удалить» (core.sh pl_remove).
 # Одна правда: пакеты podkop-exp, /etc/config/podkop, /etc/podkoplite, /tmp/podkoplite.
+# 5.209: в «Очистке» эти хвосты видит только установленный PodKapot — файлы панели (core.sh, rpcd-объект,
+# podkoplite.js) и её состояние (/tmp/podkoplite, /etc/podkoplite) числятся за панелью, а не за PodKapot.
 do_podkoplite_remove() {
 	local rc=0 out
 	_bk_auto do_podkoplite_remove
@@ -37847,9 +37853,28 @@ do_steer_masque_register() {
 
 do_steer_masque_remove() {
 	_st_phase rules
+	# 5.208: кнопка «Удалить» в MASQUE убирает всё, что относится к MASQUE, — как полное удаление Steer
+	# в «Очистка и удаление»: ключи, настройки, расписание пересоздания, сторож MASQUE, зона firewall,
+	# openssl-util (ставили его ради ключа P-256) и его зависимости.
 	rm -f "$ST_MASQUE_CRED" "$ST_MASQUE_ON"
 	grep -qF "$ST_MQ_CRON_TAG" "$CRON_FILE" 2>/dev/null && _st_mq_cron_set off >/dev/null 2>&1
+	_st_mqfix_on && _st_mqfix_set off >/dev/null 2>&1
+	grep -qF "$ST_MQFIX_TAG" "$CRON_FILE" 2>/dev/null && { sed -i "\\|$ST_MQFIX_TAG|d" "$CRON_FILE"; /etc/init.d/cron restart >/dev/null 2>&1; }
+	rm -f "$ST_MQFIX" "$ST_MQFIX_STATE" "$ST_MQFIX_LOG" "$ST_RUN/mqfix.last" "$ST_RUN/mqfix.busy" "$ST_RUN/mqfix.nonet"
+	rm -rf "$ST_MASQUE_DIR"
 	_st_masque_zone off
+	if [ -n "$(uci -q get "firewall.$ST_MASQUE_ZONE")$(uci -q get "firewall.${ST_MASQUE_ZONE}_fwd")" ]; then
+		uci -q delete "firewall.$ST_MASQUE_ZONE"
+		uci -q delete "firewall.${ST_MASQUE_ZONE}_fwd"
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
+		sed -i "/^fw $ST_MASQUE_ZONE\$/d" "$ST_OWNED" 2>/dev/null
+	fi
+	if [ -s "$ST_SSL_DEPS" ]; then
+		if _st_ssl_purge; then _rb_say "openssl-util (ставили его для ключа MASQUE) и его зависимости убраны"
+		else _rb_warn "openssl-util (ставили его для ключа MASQUE) убрать не удалось — удалите вручную: apk del openssl-util (или opkg remove openssl-util)"; fi
+	fi
+	_pkg_is_installed openssl-util || sed -i '/^pkg openssl-util$/d' "$ST_OWNED" 2>/dev/null
 	if [ "$(cat "$ST_EXIT" 2>/dev/null)" = masque ]; then
 		if [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn > "$ST_EXIT"
 		elif _st_warp_on; then echo warp > "$ST_EXIT"
@@ -39118,7 +39143,10 @@ _st_cat_dl() {
 
 _st_srs_url() {
 	local m="$ST_RUN/lists.json" u=""
-	u="$(awk -F'|' -v k="$1" '$1 == k { print $3; exit }' "$ST_CAT_IDX" 2>/dev/null)"
+	# 5.207: встроенные сервисы (youtube, google_ai, ...) в services.conf записаны без префикса, а наборы
+	# каталога в индексе — c_itdoginfo_<id>; без этого google_ai (в каталоге — доменный список, не srs)
+	# не находился и уходил на запасной адрес allow-domains вместо записи из lists.json.
+	u="$(awk -F'|' -v k="$1" '$1 == k { print $3; f=1; exit } $1 == "c_itdoginfo_" k { a=$3 } END { if (!f && a != "") print a }' "$ST_CAT_IDX" 2>/dev/null)"
 	[ -n "$u" ] && { echo "$u"; return 0; }
 	[ -s "$m" ] || _st_fetch "$(_st_cat_src)" "$m" || rm -f "$m"
 	[ -s "$m" ] && u=$(grep -o '"url"[[:space:]]*:[[:space:]]*"[^"]*/allow-domains/releases/download/[^"]*/'"$1"'\.srs"' "$m" |
@@ -39133,7 +39161,7 @@ _st_cdn_url() {
 	esac
 }
 
-_st_set_fmt() { awk -F'|' -v k="$1" '$1 == k { print $2; exit }' "$ST_CAT_IDX" 2>/dev/null; }
+_st_set_fmt() { awk -F'|' -v k="$1" '$1 == k { print $2; f=1; exit } $1 == "c_itdoginfo_" k { a=$2 } END { if (!f && a != "") print a }' "$ST_CAT_IDX" 2>/dev/null; }
 
 _st_set_have() {
 	local d="$ST_DIR/lists/$1"
@@ -60287,7 +60315,7 @@ return view.extend({
 					E('p', { 'class': 'zm-hint' }, (mqu.length ? 'Через MASQUE идут: ' + useNames(mqu).join(', ') + '. ' : 'Сейчас через MASQUE ничего не идёт. ') + 'Ключи ' + (mq.address ? mq.address + ' · ' : '') + (mq.server || '') + ':' + mq.port + ' общие для всех секций, где выбран MASQUE.'),
 					E('div', { 'class': 'zm-sx-fill' }),
 					E('div', { 'class': 'zm-sx-act' }, [ E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
-						zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
+						zm.ask('Удалить MASQUE? Ключи, настройки, расписание пересоздания, сторож, зона firewall и зависимости (openssl-util) будут удалены. Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
 					} }, 'Удалить ключи') ])
 				]));
 			}
@@ -63797,7 +63825,7 @@ return view.extend({
 							zm.ask('Пересоздать ключи WARP (MASQUE)? Старые перестанут работать, связь на пару секунд прервётся.').then(function(ok) { if (ok) act('masque_register', 'keep', 'Получаем новые ключи WARP (MASQUE)'); });
 						} }, 'Пересоздать MASQUE') : E([]),
 						mq.have ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
-							zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
+							zm.ask('Удалить MASQUE? Ключи, настройки, расписание пересоздания, сторож, зона firewall и зависимости (openssl-util) будут удалены. Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
 						} }, 'Удалить') : E([])
 					]));
 				}
