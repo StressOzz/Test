@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.146
+# Version: 5.214
 ZM_VERSION_EOF
 set -e
 
@@ -6884,9 +6884,14 @@ _rb_rpcd_ensure() {
 
 ST_DIR="/etc/zm-steer"
 ST_OWNED="$ST_DIR/owned"
-# openssl-util ставится только ради ключа P-256 в MASQUE, но тянет за собой libopenssl3 (мегабайты флеша).
+# Пакет-помощник ставится только ради ключа P-256 в MASQUE. Сначала пробуем лёгкий mbedtls-util
+# (~33 КБ, gen_key + cert_req; libmbedtls обычно уже стоит с wpad-mbedtls), и только если его нет
+# в фиде — openssl-util (300 КБ, но тянет за собой libopenssl3 ~1.7 МБ флеша).
 # Сюда пишем, что приехало вместе с ним, — чтобы убрать всё это при удалении Steer.
 ST_SSL_DEPS="$ST_DIR/ssl.pkg"
+ST_SSL_NAME="$ST_DIR/ssl.name"
+ST_SSL_HELPERS="openssl-util mbedtls-util"
+ST_SSL_LIBS="libopenssl3 libmbedtls12 libmbedtls21"
 ST_SEL="$ST_DIR/services"
 ST_CAT_SVC="$ST_DIR/services.remote"
 ST_CAT_IDX="$ST_DIR/catalog.idx"
@@ -7002,10 +7007,6 @@ STL_MASQUE_OUT="zm_masque"
 STL_MASQUE_API="https://api.cloudflareclient.com/v0a4471/reg"
 STL_MASQUE_CFV="a-6.35-4471"
 STL_MASQUE_SRV="162.159.198.1"
-# Точки входа Cloudflare для MASQUE — перебор с автовыбором (гонка endpoint'ов, как в VelaMirel/usque).
-# 162.159.198.1/.2 — входы H3/H2 (проба VelaMirel), 162.159.197.3/.4 — пресеты libmasquevpn.so (anycast, :443).
-# Перебор работает, только когда точка входа не задана вручную (server= пусто в настройках MASQUE).
-STL_MASQUE_SERVERS="162.159.198.1 162.159.198.2 162.159.197.3 162.159.197.4"
 STL_MASQUE_SNI="google.com"
 STL_MASQUE_PORT=443
 ST_MASQUE_DIR="$ST_DIR/masque"
@@ -7014,8 +7015,6 @@ ST_MASQUE_ON="$ST_MASQUE_DIR/on"
 # Настройки MASQUE (порт входа, точка входа, SNI рукопожатия, проверка рукопожатия) — отдельно от creds:
 # там ключи и адреса, выданные Cloudflare, и перезапись creds не должна терять выбор пользователя.
 ST_MASQUE_SET="$ST_MASQUE_DIR/settings"
-# Итог последней проверки точек входа: ts=…, port=…, далее строки «адрес ok секунды»
-ST_MASQUE_PTEST="$ST_MASQUE_DIR/ptest"
 # Пересоздание ключей MASQUE по расписанию (как кнопка «Пересоздать MASQUE»): отдельная cron-строка со своим тегом.
 ST_MQ_CRON_TAG="# zm-masque"
 ST_MQ_CRON_CMD="/opt/zapret-manager-luci/backend.sh steer_action masque_cron x >/dev/null 2>&1"
@@ -7696,52 +7695,78 @@ _fw_commit() {
 _st_own() { mkdir -p "$ST_DIR"; grep -qxF "$1" "$ST_OWNED" 2>/dev/null || echo "$1" >> "$ST_OWNED"; }
 _st_owns() { grep -qxF "$1" "$ST_OWNED" 2>/dev/null; }
 _st_ssl_snap() { [ -n "${1:-}" ] && _awg_pkg_list "$1" 2>/dev/null; return 0; }
-_st_ssl_track() {   # $1 — список пакетов, снятый до установки openssl-util
-	local b="${1:-}" now="/tmp/zm-ssl-pkg.$$" new
+_st_ssl_name() {   # какой пакет-помощник для ключа P-256 мы поставили (установки до 5.214 — openssl-util)
+	local p=""
+	[ -f "$ST_SSL_NAME" ] && read -r p < "$ST_SSL_NAME" 2>/dev/null
+	case "$p" in openssl-util|mbedtls-util) printf '%s' "$p" ;; *) printf '%s' openssl-util ;; esac
+}
+_st_ssl_track() {   # $1 — список пакетов, снятый до установки помощника (openssl-util или mbedtls-util)
+	local b="${1:-}" now="/tmp/zm-ssl-pkg.$$" new hp hit=""
 	[ -s "$b" ] || { rm -f "$b"; return 0; }
 	_awg_pkg_list "$now" 2>/dev/null
 	[ -s "$now" ] || { rm -f "$b" "$now"; return 0; }
 	new="$(grep -vxF -f "$b" "$now" 2>/dev/null | grep . | LC_ALL=C sort -u)"
 	rm -f "$b" "$now"
-	printf '%s\n' "$new" | grep -qx openssl-util || return 0
+	for hp in $ST_SSL_HELPERS; do
+		printf '%s\n' "$new" | grep -qx "$hp" && hit="$hp"
+	done
+	[ -n "$hit" ] || return 0
 	mkdir -p "$ST_DIR" 2>/dev/null
 	{ cat "$ST_SSL_DEPS" 2>/dev/null; printf '%s\n' "$new"; } | awk 'NF && !s[$0]++' > "$ST_SSL_DEPS.zm" &&
 		mv -f "$ST_SSL_DEPS.zm" "$ST_SSL_DEPS"
 	chmod 644 "$ST_SSL_DEPS" 2>/dev/null
-	_st_own "pkg openssl-util"
+	printf '%s\n' "$hit" > "$ST_SSL_NAME" 2>/dev/null
+	chmod 644 "$ST_SSL_NAME" 2>/dev/null
+	_st_own "pkg $hit"
 	return 0
 }
-_st_ssl_orphan() {   # 0 — пакет $1 стоит, но больше никому не нужен (openssl-util, который мы убираем, не в счёт)
+_st_ssl_orphan() {   # 0 — пакет $1 стоит, но больше никому не нужен (пакеты-помощники для ключа P-256, которые мы убираем, не в счёт)
 	local p="${1:-}" u
 	[ -n "$p" ] && _pkg_is_installed "$p" || return 1
-	u="$(_awg_dep_users "$p" 2>/dev/null | grep -vx openssl-util | grep .)"
+	u="$(_awg_dep_users "$p" 2>/dev/null | grep -vxE 'openssl-util|mbedtls-util' | grep .)"
 	[ -z "$u" ]
 }
-_st_ssl_purge() {   # убрать openssl-util и то, что приехало с ним, если это больше никому не нужно
-	local p pass=0 gone rc=0
+_st_ssl_purge() {   # убрать пакет-помощник и то, что приехало с ним, если это больше никому не нужно
+	local p pass=0 gone rc=0 hp
 	[ -s "$ST_SSL_DEPS" ] || return 0
-	if _pkg_is_installed openssl-util; then
-		_zm_pkg_purge openssl-util >/dev/null 2>&1 || rc=1
-		# openssl-util остался — зависимость не трогаем, иначе он сам сломается; список оставляем на повтор
-		_pkg_is_installed openssl-util && rc=1
+	for hp in $ST_SSL_HELPERS; do
+		_pkg_is_installed "$hp" || continue
+		_zm_pkg_purge "$hp" >/dev/null 2>&1 || rc=1
+		# помощник остался — зависимость не трогаем, иначе он сам сломается; список оставляем на повтор
+		_pkg_is_installed "$hp" && rc=1
 		[ "$rc" = 0 ] || return 1
-	fi
+	done
 	# apk сам снимает осиротевшие зависимости; на opkg их приходится убирать по одной и только ненужные
 	while [ "$pass" -lt 4 ]; do
 		pass=$((pass + 1)); gone=0
 		for p in $(cat "$ST_SSL_DEPS" 2>/dev/null); do
-			[ "$p" = openssl-util ] && continue
+			case "$p" in openssl-util|mbedtls-util) continue ;; esac
 			_st_ssl_orphan "$p" || continue
 			_zm_pkg_purge "$p" >/dev/null 2>&1 && gone=$((gone + 1)) || rc=1
 		done
 		[ "$gone" = 0 ] && break
 	done
-	[ "$rc" = 0 ] && rm -f "$ST_SSL_DEPS" 2>/dev/null
+	[ "$rc" = 0 ] && rm -f "$ST_SSL_DEPS" "$ST_SSL_NAME" 2>/dev/null
 	return $rc
 }
-_st_ssl_trace() {   # что показать «Очистке» как хвосты Steer: openssl-util и осиротевшая libopenssl3
-	_pkg_is_installed openssl-util && echo "pkg:openssl-util"
-	_st_ssl_orphan libopenssl3 && echo "dep:libopenssl3"
+_st_ssl_trace() {   # что показать «Очистке» как хвосты Steer: пакет-помощник и осиротевшая библиотека
+	local hp
+	for hp in $ST_SSL_HELPERS; do _pkg_is_installed "$hp" && echo "pkg:$hp"; done
+	for hp in $ST_SSL_LIBS; do _st_ssl_orphan "$hp" && echo "dep:$hp"; done
+	return 0
+}
+_st_ssl_cleanup() {   # убрать поставленный нами пакет для ключа P-256 и его зависимости; $1=say|echo — чем сказать
+	local hp
+	[ -s "$ST_SSL_DEPS" ] || return 0
+	hp="$(_st_ssl_name)"
+	if _st_ssl_purge; then
+		case "${1:-say}" in
+			echo) echo "   ✓ $hp (ставили его для ключа MASQUE) и его зависимости убраны" ;;
+			*) _rb_say "$hp (ставили его для ключа MASQUE) и его зависимости убраны" ;;
+		esac
+	else
+		_rb_warn "$hp (ставили его для ключа MASQUE) убрать не удалось — удалите вручную: apk del $hp (или opkg remove $hp)"
+	fi
 	return 0
 }
 _st_running() { _job_alive steer; }
@@ -7922,7 +7947,7 @@ AWG_DEPS="$ZM_STATE_DIR/awg.deps"
 # пакеты, которые ставились вместе с AmneziaWG до этого исправления
 AWG_DEPS_LEGACY="wireguard-tools kmod-wireguard luci-proto-wireguard"
 # системные пакеты, которые чистка не трогает никогда, даже если они «новые»
-AWG_DEPS_PROTECT='^(kernel|kernel[0-9.]*|libc|libgcc[0-9]*|libpthread|libstdcpp[0-9]*|libustream[0-9a-z-]*|ca-bundle|ca-certificates|dnsmasq[0-9a-z-]*|odhcpd[0-9a-z-]*|odhcp6c|firewall[0-9]*|nftables[0-9a-z-]*|ubus|ubox|rpcd[0-9a-z-]*|uci|netifd|procd|base-files|busybox|logd|mtd|opkg|apk|libapk|wpad[0-9a-z-]*|hostapd[0-9a-z-]*|libuci[0-9a-z-]*|libubus[0-9a-z-]*|libubox[0-9a-z-]*|libnl[0-9a-z-]*|libmnl|jsonfilter|jshn|jsonschema|dropbear|ppp[0-9a-z-]*|zlib|zlib-ng|libopenssl[0-9a-z-]*|openssl-util)$'
+AWG_DEPS_PROTECT='^(kernel|kernel[0-9.]*|libc|libgcc[0-9]*|libpthread|libstdcpp[0-9]*|libustream[0-9a-z-]*|ca-bundle|ca-certificates|dnsmasq[0-9a-z-]*|odhcpd[0-9a-z-]*|odhcp6c|firewall[0-9]*|nftables[0-9a-z-]*|ubus|ubox|rpcd[0-9a-z-]*|uci|netifd|procd|base-files|busybox|logd|mtd|opkg|apk|libapk|wpad[0-9a-z-]*|hostapd[0-9a-z-]*|libuci[0-9a-z-]*|libubus[0-9a-z-]*|libubox[0-9a-z-]*|libnl[0-9a-z-]*|libmnl|jsonfilter|jshn|jsonschema|dropbear|ppp[0-9a-z-]*|zlib|zlib-ng|libopenssl[0-9a-z-]*|openssl-util|libmbedtls[0-9a-z-]*|mbedtls-util)$'
 
 _awg_pkg_list() {
 	if [ -f /lib/apk/db/installed ]; then sed -n 's/^P://p' /lib/apk/db/installed
@@ -9645,7 +9670,7 @@ steer_action() {
 		masque_recreate) _st_mq_cron_set "$mode" ;;
 		masque_cron) _st_mq_cron_tick ;;
 		lan_list) steer_lan_list ;;
-		masque_status|masque_register|masque_remove|masque_set|masque_autoport|masque_ptest) stl_masque_action "$action" "$mode" ;;
+		masque_status|masque_register|masque_remove|masque_set|masque_autoport) stl_masque_action "$action" "$mode" ;;
 		spec_history) _stl_hist_json ;;
 		spec_restore) _stl_hist_restore "$mode" ;;
 		fw_check)
@@ -10036,6 +10061,17 @@ _st_out_tun_devs() {
 	_st_warp_ext && _st_ext_if
 	return 0
 }
+# 5.212: все устройства выходов Steer — для nft-запрета QUIC (_st_quic_nft_sync).
+# В _st_out_tun_devs() попадают только iface-секции; WARP-группа, vpn-секции и MASQUE
+# выходят своими устройствами, поэтому у srs-правил QUIC оставался открытым.
+_st_out_devs_all() {
+	{ _st_out_tun_devs
+	  _st_vpn_devs_all
+	  _st_wifs_all
+	  echo "$STL_MASQUE_OUT"
+	} 2>/dev/null | tr -s ' \t\r' '\n' | grep -E '^[A-Za-z0-9_.-]{1,15}$' | awk '!x[$0]++'
+	return 0
+}
 
 ST_LAN_EXTRA="$ST_DIR/lan.extra"
 ST_LAN_MAX=8
@@ -10100,7 +10136,7 @@ _zm_plural() {
 FK_ZASH_MARK=".zm-zashboard"
 
 FK_REPO="yandexru45/netshift"
-FK_PIN="0.9.13"
+FK_PIN="0.9.17"
 FK_MARK="/usr/lib/netshift/zm-managed"
 FK_UC="/opt/zapret-manager-luci/netshift.uc"
 ZM_AG_JQ="/opt/zapret-manager-luci/autogrp.jq"
@@ -13499,7 +13535,7 @@ _pg_found() {
 	for t in $(_pg_trace "$1"); do
 		case "$t" in
 			pkg:*) _pg_pkg "${t#pkg:}" && echo "пакет ${t#pkg:}" ;;
-			dep:*) p="${t#dep:}"; _st_ssl_orphan "$p" && echo "пакет $p (зависимость openssl-util, больше никому не нужна)" ;;
+			dep:*) p="${t#dep:}"; _st_ssl_orphan "$p" && echo "пакет $p (зависимость пакета для ключа MASQUE, больше никому не нужна)" ;;
 			nft:*) nft list table inet "${t#nft:}" >/dev/null 2>&1 && echo "правила nft ${t#nft:}" ;;
 			cron:*) grep -qF "# ${t#cron:}" "$CRON_FILE" 2>/dev/null && echo "задания расписания (# ${t#cron:})" ;;
 			cronrx:*) grep -qF "${t#cronrx:}" "$CRON_FILE" 2>/dev/null && echo "задания расписания (${t#cronrx:})" ;;
@@ -15891,92 +15927,13 @@ _fk_ip_clean() {
 }
 
 _fk_fast_patch() {
-	local f=/usr/lib/netshift/rulesets.sh n
-	[ -f "$f" ] && [ -f /usr/lib/netshift/nft.sh ] && [ -f /usr/lib/netshift/helpers.sh ] || return 0
-	# 0.9.17+: движок сам грузит пачки через `nft -f -` и достаёт ip_cidr из
-	# логических OR-правил — старые копии функций только откатывали бы это.
-	if grep -q '^_nft_load_chunks_stdin() {$' /usr/lib/netshift/nft.sh && grep -q 'def walk_rules' "$f"; then
-		grep -q '^# zm-fast-begin' "$f" && sed -i '/^# zm-fast-begin/,/^# zm-fast-end$/d' "$f"
-		return 0
-	fi
-	grep -q '^# zm-fast-begin 3$' "$f" && return 0
-	for n in patch_source_ruleset_rules import_plain_domain_list_to_local_source_ruleset_chunked import_plain_subnet_list_to_local_source_ruleset_chunked extract_ip_cidr_from_json_ruleset_to_file; do
-		grep -q "^$n() {" "$f" || return 0
-	done
-	grep -q '^nft_add_set_elements() {' /usr/lib/netshift/nft.sh && grep -q '^nft_add_set_elements_from_file_chunked() {' /usr/lib/netshift/nft.sh || return 0
-	grep -q '^comma_string_to_json_array() {' /usr/lib/netshift/helpers.sh || return 0
+	local f=/usr/lib/netshift/rulesets.sh
+	# 5.211: движок 0.9.17+ сам грузит пачки через `nft -f -` (_nft_load_chunks_stdin) и достаёт ip_cidr
+	# из логических OR-правил (walk_rules). Прежний блок zm-fast подменял эти функции своими копиями
+	# и только откатывал бы новое поведение, поэтому его больше не пишем — только убираем, если он
+	# остался от старых версий Forkozz.
+	[ -f "$f" ] || return 0
 	grep -q '^# zm-fast-begin' "$f" && sed -i '/^# zm-fast-begin/,/^# zm-fast-end$/d' "$f"
-	cat >> "$f" << 'ZM_FK_FAST_EOF'
-# zm-fast-begin 3
-_zm_fast_subnets() {
-	awk -v n="$2" '{ gsub(/\r/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); if ($0 == "") next
-		m = split($0, p, "/"); if (m > 2) next
-		if (m == 2 && (p[2] !~ /^[0-9]+$/ || length(p[2]) > 2 || p[2] + 0 > 32)) next
-		if (split(p[1], o, ".") != 4) next
-		ok = 1; for (i = 1; i <= 4; i++) if (o[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || o[i] + 0 > 255) ok = 0
-		if (!ok || ($0 in seen)) next
-		seen[$0] = 1; buf = buf (c ? "," : "") $0
-		if (++c == n) { print buf; buf = ""; c = 0 } }
-		END { if (c) print buf }' "$1"
-}
-
-_zm_fast_domains() {
-	awk -v n="$2" -v px="$3" '{ gsub(/\r/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); if ($0 == "") next
-		d = tolower($0); if (px && d ~ /^(full|keyword|regexp?):/) next
-		sub(/^(full|domain|suffix):/, "", d); t = d; sub(/^\./, "", t)
-		if (t !~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/) next
-		if (t ~ /^[0-9.]+$/ || (d in seen)) next
-		seen[d] = 1; buf = buf (c ? "," : "") d
-		if (++c == n) { print buf; buf = ""; c = 0 } }
-		END { if (c) print buf }' "$1"
-}
-
-import_plain_domain_list_to_local_source_ruleset_chunked() {
-	local plain_list_filepath="$1" ruleset_filepath="$2" chunk_size="${3:-1000}" zm_tmp zm_line zm_px="" zm_work
-	command -v _import_plain_domain_list_into >/dev/null 2>&1 && command -v domain_rule_normalize >/dev/null 2>&1 && zm_px=1
-	zm_tmp="$(mktemp)"
-	_zm_fast_domains "$plain_list_filepath" "$chunk_size" "$zm_px" > "$zm_tmp"
-	while IFS= read -r zm_line; do
-		[ -n "$zm_line" ] || continue
-		patch_source_ruleset_rules "$ruleset_filepath" "domain_suffix" "$(comma_string_to_json_array "$zm_line")"
-	done < "$zm_tmp"
-	if [ -n "$zm_px" ]; then
-		tr -d '\r' < "$plain_list_filepath" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -Ei '^(full|keyword|regexp?):' > "$zm_tmp"
-		if [ -s "$zm_tmp" ] && zm_work="$(mktemp -d)"; then
-			( _import_plain_domain_list_into "$zm_work" "$zm_tmp" "$ruleset_filepath" "$chunk_size" )
-			rm -rf "$zm_work"
-		fi
-	fi
-	rm -f "$zm_tmp"
-}
-
-import_plain_subnet_list_to_local_source_ruleset_chunked() {
-	local plain_list_filepath="$1" ruleset_filepath="$2" chunk_size="${3:-1000}" zm_tmp zm_line
-	zm_tmp="$(mktemp)"
-	_zm_fast_subnets "$plain_list_filepath" "$chunk_size" > "$zm_tmp"
-	while IFS= read -r zm_line; do
-		[ -n "$zm_line" ] || continue
-		patch_source_ruleset_rules "$ruleset_filepath" "ip_cidr" "$(comma_string_to_json_array "$zm_line")"
-	done < "$zm_tmp"
-	rm -f "$zm_tmp"
-}
-
-nft_add_set_elements_from_file_chunked() {
-	local filepath="$1" nft_table_name="$2" nft_set_name="$3" chunk_size="${4:-5000}" zm_tmp zm_line
-	zm_tmp="$(mktemp)"
-	_zm_fast_subnets "$filepath" "$chunk_size" > "$zm_tmp"
-	while IFS= read -r zm_line; do
-		[ -n "$zm_line" ] || continue
-		nft_add_set_elements "$nft_table_name" "$nft_set_name" "$zm_line"
-	done < "$zm_tmp"
-	rm -f "$zm_tmp"
-}
-
-extract_ip_cidr_from_json_ruleset_to_file() {
-	jq -r '.rules[]? | .ip_cidr? // empty | if type == "array" then .[] else . end' "$1" > "$2" 2>/dev/null
-}
-# zm-fast-end
-ZM_FK_FAST_EOF
 	return 0
 }
 
@@ -16104,56 +16061,41 @@ _fk_dup_collapse() {
 }
 
 _fk_updl_patch() {
-	local f=/usr/lib/netshift/updater.sh t
-	[ -f "$f" ] || return 0
-
-	# 5.115: до этой версии блок дописывался без маркеров, поэтому патч
-	# применялся повторно на каждом из четырёх вызовов. Второй вызов
-	# переименовывал обёртку в zm_updates_download_to_file_raw, она начинала
-	# вызывать сама себя, стек заканчивался и шелл падал с SIGSEGV (rc=139).
-	# Схлопываем такие дубли и дальше пишем блок с маркерами, как в 5.109.
-	_fk_dup_collapse "$f" zm_updates_download_to_file_raw
-
-	grep -q '^# zm-updl-begin 1$' "$f" && return 0
-	if grep -q '^# zm-updl-begin' "$f"; then
-		sed -i '/^# zm-updl-begin/,/^# zm-updl-end$/d' "$f"
-	fi
-
-	if grep -q '^zm_updates_download_to_file_raw() {$' "$f"; then
-		if grep -q '^updates_download_to_file() {$' "$f"; then
-			t="$f.zm-wrap.$$"
-			awk '
-				skip { if ($0 == "}") skip = 0; next }
-				/^updates_download_to_file\(\) \{/ { skip = 1; next }
-				{ print }
-			' "$f" > "$t" 2> /dev/null
-			if [ -s "$t" ]; then
-				mv -f "$t" "$f" 2> /dev/null || rm -f "$t"
-			fi
-			rm -f "$t"
+	local m ours="$ZM_STATE_DIR/fk.mirrors" cur old keep="" want="" final
+	[ -f /etc/config/netshift ] && command -v uci >/dev/null 2>&1 || return 0
+	# 5.211: у движка 0.9.15+ своя настройка зеркал для компонентов и обновлений
+	# (updater.sh: updates_download_to_file → прокси → напрямую → update_mirror). Вместо обёртки над
+	# updates_download_to_file просто записываем туда наши зеркала GitHub; чужие записи не трогаем.
+	grep -q 'updates_download_via_mirrors' /usr/lib/netshift/updater.sh 2>/dev/null || return 0
+	# Старый блок zm-updl (обёртка над updates_download_to_file) убираем: движок сам умеет зеркала.
+	if grep -q '^# zm-updl-begin' /usr/lib/netshift/updater.sh 2>/dev/null; then
+		sed -i '/^# zm-updl-begin/,/^# zm-updl-end$/d' /usr/lib/netshift/updater.sh
+		_fk_dup_collapse /usr/lib/netshift/updater.sh zm_updates_download_to_file_raw
+		if grep -q '^zm_updates_download_to_file_raw() {$' /usr/lib/netshift/updater.sh &&
+			! grep -q '^updates_download_to_file() {$' /usr/lib/netshift/updater.sh; then
+			sed -i 's/^zm_updates_download_to_file_raw() {$/updates_download_to_file() {/' /usr/lib/netshift/updater.sh
 		fi
-	else
-		[ "$(grep -c '^updates_download_to_file() {$' "$f")" = 1 ] || return 0
-		sed -i 's/^updates_download_to_file() {$/zm_updates_download_to_file_raw() {/' "$f"
 	fi
-	grep -q '^zm_updates_download_to_file_raw() {$' "$f" || return 0
-	cat >> "$f" << 'ZM_FK_UPDL_EOF'
-# zm-updl-begin 1
-updates_download_to_file() {
-	case "$1" in
-		https://github.com/*|https://raw.githubusercontent.com/*) ;;
-		*) zm_updates_download_to_file_raw "$@"; return ;;
-	esac
-	if [ "$3" = nomirror ] || [ ! -x /opt/zapret-manager-luci/backend.sh ] || [ -n "$(updates_components_proxy_address 2> /dev/null)" ]; then
-		zm_updates_download_to_file_raw "$@"
-		return
+	[ -s "$ours" ] && old="$(cat "$ours" 2>/dev/null)"
+	cur="$(uci -q get netshift.settings.update_mirror 2>/dev/null)"
+	for m in $cur; do
+		case " $old " in *" $m "*) ;; *) keep="$keep $m" ;; esac
+	done
+	for m in $(gh_mirrors 2>/dev/null); do
+		case "$m" in
+			http://*|https://*) m="${m%/}/" ;;
+			*) m="https://${m%/}/" ;;
+		esac
+		want="$want $m"
+	done
+	final="$(printf '%s' "$keep$want" | sed 's/^ *//; s/ *$//')"
+	if [ "$final" != "$(printf '%s' "$cur" | sed 's/^ *//; s/ *$//')" ]; then
+		uci -q delete netshift.settings.update_mirror
+		for m in $final; do uci -q add_list netshift.settings.update_mirror="$m"; done
+		uci -q commit netshift
 	fi
-	/opt/zapret-manager-luci/backend.sh gh_get "$1" "$2" 240 > /dev/null 2>&1 && [ -s "$2" ] && return 0
-	rm -f "$2" 2> /dev/null
-	command -v updates_download_via_mirrors > /dev/null 2>&1 && updates_download_via_mirrors "$1" "$2"
-}
-# zm-updl-end
-ZM_FK_UPDL_EOF
+	mkdir -p "$ZM_STATE_DIR"
+	if [ -n "$want" ]; then printf '%s\n' "${want# }" > "$ours"; else rm -f "$ours"; fi
 	return 0
 }
 
@@ -17904,7 +17846,7 @@ _fk_resume() {
 }
 
 do_fk_install() {
-	local mode="$1" tag tmp="$JOBS_DIR/netshift-src" tgz src rel major b need="" p free was_run=0 was_en=0 fresh=1 sbfree=0
+	local mode="$1" tag tmp="$JOBS_DIR/netshift-src" tgz src rel major b need="" p free was_run=0 was_en=0 fresh=1 sbfree=0 pkg pkgtag
 	local keep="$JOBS_DIR/netshift.conf.keep"
 	_fk_say "Проверяем роутер: версию OpenWrt, свободную память и конфликты"
 	rel="$(awk -F\' '/DISTRIB_RELEASE/ {print $2}' /etc/openwrt_release)"
@@ -17923,7 +17865,7 @@ do_fk_install() {
 	echo "   ✓ OpenWrt $rel, свободно ${free:+$((free / 1024)) МБ}, конфликтов нет"
 
 	_zm_net_prepare "$(_zm_feed_host)" || return 1
-	_zm_dns_ok codeload.github.com || _zm_net_heal
+	{ _zm_dns_ok github.com || _zm_dns_ok codeload.github.com; } || _zm_net_heal
 	_fk_say "Обновляем список пакетов"
 	$UPDATE || { echo "ОШИБКА: список пакетов не обновился — проверьте интернет"; return 1; }
 	_fk_say "Проверяем нужные пакеты"
@@ -17944,24 +17886,49 @@ do_fk_install() {
 	_fk_say "Скачиваем движок Forkozz $tag с GitHub"
 	rm -rf "$tmp"
 	mkdir -p "$tmp"
-	tgz="$tmp/src.tar.gz"
-	_zm_gh_get "https://codeload.github.com/$FK_REPO/tar.gz/refs/tags/$tag" "$tgz" ||
-		_zm_gh_get "https://github.com/$FK_REPO/archive/refs/tags/$tag.tar.gz" "$tgz" || {
-		rm -rf "$tmp"
-		echo "ОШИБКА: GitHub не отвечает — ни напрямую, ни через WARP"
-		return 1
-	}
-	if ! tar -xzf "$tgz" -C "$tmp" 2>/dev/null; then
-		rm -rf "$tmp"
-		echo "ОШИБКА: архив скачался битым — попробуйте ещё раз"
-		return 1
+	case "$tag" in v[0-9]*) tag="${tag#v}" ;; esac
+	pkgtag="$tag"
+	# 5.211: движок берём из готового пакета релиза (netshift-<тег>-r1-all.ipk), а не сборкой из
+	# исходников репозитория: в пакете версия уже проставлена, а состав файлов ровно тот, что проверил
+	# апстрим. Сам пакет только распаковываем (data.tar.gz) и дальше раскладываем через zm-new, как
+	# раньше — поэтому установка остаётся такой же атомарной. Если пакета нет, запасной путь —
+	# исходники тега из репозитория.
+	src=""
+	pkg="$tmp/netshift.ipk"
+	_zm_gh_get "https://github.com/$FK_REPO/releases/download/$pkgtag/netshift-$pkgtag-r1-all.ipk" "$pkg" || rm -f "$pkg"
+	if [ -s "$pkg" ] && mkdir -p "$tmp/ipk" "$tmp/pkg" "$tmp/src/usr/lib" "$tmp/src/usr/bin" "$tmp/src/etc/init.d" "$tmp/src/etc/config" &&
+		tar -xzf "$pkg" -C "$tmp/ipk" 2>/dev/null && [ -s "$tmp/ipk/data.tar.gz" ] &&
+		tar -xzf "$tmp/ipk/data.tar.gz" -C "$tmp/pkg" 2>/dev/null &&
+		cp -R "$tmp/pkg/usr/lib/netshift/." "$tmp/src/usr/lib/" 2>/dev/null &&
+		cp -f "$tmp/pkg/usr/bin/netshift" "$tmp/src/usr/bin/netshift" 2>/dev/null &&
+		cp -f "$tmp/pkg/etc/init.d/netshift" "$tmp/src/etc/init.d/netshift" 2>/dev/null &&
+		cp -f "$tmp/pkg/etc/config/netshift" "$tmp/src/etc/config/netshift" 2>/dev/null &&
+		[ -f "$tmp/src/usr/bin/netshift" ] && [ -f "$tmp/src/usr/lib/constants.sh" ]; then
+		[ -f "$tmp/pkg/etc/init.d/netshift-naive" ] && cp -f "$tmp/pkg/etc/init.d/netshift-naive" "$tmp/src/etc/init.d/netshift-naive"
+		src="$tmp/src"
+		echo "   ✓ Пакет релиза скачан ($(ls -l "$pkg" 2>/dev/null | awk '{ printf "%d КБ", ($5 + 1023) / 1024 }')), распаковываем"
 	fi
-	echo "   ✓ Архив скачан ($(ls -l "$tgz" 2>/dev/null | awk '{ printf "%d КБ", ($5 + 1023) / 1024 }')), распаковываем"
-	rm -f "$tgz"
-	src="$(ls -d "$tmp"/*/netshift/files 2>/dev/null | head -n1)"
+	rm -f "$pkg"
+	if [ -z "$src" ]; then
+		tgz="$tmp/src.tar.gz"
+		_zm_gh_get "https://codeload.github.com/$FK_REPO/tar.gz/refs/tags/$tag" "$tgz" ||
+			_zm_gh_get "https://github.com/$FK_REPO/archive/refs/tags/$tag.tar.gz" "$tgz" || {
+			rm -rf "$tmp"
+			echo "ОШИБКА: GitHub не отвечает — ни напрямую, ни через WARP"
+			return 1
+		}
+		if ! tar -xzf "$tgz" -C "$tmp" 2>/dev/null; then
+			rm -rf "$tmp"
+			echo "ОШИБКА: архив скачался битым — попробуйте ещё раз"
+			return 1
+		fi
+		echo "   ✓ Архив скачан ($(ls -l "$tgz" 2>/dev/null | awk '{ printf "%d КБ", ($5 + 1023) / 1024 }')), распаковываем"
+		rm -f "$tgz"
+		src="$(ls -d "$tmp"/*/netshift/files 2>/dev/null | head -n1)"
+	fi
 	if [ ! -f "$src/usr/bin/netshift" ] || [ ! -f "$src/usr/lib/constants.sh" ] || [ ! -f "$src/etc/init.d/netshift" ] || [ ! -f "$src/etc/config/netshift" ]; then
 		rm -rf "$tmp"
-		echo "ОШИБКА: в архиве движка Forkozz нет нужных файлов"
+		echo "ОШИБКА: в пакете движка Forkozz нет нужных файлов"
 		return 1
 	fi
 	sed -i "s#__COMPILED_VERSION_VARIABLE__#$tag#g" "$src/usr/lib/constants.sh"
@@ -18067,6 +18034,7 @@ do_fk_install() {
 		_fk_say "DNS по умолчанию: Quad9 9.9.9.9 (обычный UDP). Сменить можно в «Настройках»"
 	fi
 	chmod 0644 /etc/config/netshift
+	_fk_updl_patch
 	_fk_log_default
 	_fk_sync
 
@@ -19891,6 +19859,7 @@ zm_watch() {
 		_fk_ghdl_patch
 		_fk_subck_patch
 		_fk_hdr_patch
+		_fk_updl_patch
 		_fk_b4_watch
 		_fk_ru_watch
 		_fk_rs_watch
@@ -35814,7 +35783,7 @@ _st_dnsopt_save() {
 # "quic":"block" в правилах с srs, поэтому UDP/443 на tun-интерфейсы
 # режем в nft напрямую — клиенты сразу идут по TCP/HTTPS.
 _st_quic_nft_sync() {
-	local base="${ST_NFT_D:-/usr/share/nftables.d}" f t d new old
+	local base="${ST_NFT_D:-/usr/share/nftables.d}" f t d new="" old=""
 	f="$base/chain-pre/forward/40-zm-steer-quic.nft"
 	command -v nft >/dev/null 2>&1 || return 0
 	[ -d "$base" ] || return 0
@@ -35825,7 +35794,7 @@ _st_quic_nft_sync() {
 		mkdir -p "$ST_RUN" 2>/dev/null
 		t="$ST_RUN/quic.$$.nft"
 		( : > "$t" ) 2>/dev/null || return 0
-		for d in $(_st_out_tun_devs 2>/dev/null); do
+		for d in $(_st_out_devs_all 2>/dev/null); do
 			printf 'oifname "%s" udp dport 443 counter reject comment "zm-steer-quic"\n' "$d" >> "$t"
 			new=1
 		done
@@ -37464,9 +37433,6 @@ _st_masque_on() { [ -f "$ST_MASQUE_ON" ] && _st_masque_have; }
 _st_masque_setv() { sed -n "s/^$1=//p" "$ST_MASQUE_SET" 2>/dev/null | head -n 1; }
 _st_masque_srv() {
 	local v; v="$(_st_masque_setv server)"
-	# Точка входа не задана вручную — берём ту, что последней прошла рукопожатие (srv_ok),
-	# иначе выданную Cloudflare при регистрации (creds), иначе пресет.
-	[ -n "$v" ] || v="$(_st_masque_setv srv_ok)"
 	[ -n "$v" ] || v="$(_st_masque_val server)"
 	[ -n "$v" ] || v="$STL_MASQUE_SRV"
 	printf '%s' "$v"
@@ -37510,9 +37476,9 @@ _st_masque_status_json() {
 	[ "$(_st_masque_autoport)" = 1 ] && auto=true
 	[ "$(_st_masque_probe)" = 1 ] && probe=true
 	pko="$(_st_masque_setv port_ok)"; case "$pko" in ''|*[!0-9]*) pko=0 ;; esac
-	printf '{"on":%s,"have":%s,"server":"%s","srv_set":"%s","srv_ok":"%s","servers":"%s","port":%s,"port_ok":%s,"address":"%s","sni":"%s","auto":%s,"probe":%s,"ports":"%s","recreate":"%s","fix":%s,"ptest":%s}' \
-		"$on" "$have" "$(esc "$(_st_masque_srv)")" "$(esc "$(_st_masque_setv server)")" "$(esc "$(_st_masque_setv srv_ok)")" "$STL_MASQUE_SERVERS" "$(_st_masque_port)" "$pko" \
-		"$(esc "$(_st_masque_val address)")" "$(esc "$(_st_masque_sni)")" "$auto" "$probe" "$STL_MASQUE_PORTS" "$(esc "$(_st_mq_cron_get)")" "$(_st_mqfix_json)" "$(_st_masque_ptest_json)"
+	printf '{"on":%s,"have":%s,"server":"%s","srv_set":"%s","port":%s,"port_ok":%s,"address":"%s","sni":"%s","auto":%s,"probe":%s,"ports":"%s","recreate":"%s","fix":%s}' \
+		"$on" "$have" "$(esc "$(_st_masque_srv)")" "$(esc "$(_st_masque_setv server)")" "$(_st_masque_port)" "$pko" \
+		"$(esc "$(_st_masque_val address)")" "$(esc "$(_st_masque_sni)")" "$auto" "$probe" "$STL_MASQUE_PORTS" "$(esc "$(_st_mq_cron_get)")" "$(_st_mqfix_json)"
 }
 
 _st_masque_zone() {
@@ -37558,26 +37524,44 @@ _st_masque_zone() {
 }
 
 _st_masque_b64f() {
-	# base64 из файла: busybox/coreutils, а если их нет — сам openssl.
+	# base64 из файла: busybox/coreutils, а если их нет — сам openssl ($2, если он есть).
 	local f="$1" t="$2" s=""
 	[ -s "$f" ] || return 0
 	if command -v base64 >/dev/null 2>&1; then s="$(base64 < "$f" 2>/dev/null | tr -d '\n\r ')" || s=""; fi
-	[ -n "$s" ] || s="$("$t" base64 -A -in "$f" 2>/dev/null | tr -d '\n\r ')" || s=""
+	if [ -z "$s" ] && [ -n "$t" ]; then s="$("$t" base64 -A -in "$f" 2>/dev/null | tr -d '\n\r ')" || s=""; fi
 	printf '%s' "$s"
 }
-_st_masque_keygen() {
-	local tool pem der pder
-	tool="$(command -v openssl 2>/dev/null)"
-	if [ -z "$tool" ]; then
-		echo "   ставим openssl-util — им создаём ключ P-256"
-		_st_ssl_snap "/tmp/zm-ssl-before.$$"
-		$UPDATE >/dev/null 2>&1
-		$INSTALL openssl-util >&2 || true
-		_st_ssl_track "/tmp/zm-ssl-before.$$"
-		tool="$(command -v openssl 2>/dev/null)"
-	fi
-	[ -n "$tool" ] || { echo "   нет openssl — ключ P-256 создать нечем"; return 1; }
-	mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
+_st_mq_b64hex() {   # hex → base64 одной строкой (только текст: без бинарных файлов и NUL в переменных)
+	printf '%s' "$1" | tr 'A-F' 'a-f' | awk '
+		BEGIN { hx = "0123456789abcdef"; b6 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" }
+		{ s = s $0 }
+		END {
+			n = 0
+			for (i = 1; i + 1 <= length(s); i += 2) {
+				hi = index(hx, substr(s, i, 1)) - 1
+				lo = index(hx, substr(s, i + 1, 1)) - 1
+				if (hi < 0 || lo < 0) exit 1
+				n++; B[n] = hi * 16 + lo
+			}
+			if (n == 0) exit 1
+			for (i = 1; i <= n; i += 3) {
+				a = B[i]; b = (i + 1 <= n) ? B[i + 1] : 0; c = (i + 2 <= n) ? B[i + 2] : 0
+				v = a * 65536 + b * 256 + c
+				r = r substr(b6, int(v / 262144) % 64 + 1, 1) substr(b6, int(v / 4096) % 64 + 1, 1)
+				r = r (i + 1 <= n ? substr(b6, int(v / 64) % 64 + 1, 1) : "=")
+				r = r (i + 2 <= n ? substr(b6, v % 64 + 1, 1) : "=")
+			}
+			print r
+		}'
+}
+_st_mq_kind() {   # чем создаём ключ P-256: openssl | mbedtls (gen_key + cert_req) | пусто
+	if command -v openssl >/dev/null 2>&1; then echo openssl; return 0; fi
+	if command -v gen_key >/dev/null 2>&1 && command -v cert_req >/dev/null 2>&1; then echo mbedtls; return 0; fi
+	return 1
+}
+_st_mq_keygen_openssl() {   # $1 — путь к openssl; кладёт M_PRIV/M_PUB: SEC1 DER 121 Б → base64, SPKI DER 91 Б → base64
+	local tool="$1" pem der pder
+	[ -n "$tool" ] || return 1
 	pem="$ST_MASQUE_DIR/key.$$.pem"; der="$ST_MASQUE_DIR/key.$$.priv.der"; pder="$ST_MASQUE_DIR/key.$$.pub.der"
 	rm -f "$pem" "$der" "$pder"
 	( umask 077; "$tool" ecparam -name prime256v1 -genkey -noout -out "$pem" ) 2>/dev/null ||
@@ -37602,14 +37586,71 @@ _st_masque_keygen() {
 	M_PRIV="$(_st_masque_b64f "$der" "$tool")"
 	M_PUB="$(_st_masque_b64f "$pder" "$tool")"
 	rm -f "$pem" "$der" "$pder"
+	return 0
+}
+_st_mq_keygen_mbedtls() {   # gen_key + cert_req из mbedtls-util: те же 121 Б SEC1 DER и 91 Б SPKI DER, что у openssl
+	local gk cr pem der hex pubhex pre
+	pre='3059301306072a8648ce3d020106082a8648ce3d030107034200'
+	gk="$(command -v gen_key 2>/dev/null)"; cr="$(command -v cert_req 2>/dev/null)"
+	[ -n "$gk" ] && [ -n "$cr" ] || return 1
+	pem="$ST_MASQUE_DIR/key.$$.pem"; der="$ST_MASQUE_DIR/key.$$.priv.der"
+	rm -f "$pem" "$der"
+	# gen_key печатает приватный ключ (D, X, Y) в stdout — глушим, чтобы он не утёк в лог и панель
+	( umask 077; "$gk" type=ec ec_curve=secp256r1 filename="$der" format=der ) >/dev/null 2>&1
+	[ -s "$der" ] || { rm -f "$der"; echo "   gen_key не создал ключ P-256"; return 1; }
+	# Свой открытый ключ gen_key не отдаёт — берём SPKI из CSR, который делает cert_req (он умеет только PEM)
+	( umask 077; "$cr" filename="$der" output_file="$pem" subject_name=CN=zm ) >/dev/null 2>&1
+	[ -s "$pem" ] || { rm -f "$der" "$pem"; echo "   cert_req не сделал CSR для ключа P-256"; return 1; }
+	# CSR PEM → DER → hex; SPKI P-256 узнаём по фиксированному префиксу (26 Б) и берём 91 Б = 182 hex-символа
+	hex="$(grep -v -- '-----' "$pem" 2>/dev/null | tr -d '\r\n ' | base64 -d 2>/dev/null | od -An -v -tx1 2>/dev/null | tr -d ' \n')"
+	pubhex="$(printf '%s' "$hex" | awk -v pre="$pre" '{ t = tolower($0); i = index(t, pre); if (i < 1) exit 1; print substr(t, i, 182) }')"
+	rm -f "$pem"
+	case "$pubhex" in
+		"$pre"*) [ "${#pubhex}" = 182 ] || pubhex="" ;;
+		*) pubhex="" ;;
+	esac
+	if [ -z "$pubhex" ]; then rm -f "$der"; echo "   в CSR не найден открытый ключ P-256"; return 1; fi
+	M_PRIV="$(_st_masque_b64f "$der" "")"
+	M_PUB="$(_st_mq_b64hex "$pubhex")"
+	rm -f "$der"
+	return 0
+}
+_st_masque_keygen() {
+	local kind tool
+	kind="$(_st_mq_kind)"
+	if [ -z "$kind" ]; then
+		# openssl-util тянет libopenssl3 (≈1.7 МБ флеша), а mbedtls-util — ≈33 КБ, и libmbedtls обычно уже стоит (wpad-mbedtls)
+		echo "   ставим mbedtls-util — им создаём ключ P-256 (≈33 КБ против ≈300 КБ + libopenssl3 у openssl-util)"
+		_st_ssl_snap "/tmp/zm-ssl-before.$$"
+		$UPDATE >/dev/null 2>&1
+		$INSTALL mbedtls-util >&2 || true
+		_st_ssl_track "/tmp/zm-ssl-before.$$"
+		kind="$(_st_mq_kind)"
+	fi
+	if [ -z "$kind" ]; then
+		echo "   mbedtls-util не встал — ставим openssl-util"
+		_st_ssl_snap "/tmp/zm-ssl-before.$$"
+		$INSTALL openssl-util >&2 || true
+		_st_ssl_track "/tmp/zm-ssl-before.$$"
+		kind="$(_st_mq_kind)"
+	fi
+	[ -n "$kind" ] || { echo "   нет ни openssl, ни mbedtls-util (gen_key/cert_req) — ключ P-256 создать нечем"; return 1; }
+	mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
+	M_PRIV=""; M_PUB=""
+	if [ "$kind" = openssl ]; then
+		tool="$(command -v openssl 2>/dev/null)"
+		_st_mq_keygen_openssl "$tool" || { M_PRIV=""; M_PUB=""; return 1; }
+	else
+		_st_mq_keygen_mbedtls || { M_PRIV=""; M_PUB=""; return 1; }
+	fi
 	if [ -z "$M_PRIV" ] || [ -z "$M_PUB" ]; then
-		if command -v base64 >/dev/null 2>&1; then echo "   openssl не отдал ключ P-256"; else echo "   openssl не отдал ключ P-256 — на роутере нет base64, поставьте coreutils-base64"; fi
+		if command -v base64 >/dev/null 2>&1; then echo "   $kind не отдал ключ P-256"; else echo "   $kind не отдал ключ P-256 — на роутере нет base64, поставьте coreutils-base64"; fi
 		M_PRIV=""; M_PUB=""
 		return 1
 	fi
 	# Страховка: это должен быть именно P-256 в нужном виде (SEC1 121 Б, SPKI 91 Б).
-	case "${#M_PRIV}" in 164) ;; *) echo "   неожиданный формат закрытого ключа P-256 (openssl $( "$tool" version 2>/dev/null | cut -d' ' -f2 ))"; M_PRIV=""; M_PUB=""; return 1 ;; esac
-	case "${#M_PUB}" in 124) ;; *) echo "   неожиданный формат открытого ключа P-256 (openssl $( "$tool" version 2>/dev/null | cut -d' ' -f2 ))"; M_PRIV=""; M_PUB=""; return 1 ;; esac
+	case "${#M_PRIV}" in 164) ;; *) echo "   неожиданный формат закрытого ключа P-256 ($kind)"; M_PRIV=""; M_PUB=""; return 1 ;; esac
+	case "${#M_PUB}" in 124) ;; *) echo "   неожиданный формат открытого ключа P-256 ($kind)"; M_PRIV=""; M_PUB=""; return 1 ;; esac
 	return 0
 }
 
@@ -37743,6 +37784,7 @@ _st_masque_register() {
 	_st_masque_keygen || return 1
 	via="$(_st_masque_via 2>/dev/null || true)"
 	wg="$("${tool:-openssl}" rand -base64 32 2>/dev/null | tr -d '\n\r ')"
+	[ -n "$wg" ] || wg="$(head -c 32 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -d '\n\r ')"
 	[ -n "$wg" ] || wg="$M_PUB"
 	ser="$(tr -d '-' < /proc/sys/kernel/random/uuid 2>/dev/null | cut -c1-16)"
 	[ -n "$ser" ] || ser="$(date +%s)"
@@ -37826,9 +37868,6 @@ _st_masque_register() {
 			case "$epp" in ''|*[!0-9]*) epp="$STL_MASQUE_PORT" ;; esac
 			printf 'port=%s\n' "$epp"
 			printf 'device_id=%s\n' "$id"
-			# token и id устройства — чтобы потом обновлять ключи по прежней идентичности
-			# (PATCH /<api>/reg/{id}), а не регистрировать новое устройство каждый раз.
-			printf 'token=%s\n' "$tok"
 			if [ -n "${STL_MASQUE_PATH:-}" ]; then printf 'api=%s\n' "$STL_MASQUE_PATH"; fi
 			if [ -n "${STL_MASQUE_CFV:-}" ]; then printf 'cfv=%s\n' "$STL_MASQUE_CFV"; fi
 		} > "$ST_MASQUE_CRED"
@@ -37838,96 +37877,16 @@ _st_masque_register() {
 	return 0
 }
 
-# Обновление ключей по сохранённой идентичности: PATCH /<api>/reg/{id} с новым ключом P-256 и прежним
-# token (как refreshIdentity в VelaMirel). Не создаёт новое устройство и не упирается в HTTP 429;
-# при любой неудаче возвращает 1 — тогда вызывающий делает полную регистрацию.
-_st_masque_refresh() {
-	local tok id api base cfv reg via code pre pk v4 v6 ep epp eph
-	tok="$(_st_masque_val token)"; id="$(_st_masque_val device_id)"
-	[ -n "$tok" ] && [ -n "$id" ] || return 1
-	api="$(_st_masque_val api)"; [ -n "$api" ] || api="${STL_MASQUE_PATH:-v0a4471}"
-	api="${api%/reg}"
-	cfv="$(_st_masque_val cfv)"; [ -n "$cfv" ] || cfv="$STL_MASQUE_CFV"
-	base="$(_st_masque_base "$api")"
-	mkdir -p "$ST_MASQUE_DIR" || return 1
-	_st_masque_keygen || return 1
-	via="$(_st_masque_via 2>/dev/null || true)"
-	reg="$ST_MASQUE_DIR/rekey.$$.json"; rm -f "$reg"
-	MQ_PREFER="$via"; MQ_QUIET=1
-	if _st_mq_http PATCH "$base/$id" "{\"key\":\"$M_PUB\",\"key_type\":\"secp256r1\",\"tunnel_type\":\"masque\"}" "$reg" "$tok" "$cfv"; then code=200; else code="${MQ_CODE:-000}"; fi
-	MQ_PREFER=""; MQ_QUIET=""
-	case "$code" in
-		200|201) ;;
-		*) echo "   обновление ключей по token: HTTP ${code:-000} — получаем новые ключи регистрацией"; rm -f "$reg"; return 1 ;;
-	esac
-	pk=""; v4=""; v6=""; ep=""; epp=""
-	for pre in '@.result' '@'; do
-		pk="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].public_key" 2>/dev/null)"
-		[ -n "$pk" ] || pk="$(jsonfilter -i "$reg" -e "$pre.config.peers.public_key" 2>/dev/null)"
-		v4="$(jsonfilter -i "$reg" -e "$pre.config.interface.addresses.v4" 2>/dev/null)"
-		v6="$(jsonfilter -i "$reg" -e "$pre.config.interface.addresses.v6" 2>/dev/null)"
-		ep="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.v4" 2>/dev/null)"
-		[ -n "$ep" ] || ep="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.host" 2>/dev/null)"
-		epp="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.ports[0]" 2>/dev/null)"
-		[ -n "$epp" ] || epp="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.ports" 2>/dev/null | tr -cd '0-9' | cut -c1-5)"
-		if [ -n "$pk" ] && [ -n "$v4" ]; then break; fi
-	done
-	rm -f "$reg"
-	pk="$(_st_masque_pk_clean "$pk")"
-	[ -n "$pk" ] && [ -n "$v4" ] || { echo "   в ответе на обновление ключей нет ключа сервера и адреса туннеля"; return 1; }
-	_st_masque_b64ok "$pk" || { echo "   в ответе на обновление ключей ключ сервера не похож на ключ P-256"; return 1; }
-	_st_masque_v4ok "$v4" || { echo "   в ответе на обновление ключей адрес туннеля не похож на IPv4: $v4"; return 1; }
-	case "$v6" in ''|*[!0-9A-Fa-f:.]*) v6="" ;; esac
-	[ "${#v6}" -le 64 ] || v6=""
-	# Эндпоинт из ответа; если его нет — оставляем прежний, чтобы не потерять рабочий адрес.
-	eph="$ep"; eph="${eph%%:*}"
-	[ -n "$eph" ] || eph="$(_st_masque_val server)"
-	[ -n "$eph" ] || eph="$STL_MASQUE_SRV"
-	case "$epp" in ''|*[!0-9]*) epp="$(_st_masque_val port)" ;; esac
-	case "$epp" in ''|*[!0-9]*) epp="$STL_MASQUE_PORT" ;; esac
-	( umask 077
-		{
-			printf 'private_key=%s\n' "$M_PRIV"
-			printf 'public_key=%s\n' "$pk"
-			printf 'address=%s\n' "$v4"
-			printf 'address6=%s\n' "$v6"
-			printf 'server=%s\n' "$eph"
-			printf 'port=%s\n' "$epp"
-			printf 'device_id=%s\n' "$id"
-			printf 'token=%s\n' "$tok"
-			printf 'api=%s\n' "$api"
-			printf 'cfv=%s\n' "$cfv"
-		} > "$ST_MASQUE_CRED"
-	) || { echo "   не удалось сохранить ключи в $ST_MASQUE_CRED"; return 1; }
-	chmod 600 "$ST_MASQUE_CRED" 2>/dev/null
-	echo "   ключи MASQUE обновлены по прежней идентичности: адрес $v4, точка входа $eph:$epp"
-	return 0
-}
-
-_st_masque_rekey() {   # обновить ключи по token, а если не вышло — получить новые регистрацией
-	_st_masque_refresh && return 0
-	_st_masque_register
-}
-
 do_steer_masque_register() {
 	local km="$1"
 	_st_phase rules
 	mkdir -p "$ST_MASQUE_DIR"
-	# rekey: сначала пробуем обновить ключи по сохранённой идентичности (PATCH /reg/{id}), и только
-	# при неудаче получаем новые регистрацией. Выход при этом не трогаем — как у keep.
-	if [ "$km" = rekey ]; then
-		if ! _st_masque_rekey; then
-			echo "ОШИБКА: ключи WARP (MASQUE) не получены"
-			return 1
-		fi
-	else
-		if ! _st_masque_register; then
-			echo "ОШИБКА: ключи WARP (MASQUE) не получены"
-			return 1
-		fi
+	if ! _st_masque_register; then
+		echo "ОШИБКА: ключи WARP (MASQUE) не получены"
+		return 1
 	fi
 	: > "$ST_MASQUE_ON"
-	if [ "$km" != keep ] && [ "$km" != rekey ]; then echo masque > "$ST_EXIT"; _st_vpn_zone off; fi
+	if [ "$km" != keep ]; then echo masque > "$ST_EXIT"; _st_vpn_zone off; fi
 	_st_installed || { _rb_say "Ключи MASQUE сохранены — включите Steer и выберите MASQUE"; return 0; }
 	[ -f "$ST_OFF" ] && { _rb_say "Ключи MASQUE сохранены — Steer выключен, MASQUE включится вместе с ним"; return 0; }
 	[ -z "$(_st_blocker)" ] || { _rb_say "Ключи MASQUE сохранены — применим, когда ядро steer освободится"; return 0; }
@@ -37943,10 +37902,11 @@ do_steer_masque_register() {
 }
 
 do_steer_masque_remove() {
+	local _hp
 	_st_phase rules
 	# 5.208: кнопка «Удалить» в MASQUE убирает всё, что относится к MASQUE, — как полное удаление Steer
 	# в «Очистка и удаление»: ключи, настройки, расписание пересоздания, сторож MASQUE, зона firewall,
-	# openssl-util (ставили его ради ключа P-256) и его зависимости.
+	# пакет-помощник для ключа P-256 (openssl-util или mbedtls-util) и его зависимости.
 	rm -f "$ST_MASQUE_CRED" "$ST_MASQUE_ON"
 	grep -qF "$ST_MQ_CRON_TAG" "$CRON_FILE" 2>/dev/null && _st_mq_cron_set off >/dev/null 2>&1
 	_st_mqfix_on && _st_mqfix_set off >/dev/null 2>&1
@@ -37961,11 +37921,8 @@ do_steer_masque_remove() {
 		_zm_fw_reload >/dev/null 2>&1
 		sed -i "/^fw $ST_MASQUE_ZONE\$/d" "$ST_OWNED" 2>/dev/null
 	fi
-	if [ -s "$ST_SSL_DEPS" ]; then
-		if _st_ssl_purge; then _rb_say "openssl-util (ставили его для ключа MASQUE) и его зависимости убраны"
-		else _rb_warn "openssl-util (ставили его для ключа MASQUE) убрать не удалось — удалите вручную: apk del openssl-util (или opkg remove openssl-util)"; fi
-	fi
-	_pkg_is_installed openssl-util || sed -i '/^pkg openssl-util$/d' "$ST_OWNED" 2>/dev/null
+	_st_ssl_cleanup say
+	for _hp in $ST_SSL_HELPERS; do _pkg_is_installed "$_hp" || sed -i "/^pkg $_hp\$/d" "$ST_OWNED" 2>/dev/null; done
 	if [ "$(cat "$ST_EXIT" 2>/dev/null)" = masque ]; then
 		if [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn > "$ST_EXIT"
 		elif _st_warp_on; then echo warp > "$ST_EXIT"
@@ -37983,7 +37940,6 @@ do_steer_masque_remove() {
 #   port=auto|1..65535   порт входа; auto — подбирать перебором (результат в port_ok)
 #   port_ok=1..65535     последний порт, где рукопожатие прошло (нужен только при port=auto)
 #   server=              точка входа; пусто — 162.159.198.1 (или выданная Cloudflare при регистрации)
-#   srv_ok=              точка входа, последней прошедшая рукопожатие (пишется перебором при port=auto)
 #   sni=                 SNI рукопожатия; пусто — google.com (STL_MASQUE_SNI)
 #   probe=0|1            после применения проверять, что туннель поднялся (1 — по умолчанию)
 _st_masque_port_ok() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
@@ -37993,12 +37949,8 @@ _st_masque_host_ok() {
 	printf '%s' "$1" | grep -q '\.\.' && return 1
 	[ "${#1}" -le 253 ]
 }
-_st_masque_set_write() {    # $1=port(auto|N) $2=server $3=sni $4=probe(0|1) $5=port_ok $6=srv_ok(точка входа, прошедшая рукопожатие; "-" — очистить, пусто — не трогать)
-	local d="$ST_MASQUE_DIR" f srvok="$6"
-	# Явно выбранная точка входа и есть проверенная; пустой server — сохраняем прежнюю srv_ok.
-	if [ -n "$2" ]; then srvok="$2"; else
-		case "$srvok" in -) srvok="" ;; '') srvok="$(_st_masque_setv srv_ok)" ;; esac
-	fi
+_st_masque_set_write() {    # $1=port(auto|N) $2=server $3=sni $4=probe(0|1) $5=port_ok
+	local d="$ST_MASQUE_DIR" f
 	mkdir -p "$d" 2>/dev/null || return 1
 	f="$ST_MASQUE_SET.$$"
 	( umask 077
@@ -38008,7 +37960,6 @@ _st_masque_set_write() {    # $1=port(auto|N) $2=server $3=sni $4=probe(0|1) $5=
 			printf 'server=%s\n' "$2"
 			printf 'sni=%s\n' "$3"
 			printf 'probe=%s\n' "$4"
-			printf 'srv_ok=%s\n' "$srvok"
 		} > "$f" ) || { rm -f "$f"; return 1; }
 	mv -f "$f" "$ST_MASQUE_SET" || { rm -f "$f"; return 1; }
 	chmod 600 "$ST_MASQUE_SET" 2>/dev/null
@@ -38024,17 +37975,6 @@ _st_masque_ports_order() {   # текущий порт первым, дальш�
 		printf '%s ' "$p"
 	done
 }
-
-_st_masque_servers_order() {   # текущая точка входа первой, дальше остальные из списка; $1 — уже проверенная (не подошла)
-	local cur s seen=" " skip="${1:-}"
-	cur="$(_st_masque_srv)"
-	for s in $cur $STL_MASQUE_SERVERS; do
-		[ -n "$skip" ] && [ "$s" = "$skip" ] && continue
-		case "$seen" in *" $s "*) continue ;; esac
-		seen="$seen$s "
-		printf '%s ' "$s"
-	done
-}
 _st_masque_wait_up() {       # $1 — сколько секунд ждать; 0 — выход MASQUE есть и он поднят
 	local n="${1:-14}" i=0
 	while [ "$i" -lt "$n" ]; do
@@ -38046,92 +37986,26 @@ _st_masque_wait_up() {       # $1 — сколько секунд ждать; 0 
 _st_masque_in_spec() { grep -q "\"$STL_MASQUE_OUT\":" "$STL_SPEC" 2>/dev/null; }
 _st_masque_apply() { _st_spec_quick || _st_apply; }
 _st_masque_autoport_run() {
-	local item p s ok="" probe srv sni prev prevsrv srvset skip="${1:-}" cand=""
-	probe="$(_st_masque_probe)"; sni="$(_st_masque_setv sni)"
-	srvset="$(_st_masque_setv server)"; srv="$(_st_masque_srv)"
-	prev="$(_st_masque_setv port_ok)"; prevsrv="$(_st_masque_setv srv_ok)"
+	local p ok="" probe srv sni prev skip="${1:-}"
+	probe="$(_st_masque_probe)"; srv="$(_st_masque_setv server)"; sni="$(_st_masque_setv sni)"
+	prev="$(_st_masque_setv port_ok)"
 	[ "$skip" = "$prev" ] && skip=""
-	# 1) все порты на текущей точке входа; 2) если ни один порт не прошёл — остальные точки входа
-	# Cloudflare на порту 443 (гонка endpoint'ов). Точка входа, заданная вручную, не перебирается.
-	for p in $(_st_masque_ports_order "$skip"); do cand="$cand$srv|$p "; done
-	if [ -z "$srvset" ]; then
-		for s in $(_st_masque_servers_order "$srv"); do
-			[ "$s" = "$srv" ] && continue
-			cand="${cand}$s|443 "
-		done
-	fi
-	_rb_say "Подбираем порт MASQUE — порты: $STL_MASQUE_PORTS$([ -n "$srvset" ] || echo "; точки входа: $STL_MASQUE_SERVERS")"
-	for item in $cand; do
-		s="${item%%|*}"; p="${item#*|}"
-		_st_masque_set_write auto "$srvset" "$sni" "$probe" "$p" "$s" || { echo "ОШИБКА: не удалось сохранить настройки в $ST_MASQUE_SET"; return 1; }
-		_rb_say "Точка входа $s, порт $p: проверяем рукопожатие…"
-		if _st_masque_apply && _st_masque_wait_up 14; then ok=1; break; fi
-		_rb_say "Точка входа $s, порт $p: рукопожатие не прошло"
+	_rb_say "Подбираем порт MASQUE — перебираем: $STL_MASQUE_PORTS"
+	for p in $(_st_masque_ports_order "$skip"); do
+		_st_masque_set_write auto "$srv" "$sni" "$probe" "$p" || { echo "ОШИБКА: не удалось сохранить настройки в $ST_MASQUE_SET"; return 1; }
+		_rb_say "Порт $p: проверяем рукопожатие…"
+		if _st_masque_apply && _st_masque_wait_up 14; then ok="$p"; break; fi
+		_rb_say "Порт $p: рукопожатие не прошло"
 	done
 	if [ -z "$ok" ]; then
 		# ничего не нашли — возвращаем прежний выбор, чтобы не оставить заведомо нерабочий порт
-		_st_masque_set_write auto "$srvset" "$sni" "$probe" "$prev" "${prevsrv:--}"
+		_st_masque_set_write auto "$srv" "$sni" "$probe" "$prev"
 		[ -n "$prev" ] && _st_masque_apply
-		echo "ОШИБКА: ни одна точка входа и порт не подошли (точки входа: $STL_MASQUE_SERVERS; порты: $STL_MASQUE_PORTS) — рукопожатие MASQUE не проходит. Проверьте точку входа, SNI и сеть."
+		echo "ОШИБКА: ни один порт не подошёл ($STL_MASQUE_PORTS) — рукопожатие MASQUE не проходит. Проверьте точку входа, SNI и сеть."
 		return 1
 	fi
-	_rb_say "MASQUE поднят: $s:$p — точка входа и порт запомнены"
+	_rb_say "MASQUE поднят на порту $ok — порт запомнен"
 	return 0
-}
-
-_st_masque_ptest_json() {   # итог последней проверки точек входа: {"ts":..,"port":..,"items":[{"ep":..,"ok":true,"sec":..}]}
-	local f="$ST_MASQUE_PTEST" ts=0 port=0 ep ok sec sep=""
-	if [ -s "$f" ]; then
-		ts="$(sed -n 's/^ts=//p' "$f" 2>/dev/null | head -n 1)"
-		port="$(sed -n 's/^port=//p' "$f" 2>/dev/null | head -n 1)"
-		case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
-		case "$port" in ''|*[!0-9]*) port=0 ;; esac
-	fi
-	printf '{"ts":%s,"port":%s,"items":[' "$ts" "$port"
-	if [ -s "$f" ]; then
-		while read -r ep ok sec; do
-			case "$ep" in ''|*=*) continue ;; esac
-			case "$ok" in 0|1) ;; *) continue ;; esac
-			case "$sec" in ''|*[!0-9]*) sec=0 ;; esac
-			printf '%s{"ep":"%s","ok":%s,"sec":%s}' "$sep" "$(esc "$ep")" "$([ "$ok" = 1 ] && echo true || echo false)" "$sec"
-			sep=","
-		done < "$f"
-	fi
-	printf ']}'
-}
-
-_st_masque_ptest_run() {     # проверить каждую точку входа рукопожатием; прежние настройки и туннель вернуть как были
-	local bak="$ST_MASQUE_DIR/ptest.bak.$$" res="$ST_MASQUE_PTEST.tmp.$$" had=0
-	local srv port sni pko t0 ok dt any=0
-	mkdir -p "$ST_MASQUE_DIR" || return 1
-	if [ -f "$ST_MASQUE_SET" ] && cp -f "$ST_MASQUE_SET" "$bak" 2>/dev/null; then had=1; else : > "$bak"; fi
-	port="$(_st_masque_port)"; sni="$(_st_masque_setv sni)"; pko="$(_st_masque_setv port_ok)"
-	printf 'ts=%s\nport=%s\n' "$(date +%s)" "$port" > "$res"
-	_rb_say "Проверяем точки входа MASQUE: $STL_MASQUE_SERVERS — по очереди, на порту $port"
-	for srv in $STL_MASQUE_SERVERS; do
-		_st_masque_set_write "$port" "$srv" "$sni" 1 "$pko" "" || { echo "ОШИБКА: не удалось сохранить настройки в $ST_MASQUE_SET"; break; }
-		_rb_say "Точка входа $srv: проверяем рукопожатие…"
-		t0="$(date +%s)"; ok=0
-		if _st_masque_apply && _st_masque_wait_up 14; then ok=1; fi
-		dt=$(( $(date +%s) - t0 ))
-		printf '%s %s %s\n' "$srv" "$ok" "$dt" >> "$res"
-		if [ "$ok" = 1 ]; then any=1; _rb_say "Точка входа $srv: рукопожатие прошло за $dt с"
-		else _rb_say "Точка входа $srv: рукопожатие не прошло за $dt с"; fi
-	done
-	# возвращаем настройки, которые были до проверки, и поднимаем туннель как было
-	if [ "$had" = 1 ]; then cp -f "$bak" "$ST_MASQUE_SET"; else rm -f "$ST_MASQUE_SET"; fi
-	rm -f "$bak"
-	mv -f "$res" "$ST_MASQUE_PTEST" 2>/dev/null || rm -f "$res"
-	_rb_say "Возвращаем прежние настройки MASQUE: $(_st_masque_srv):$(_st_masque_port)"
-	_st_masque_apply
-	if _st_masque_wait_up 14; then return 0; fi
-	if [ "$any" = 1 ]; then
-		_rb_say "Туннель на прежних настройках не поднялся — подбираем рабочий порт"
-		_st_masque_autoport_run "$port"
-		return $?
-	fi
-	echo "ОШИБКА: ни одна точка входа не прошла рукопожатие ($STL_MASQUE_SERVERS, порт $port) — проверьте сеть и SNI"
-	return 1
 }
 
 _st_masque_heal() {          # после apply/перезапуска: порт «авто», а туннель не поднялся — подобрать рабочий
@@ -38188,14 +38062,6 @@ do_steer_masque_autoport() {
 	_st_masque_autoport_run
 }
 
-do_steer_masque_ptest() {
-	_st_phase rules
-	_st_masque_on || { echo "ОШИБКА: ключи MASQUE ещё не получены — сначала «Подключить MASQUE»"; return 1; }
-	_st_installed && [ ! -f "$ST_OFF" ] && [ -z "$(_st_blocker)" ] || { echo "ОШИБКА: Steer не запущен — проверять точки входа нечего"; return 1; }
-	_st_masque_in_spec || { echo "ОШИБКА: MASQUE сейчас не выбран выходом — включите MASQUE и повторите"; return 1; }
-	_st_masque_ptest_run
-}
-
 stl_masque_action() {
 	local a="$1"
 	case "$a" in
@@ -38217,10 +38083,6 @@ stl_masque_action() {
 			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
 			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
 			job_start steer do_steer_masque_autoport ;;
-		masque_ptest)
-			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
-			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
-			job_start steer do_steer_masque_ptest ;;
 		*) echo '{"error":"неизвестное действие"}'; return 1 ;;
 	esac
 }
@@ -39825,7 +39687,7 @@ _st_mq_cron_tick() {   # cron: пересоздать ключи, если MASQU
 	_st_running && return 0
 	logger -t zm-masque "плановое пересоздание ключей MASQUE" 2>/dev/null
 	# keep: пересоздание ключей не меняет выбранный выход (без keep он писал masque в exit)
-	job_start steer do_steer_masque_register rekey
+	job_start steer do_steer_masque_register keep
 }
 
 # ---- сторож MASQUE: связь пропала — пересоздать ключи ----
@@ -39953,7 +39815,7 @@ do_steer_mqfix() {   # сторож: пересоздать ключи MASQUE, �
 	rm -f "$ST_STOP_FLAG"
 	mkdir -p "$ST_RUN"; echo 1 > "$ST_RUN/mqfix.busy"
 	_rb_say "Сторож MASQUE: связи нет ($durtxt) — пересоздаём ключи (попытка ${tries:-1} из $ST_MQFIX_TRIES)"
-	if do_steer_masque_register rekey; then
+	if do_steer_masque_register keep; then
 		rm -f "$ST_RUN/mqfix.busy"
 		_st_masque_wait_up 14 >/dev/null 2>&1
 		if _st_mqfix_alive; then
@@ -41269,10 +41131,7 @@ _do_steer_remove_core() {
 	fi
 	[ -n "$pkgs" ] && { stl_engine_remove $pkgs || rc=1; }
 	_st_owns "pkg conntrack" && { _zm_pkg_purge conntrack || rc=1; }
-	if [ -s "$ST_SSL_DEPS" ]; then
-		if _st_ssl_purge; then echo "   ✓ openssl-util (ставили его для ключа MASQUE) и его зависимости убраны"
-		else _rb_warn "openssl-util (ставили его для ключа MASQUE) убрать не удалось — удалите вручную: apk del openssl-util (или opkg remove openssl-util)"; fi
-	fi
+	_st_ssl_cleanup echo
 	if ! uci show network 2>/dev/null | grep -q "\.proto='amneziawg'"; then
 		local p
 		for p in luci-i18n-amneziawg-ru luci-proto-amneziawg luci-app-amneziawg amneziawg-tools kmod-amneziawg; do
@@ -60501,7 +60360,7 @@ return view.extend({
 					E('p', { 'class': 'zm-hint' }, (mqu.length ? 'Через MASQUE идут: ' + useNames(mqu).join(', ') + '. ' : 'Сейчас через MASQUE ничего не идёт. ') + 'Ключи ' + (mq.address ? mq.address + ' · ' : '') + (mq.server || '') + ':' + mq.port + ' общие для всех секций, где выбран MASQUE.'),
 					E('div', { 'class': 'zm-sx-fill' }),
 					E('div', { 'class': 'zm-sx-act' }, [ E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
-						zm.ask('Удалить MASQUE? Ключи, настройки, расписание пересоздания, сторож, зона firewall и зависимости (openssl-util) будут удалены. Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
+						zm.ask('Удалить MASQUE? Ключи, настройки, расписание пересоздания, сторож, зона firewall и зависимости (mbedtls-util или openssl-util) будут удалены. Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
 					} }, 'Удалить ключи') ])
 				]));
 			}
@@ -60606,7 +60465,6 @@ return view.extend({
 			else if (lastAction === 'engine_ver') msg = 'Версия ядра steer сменена';
 			else if (lastAction === 'masque_set') msg = 'Настройки MASQUE сохранены и применены';
 			else if (lastAction === 'masque_autoport') msg = 'Порт MASQUE подобран';
-			else if (lastAction === 'masque_ptest') msg = 'Точки входа проверены';
 			else if (lastAction === 'lists_bg') msg = 'Готово, свежие списки работают';
 			else if (lastAction === 'sec_kind') msg = 'Подключение секции «' + secName(secCur) + '» применено';
 			else if (lastAction === 'sec_del') msg = 'Секция удалена';
@@ -64012,7 +63870,7 @@ return view.extend({
 							zm.ask('Пересоздать ключи WARP (MASQUE)? Старые перестанут работать, связь на пару секунд прервётся.').then(function(ok) { if (ok) act('masque_register', 'keep', 'Получаем новые ключи WARP (MASQUE)'); });
 						} }, 'Пересоздать MASQUE') : E([]),
 						mq.have ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
-							zm.ask('Удалить MASQUE? Ключи, настройки, расписание пересоздания, сторож, зона firewall и зависимости (openssl-util) будут удалены. Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
+							zm.ask('Удалить MASQUE? Ключи, настройки, расписание пересоздания, сторож, зона firewall и зависимости (mbedtls-util или openssl-util) будут удалены. Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
 						} }, 'Удалить') : E([])
 					]));
 				}
@@ -64100,43 +63958,7 @@ return view.extend({
 			srvIn.value = d.server;
 			srvIn.addEventListener('input', function() { d.server = srvIn.value; sync(); });
 			mqCard.appendChild(row('Точка входа', srvIn));
-			mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Пусто — подбирается автоматически: ' + (mq.servers ? String(mq.servers).split(' ').join(', ') : '162.159.198.1, 162.159.198.2') + '. Сейчас используется ' + String(mq.server || '162.159.198.1') + (mq.srv_ok ? ' — она прошла рукопожатие' : '') + '.'));
-			var pt = mq.ptest || {}, ptItems = pt && pt.items && pt.items.length ? pt.items : [];
-			if (ptItems.length) {
-				var ptPort = String(pt.port || mq.port || '443');
-				var ptAge = pt.ts ? Math.max(0, Math.round(Date.now() / 1000 - (+pt.ts || 0))) : 0;
-				var ptWhen = !pt.ts ? '' : ptAge < 90 ? 'только что' : ptAge < 3600 ? Math.round(ptAge / 60) + ' мин назад' : Math.round(ptAge / 3600) + ' ч назад';
-				var ptHead = E('div', { 'class': 'zm-mq-pt-hd' }, [
-					E('span', { 'class': 'zm-mq-pt-title' }, 'Проверка точек входа'),
-					E('span', { 'class': 'zm-mq-pt-sub' }, 'порт ' + ptPort + (ptWhen ? ' · ' + ptWhen : ''))
-				]);
-				if (String(mq.srv_set || '')) ptHead.appendChild(E('button', { 'class': 'cbi-button cbi-button-action zm-mq-pt-auto', 'disabled': busy ? '' : null, 'title': 'Очистить точку входа — панель снова подберёт её сама', 'click': function() {
-					if (busy) return;
-					mqDraft = null;
-					act('masque_set', 'port=' + (mq.auto ? 'auto' : String(mq.port || '443')) + '|server=|sni=' + String(mq.sni || '') + '|probe=' + (mq.probe === false ? '0' : '1'), 'Возвращаем автоподбор точки входа');
-				} }, 'Авто'));
-				mqCard.appendChild(ptHead);
-				var ptList = E('div', { 'class': 'zm-mq-pt-list' });
-				ptItems.forEach(function(it) {
-					var ep = String(it.ep || '');
-					if (!ep) return;
-					var cur = ep === String(mq.server || '');
-					var prow = E('div', { 'class': 'zm-mq-pt-row' + (cur ? ' zm-mq-pt-on' : '') }, [
-						badge(it.ok ? 'zm-ok' : 'zm-off', it.ok ? 'ок' : 'нет'),
-						E('b', { 'class': 'zm-mq-pt-ep' }, ep),
-						E('span', { 'class': 'zm-mq-pt-time' }, it.ok ? (String(it.sec || 0) + ' с') : ('не прошло за ' + String(it.sec || 0) + ' с'))
-					]);
-					if (cur) prow.appendChild(E('span', { 'class': 'zm-mq-pt-cur' }, 'сейчас'));
-					else if (it.ok) prow.appendChild(E('button', { 'class': 'cbi-button cbi-button-action zm-mq-pt-use', 'disabled': busy ? '' : null, 'click': function() {
-						if (busy) return;
-						mqDraft = null;
-						act('masque_set', 'port=' + (mq.auto ? 'auto' : String(mq.port || '443')) + '|server=' + ep + '|sni=' + String(mq.sni || '') + '|probe=' + (mq.probe === false ? '0' : '1'), 'Выбираем точку входа ' + ep);
-					} }, 'Выбрать'));
-					ptList.appendChild(prow);
-				});
-				mqCard.appendChild(ptList);
-				mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:6px 0 12px' }, 'Проверка идёт по очереди настоящим рукопожатием MASQUE — связь на это время прерывается на несколько секунд. «Выбрать» сразу сохраняет точку входа' + (String(mq.srv_set || '') ? ', «Авто» возвращает автоподбор' : '') + '.'));
-			}
+			mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Пусто — 162.159.198.1. Cloudflare для MASQUE: 162.159.198.1 и 162.159.198.2.'));
 			var sniIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'autocomplete': 'off', 'spellcheck': 'false', 'autocapitalize': 'off', 'placeholder': 'google.com', 'style': 'width:340px; max-width:100%', 'aria-label': 'SNI рукопожатия MASQUE' });
 			sniIn.value = d.sni;
 			sniIn.addEventListener('input', function() { d.sni = sniIn.value; sync(); });
@@ -64156,15 +63978,7 @@ return view.extend({
 				mqDraft = null;
 				act('masque_autoport', '', 'Подбираем порт MASQUE — перебираем порты Cloudflare');
 			} }, 'Подобрать порт');
-			var testBtn = E('button', { 'class': 'cbi-button', 'disabled': (busy || !mq.on) ? '' : null, 'click': function() {
-				if (busy) return;
-				zm.ask('Проверить точки входа MASQUE? Связь через MASQUE на это время прервётся на несколько секунд: панель по очереди проверит каждую точку входа рукопожатием. Настройки останутся прежними.').then(function(ok) {
-					if (!ok) return;
-					mqDraft = null;
-					act('masque_ptest', '', 'Проверяем точки входа MASQUE — по очереди');
-				});
-			} }, 'Проверить точки входа');
-			mqCard.appendChild(E('div', { 'class': 'zm-actions' }, [ saveBtn, pickBtn, testBtn ]));
+			mqCard.appendChild(E('div', { 'class': 'zm-actions' }, [ saveBtn, pickBtn ]));
 			// Пересоздание ключей по расписанию — то же, что кнопка «Пересоздать MASQUE»
 			var rv = String(mq.recreate || ''), rp = rv.split(':'), rm = rp[0], rn = parseInt(rp[1], 10), rmn = parseInt(rp[2] || '0', 10);
 			var rId = 'off';
@@ -73391,17 +73205,6 @@ html.zm-theme-dark .zm-wn-list li { background: rgba(255,255,255,.05); }
 .zm-mq-i { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 9px 12px; border-radius: 10px; border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.06); }
 .zm-mq-k { font-size: 11px; letter-spacing: .04em; text-transform: uppercase; opacity: .6; }
 .zm-mq-v { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.zm-mq-pt-hd { display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap; margin: 0 0 6px; font-size: 12px; }
-.zm-mq-pt-title { font-weight: 600; }
-.zm-mq-pt-sub { opacity: .65; }
-.zm-mq-pt-auto { margin-left: auto; padding: 2px 10px !important; font-size: 12px; }
-.zm-mq-pt-list { display: flex; flex-direction: column; gap: 6px; margin: 0 0 4px; }
-.zm-mq-pt-row { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; padding: 7px 10px; border-radius: 10px; border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.06); }
-.zm-mq-pt-on { border-color: rgba(80,170,110,.55); }
-.zm-mq-pt-ep { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.zm-mq-pt-time { font-size: 12px; opacity: .7; font-variant-numeric: tabular-nums; }
-.zm-mq-pt-cur { margin-left: auto; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; opacity: .6; }
-.zm-mq-pt-use { margin-left: auto; padding: 3px 12px !important; font-size: 12px; }
 @media (max-width: 600px) { .zm-mq-info { grid-template-columns: minmax(0, 1fr); } }
 .zm-st-secdel { margin-top: 16px; }
 .zm-st-ext-link { font-size: 13px; color: inherit; opacity: .75; text-decoration: underline; text-underline-offset: 2px; }
