@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.226
+# Version: 5.233
 ZM_VERSION_EOF
 set -e
 
@@ -1291,6 +1291,7 @@ _tg_tag_go() { _zmL tg && _tg_tag_go "$@"; }
 _tg_tag_rs() { _zmL tg && _tg_tag_rs "$@"; }
 _zm_pkg_reg_drop() { _zmL tg && _zm_pkg_reg_drop "$@"; }
 _tg_rs_off() { _zmL tg && _tg_rs_off "$@"; }
+_tg_auto_busy() { _zmL tg && _tg_auto_busy "$@"; }
 _tg_dom_ok() { _zmL tg && _tg_dom_ok "$@"; }
 _tg_ext_get() { _zmL tg && _tg_ext_get "$@"; }
 _tg_fw_live() { _zmL tg && _tg_fw_live "$@"; }
@@ -1504,6 +1505,10 @@ _stl_hist_json() { _zmL steer1 && _stl_hist_json "$@"; }
 _stl_hist_restore() { _zmL steer1 && _stl_hist_restore "$@"; }
 _st_masque_on() { _zmL steer1 && _st_masque_on "$@"; }
 _st_masque_zone() { _zmL steer1 && _st_masque_zone "$@"; }
+_st_quic_nft_sync() { _zmL steer1 && _st_quic_nft_sync "$@"; }
+_st_masque_heal() { _zmL steer1 && _st_masque_heal "$@"; }
+_st_sub_curl() { _zmL steer2 && _st_sub_curl "$@"; }
+_st_sub_via_clear() { _zmL steer2 && _st_sub_via_clear "$@"; }
 _st_sub_auto_set() { _zmL steer2 && _st_sub_auto_set "$@"; }
 do_steer_engine() { _zmL steer2 && do_steer_engine "$@"; }
 do_steer_engine_ver() { _zmL steer2 && do_steer_engine_ver "$@"; }
@@ -9996,7 +10001,6 @@ TSC_NET="tailscale"
 TSC_FW_RULE="zm_tailscale"
 TSC_NFT="/usr/share/nftables.d/chain-pre/forward/30-zm-tailscale.nft"
 TSC_DNS_NFT="/usr/share/nftables.d/ruleset-post/50-zm-tailscale-steer-dns.nft"
-TSC_DNS_NFT="/usr/share/nftables.d/ruleset-post/50-zm-tailscale-steer-dns.nft"
 TSC_HOOK="/usr/libexec/zm-tailscale-tgws"
 TSC_SYSCTL="/etc/sysctl.d/90-zm-tailscale.conf"
 TSC_UPLOG="$JOBS_DIR/tsc.up.log"
@@ -13364,6 +13368,14 @@ if [ -n "$ZM_SAVE" ] && [ -d "$ZM_OPT/state" ]; then
 	rm -rf "$ZM_OPT"/state/*.lock "$ZM_OPT"/state/inet "$ZM_OPT"/state/inet.new 2>/dev/null
 fi
 ZM_KEEP="$(cat /etc/steer/*.json /etc/steer/*.yaml /etc/steer/*.yml 2>/dev/null | sed 's|\\/|/|g' | tr '",[]{} \t\r' '\n\n\n\n\n\n\n\n\n' | sed "s/^'//; s/'\$//" | grep "^$ZM_OPT/lists/" | sort -u)"
+# настройки DNS over HTTPS — это настройки пользователя, а не панели: при удалении
+# панели «с сохранением» их не трогаем (иначе пропадает цепочка запасных серверов)
+if [ -n "$ZM_SAVE" ]; then
+	for zm_dohf in doh_failover doh_own doh_bootstrap doh_force dns_net dns_net.owned; do
+		[ -f "$ZM_OPT/$zm_dohf" ] && ZM_KEEP="$ZM_KEEP
+$ZM_OPT/$zm_dohf"
+	done
+fi
 if [ -n "$ZM_KEEP" ] || { [ -n "$ZM_SAVE" ] && { [ -d "$ZM_OPT/state" ] || [ -d "$ZM_OPT/backups" ]; }; }; then
 	find "$ZM_OPT" \( -type f -o -type l \) 2>/dev/null | while IFS= read -r zm_f; do
 		case "$zm_f" in "$ZM_OPT"/state/*|"$ZM_OPT"/backups/*) [ -n "$ZM_SAVE" ] && continue ;; esac
@@ -13387,7 +13399,7 @@ ZM_PATHS="$ZM_OPT /usr/libexec/rpcd/zapret-manager /usr/libexec/rpcd/podkoplite 
 	/www/zm /www/zm-webui.html /etc/zm-warp-own.conf /usr/bin/zmw /usr/bin/zms"
 zm_try=0
 while :; do
-	rm -rf $ZM_PATHS 2>/dev/null
+	for zm_f in $ZM_PATHS; do rm -rf "$zm_f" 2>/dev/null; done
 	zm_left=0
 	for zm_f in $ZM_PATHS; do [ -e "$zm_f" ] || [ -L "$zm_f" ] && zm_left=1; done
 	[ "$zm_left" = 0 ] && break
@@ -20727,13 +20739,12 @@ _ow_fw_grey() { case "$1" in 10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0
 _ow_fw_secs() { uci -q -X show firewall 2>/dev/null | sed -n 's/^firewall\.\([^.]*\)=redirect$/\1/p'; }
 _ow_fw_proto() {   # proto из конфига → tcp | udp | tcp udp; прочее (icmp и т. п.) — как записано
 	local p
-	p="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9 ' | awk '{ $1 = $1; print }')"
+	p="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z' | tr ',;' '  ' | tr -cd 'a-z0-9 ' | awk '{ $1 = $1; print }')"
 	case " $p " in
 		*" tcp "*udp*|*" udp "*tcp*) printf 'tcp udp' ;;
 		*" udp "*) printf 'udp' ;;
 		*" tcp "*) printf 'tcp' ;;
-		"  "|" ") printf 'tcp' ;;
-		*) printf '%s' "$p" ;;
+		*) if [ -n "$p" ]; then printf '%s' "$p"; else printf 'tcp'; fi ;;
 	esac
 }
 _ow_fw_rng() {   # «80» → «80 80», «5000-6000» → «5000 6000»; иначе код 1
@@ -28684,7 +28695,6 @@ ws_toggle() {
 
 FS2_ULIST_SEC="Domain_TLS"
 FS2_ULIST_LIST="list_hosts_user"
-FS2_ULEX_ROLE="user_exclude"
 FS2_ULEX_SEC="list_hosts_user_exclude"
 
 _fs2_ulist_cur() {
@@ -29308,10 +29318,10 @@ _fs2_job_done() {
 }
 
 fs2_job() {
-	local pct done lines result alive tok
+	local pct isdone lines result alive tok
 	pct="$(cat "$FS2_DIR/job.pct" 2>/dev/null)"
-	done=0
-	[ -s "$FS2_DIR/job.result" ] && done=1
+	isdone=0
+	[ -s "$FS2_DIR/job.result" ] && isdone=1
 	# alive — задача ещё работает; по нему панель отличает «ещё идёт» от
 	# «прервалась, не записав итог» (нехватка памяти, перезапуск rpcd).
 	alive=false
@@ -29325,7 +29335,7 @@ fs2_job() {
 	result="$(cat "$FS2_DIR/job.result" 2>/dev/null)"
 	[ -n "$result" ] || result="null"
 	printf '{"ok":true,"pct":%s,"done":%s,"alive":%s,"tok":"%s","lines":[%s],"result":%s}\n' \
-		"${pct:-0}" "$([ "$done" = 1 ] && echo true || echo false)" "$alive" "$tok" "$lines" "$result"
+		"${pct:-0}" "$([ "$isdone" = 1 ] && echo true || echo false)" "$alive" "$tok" "$lines" "$result"
 }
 
 FS2_BINS="quic_initial_4pda_to.bin
@@ -34908,6 +34918,7 @@ _doh_boot_live() {
 _doh_boot_want() {
 	local b=""
 	[ -s "$DOH_BOOT_FILE" ] && b="$(head -n1 "$DOH_BOOT_FILE")"
+	[ -n "$b" ] || b="$(_doh_uci_boot)"
 	[ -n "$b" ] || b="$(_doh_boot_auto "$1" "$2")"
 	echo "$b"
 }
@@ -35025,9 +35036,15 @@ doh_bootstrap_set() {
 	printf '{"ok":true,"bootstrap":"%s"}\n' "$(esc "$out")"
 }
 
+_doh_uci_boot() {
+	uci -q get 'https-dns-proxy.@https-dns-proxy[0].bootstrap_dns' 2>/dev/null | tr ' ;' ',,' | sed 's/,,*/,/g; s/^,//; s/,$//'
+}
+
+DOH_IPS_FILE="${ZM_STATE_DIR:-/opt/zapret-manager-luci/state}/doh.ips"
+
 _doh_boots_for() {
 	local b
-	b="$(_doh_boot_want "$1")"
+	b="$(_doh_boot_want "$1" "")"
 	echo "${b:-$DOH_BOOT_DEF}"
 }
 
@@ -35048,6 +35065,24 @@ _doh_boot_pick() {
 	echo $f ${s:-$t}
 }
 
+_doh_ips_get() {
+	[ -s "$DOH_IPS_FILE" ] || return 0
+	ZM_H="$1" awk -F'\t' 'BEGIN { h = ENVIRON["ZM_H"] } $1 == h && NF >= 2 { print $2; exit }' "$DOH_IPS_FILE" 2>/dev/null
+}
+
+_doh_ips_put() {
+	local h="$1" v="$2" cur
+	[ -n "$h" ] && [ -n "$v" ] || return 0
+	cur="$(_doh_ips_get "$h")"
+	[ "$cur" = "$v" ] && return 0
+	mkdir -p "$(dirname "$DOH_IPS_FILE")" 2>/dev/null
+	{
+		[ -f "$DOH_IPS_FILE" ] && ZM_H="$h" awk -F'\t' 'BEGIN { h = ENVIRON["ZM_H"] } $1 != h && NF >= 2 { print }' "$DOH_IPS_FILE" | tail -n 31
+		printf '%s\t%s\n' "$h" "$v"
+	} > "$DOH_IPS_FILE.zm.$$" 2>/dev/null && mv -f "$DOH_IPS_FILE.zm.$$" "$DOH_IPS_FILE" 2>/dev/null
+	return 0
+}
+
 _doh_host_ips() {
 	local host="$1" b ips n=0
 	case "$host" in *[!0-9.]*) ;; *) echo "$host"; return 0 ;; esac
@@ -35057,8 +35092,10 @@ _doh_host_ips() {
 		ips="$(_doh_t 3 nslookup -type=a "$host" "$b" 2>/dev/null | awk '
 			/^Name:/ { f = 1 }
 			f && /^Address/ { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { print $i; break } }' | head -n 3 | tr '\n' ',')"
-		[ -n "$ips" ] && { echo "${ips%,}"; return 0; }
+		[ -n "$ips" ] && { ips="${ips%,}"; _doh_ips_put "$host" "$ips"; echo "$ips"; return 0; }
 	done
+	ips="$(_doh_ips_get "$host")"
+	[ -n "$ips" ] && { echo "$ips"; return 0; }
 	return 1
 }
 
@@ -35265,7 +35302,7 @@ doh_boot_check() {
 		*[!0-9.]*) ;;
 		*) printf '{"need":false,"host":"%s","running":%s}\n' "$(esc "$host")" "$run"; return 0 ;;
 	esac
-	boots="$(uci -q get 'https-dns-proxy.@https-dns-proxy[0].bootstrap_dns' | tr ' ;' ',,' | sed 's/,,*/,/g; s/^,//; s/,$//')"
+	boots="$(_doh_uci_boot)"
 	[ -n "$boots" ] || { printf '{"need":true,"host":"%s","none":true,"running":%s}\n' "$(esc "$host")" "$run"; return 0; }
 	command -v nslookup >/dev/null 2>&1 || { printf '{"need":true,"host":"%s","src":"%s","running":%s,"error":"%s"}\n' "$(esc "$host")" "$src" "$run" "на роутере нет nslookup — проверить адреса нечем"; return 0; }
 	live=",$(_doh_boot_live "$url" "$boots"),"
@@ -35309,6 +35346,7 @@ doh_set() {
 		&& /etc/init.d/https-dns-proxy running >/dev/null 2>&1 && _doh_live 5053; then
 		_doh_fo_put pref "$provider"
 		_doh_fo_put active "$provider"
+		_doh_fo_chain_drop "$provider"
 		rm -f "$DOH_FO_STATE"
 		_doh_fo_event "$(_doh_name "$provider") теперь основной сервер — DNS уже идёт через него"
 		_zo_doh_follow
@@ -35321,6 +35359,7 @@ doh_set() {
 	r="$(_doh_apply "$provider")" || { printf '%s\n' "$r"; _zo_doh_follow; return 1; }
 	_doh_fo_put pref "$provider"
 	_doh_fo_put active "$provider"
+	_doh_fo_chain_drop "$provider"
 	rm -f "$DOH_FO_STATE"
 	_ab_dns_bg
 	printf '%s\n' "$r"
@@ -35403,6 +35442,14 @@ _doh_fo_put() {
 	{ grep -v "^$1=" "$DOH_FO_FILE" 2>/dev/null; echo "$1=$2"; } > "$DOH_FO_FILE.zm.$$" && mv -f "$DOH_FO_FILE.zm.$$" "$DOH_FO_FILE"
 }
 
+# основной сервер в цепочке запасных не нужен (после ручной смены основного)
+_doh_fo_chain_drop() {
+	local id ch=""
+	[ -f "$DOH_FO_FILE" ] && grep -q '^chain=' "$DOH_FO_FILE" || return 0
+	for id in $(_doh_fo_chain ""); do [ "$id" = "$1" ] || ch="$ch${ch:+,}$id"; done
+	_doh_fo_put chain "$ch"
+}
+
 _doh_st_put() {
 	local k v
 	[ -f "$DOH_FO_STATE" ] || : > "$DOH_FO_STATE"
@@ -35457,7 +35504,13 @@ _doh_bad_mark() {
 
 _doh_bad_clear() { local _dbk; _dbk="$(_doh_bad_key "$1")"; [ -f "$DOH_FO_STATE" ] && grep -q "^$_dbk=" "$DOH_FO_STATE" && _doh_st_put "$_dbk" ""; return 0; }
 
-_doh_ok() { case "$(_doh_probe "$(_doh_url_of "$1")" "$(_doh_boots_for "$1")" "/tmp/zm-dohfo.$$")" in "ok "*) return 0 ;; esac; return 1; }
+_doh_ok() {
+	local r
+	r="$(_doh_probe "$(_doh_url_of "$1")" "$(_doh_boots_for "$1")" "/tmp/zm-dohfo.$$")"
+	_DOH_OK_WHY="${r#* }"
+	case "$r" in "ok "*) return 0 ;; esac
+	return 1
+}
 
 _doh_cur_alive() {
 	local port lf
@@ -35481,8 +35534,23 @@ _doh_fo_pool() {
 	for id in $(_doh_fo_chain "$pref"); do [ "$id" = "$skip" ] || [ "$id" = "$pref" ] || echo "$id"; done
 }
 
+_doh_fo_switch() {
+	local c="$1" pref="$2" cur="$3" flap="$4"
+	_doh_apply "$c" >/dev/null 2>&1 || { _doh_bad_mark "$c"; return 1; }
+	_doh_bad_clear "$c"
+	_doh_fo_put active "$c"
+	_doh_st_put mode "$([ "$c" = "$pref" ] && echo normal || echo backup)" fails 0 okc 0 since "$(date +%s)"
+	if [ -n "$flap" ]; then
+		_doh_bad_mark "$pref"
+		_doh_fo_event "$(_doh_name "$cur") снова перестал отвечать вскоре после возврата — DNS переключён на $(_doh_name "$c"), к $(_doh_name "$pref") вернёмся не раньше чем через $(( $(_doh_bad_wait "$pref") / 60 )) мин"
+	else
+		_doh_fo_event "$(_doh_name "$cur") не отвечает — DNS переключён на $(_doh_name "$c")"
+	fi
+	return 0
+}
+
 doh_watch() {
-	local lk="/tmp/zm-doh-failover.lock" cur pref mode fails okc c run=0 t flap="" since
+	local lk="/tmp/zm-doh-failover.lock" cur pref mode fails okc c run=0 t flap="" since unver=""
 	_doh_fo_on || { _doh_fo_cron off; return 0; }
 	[ -f "$DOH_STOP" ] && return 0
 	[ -f "$_doh_file" ] && _doh_pkg || return 0
@@ -35495,7 +35563,7 @@ doh_watch() {
 		_zt_sync >/dev/null 2>&1
 		if ! _zm_clock_ok; then
 			[ "$(_doh_st_get clock "")" = bad ] || { _doh_st_put clock bad; _doh_fo_event "часы роутера показывают $(date +%d.%m.%Y) — без верного времени DoH-серверы не проверить, автопереключение ждёт синхронизации времени"; }
-			if [ "$(_doh_st_get mode normal)" != direct ] && [ "$(_doh_fo_get direct 0)" = 1 ] && ! _doh_live_real 5053 && ! _doh_live_real 5053; then
+			if [ "$(_doh_st_get mode normal)" != direct ] && [ "$(_doh_fo_get direct 0)" = 1 ] && ! _doh_live_real 5053; then
 				/etc/init.d/https-dns-proxy stop >/dev/null 2>&1
 				/etc/init.d/dnsmasq restart >/dev/null 2>&1
 				_doh_st_put mode direct fails 0 okc 0 since "$(date +%s)"
@@ -35570,21 +35638,21 @@ doh_watch() {
 	[ "$fails" -ge 2 ] || { rmdir "$lk" 2>/dev/null; return 0; }
 	[ "$cur" = "$pref" ] && [ "$since" -gt 0 ] && [ $(( $(date +%s) - since )) -lt 1800 ] && flap=1
 	if [ "$(_doh_fo_get fo 0)" = 1 ]; then
+		unver=""
 		for c in $([ "$cur" != "$pref" ] && echo "$pref") $(_doh_fo_pool "$pref" "$cur"); do
 			_doh_bad_skip "$c" && continue
-			_doh_ok "$c" || continue
-			_doh_apply "$c" >/dev/null 2>&1 || { _doh_bad_mark "$c"; continue; }
-			_doh_bad_clear "$c"
-			_doh_fo_put active "$c"
-			_doh_st_put mode "$([ "$c" = "$pref" ] && echo normal || echo backup)" fails 0 okc 0 since "$(date +%s)"
-			if [ -n "$flap" ]; then
-				_doh_bad_mark "$pref"
-				_doh_fo_event "$(_doh_name "$cur") снова перестал отвечать вскоре после возврата — DNS переключён на $(_doh_name "$c"), к $(_doh_name "$pref") вернёмся не раньше чем через $(( $(_doh_bad_wait "$pref") / 60 )) мин"
-			else
-				_doh_fo_event "$(_doh_name "$cur") не отвечает — DNS переключён на $(_doh_name "$c")"
+			if _doh_ok "$c"; then
+				_doh_fo_switch "$c" "$pref" "$cur" "$flap" && { rmdir "$lk" 2>/dev/null; return 0; }
+			elif [ "$_DOH_OK_WHY" = resolve ]; then
+				# адрес сервера не разрезолвился (обычный DNS уже не работает) — проверить не смогли
+				unver="$unver $c"
 			fi
-			rmdir "$lk" 2>/dev/null
-			return 0
+		done
+		# Проверить не смогли — всё равно пробуем применить: _doh_apply сам проверит, поднялся ли
+		# DNS на роутере, и вернёт настройки назад, если сервер действительно не отвечает.
+		for c in $unver; do
+			_doh_bad_skip "$c" && continue
+			_doh_fo_switch "$c" "$pref" "$cur" "$flap" && { rmdir "$lk" 2>/dev/null; return 0; }
 		done
 	fi
 	if [ "$(_doh_fo_get direct 0)" = 1 ]; then
@@ -35615,7 +35683,7 @@ _doh_fo_cron() {
 }
 
 doh_failover_set() {
-	local kv k v fo direct chain="" setch="" id n=0 pref bad=""
+	local kv k v fo direct chain="" setch="" id n=0 pref bad="" keepst="" restored="" c
 	_dnsm_guard || return 1
 	fo="$(_doh_fo_get fo 0)"; direct="$(_doh_fo_get direct 0)"
 	pref="$(_doh_fo_get pref "")"; [ -n "$pref" ] || pref="$(_doh_cur_id)"
@@ -35629,9 +35697,10 @@ doh_failover_set() {
 				setch=1
 				for id in $(printf '%s' "$v" | tr ',' ' '); do
 					_doh_url_of "$id" >/dev/null || { bad="$id"; continue; }
-					[ "$id" = "$pref" ] && continue
+					# основной сервер в цепочку не попадает: интерфейс его не присылает.
+					# Старый основной после смены основного остаётся запасным — не выбрасываем.
 					case ",$chain," in *",$id,"*) continue ;; esac
-					[ "$n" -ge 3 ] && break
+					[ "$n" -ge 4 ] && break
 					chain="$chain${chain:+,}$id"; n=$((n + 1))
 				done ;;
 		esac
@@ -35645,15 +35714,32 @@ doh_failover_set() {
 	else
 		_doh_fo_cron off
 		if [ "$(_doh_st_get mode normal)" = direct ] && [ ! -f "$DOH_STOP" ]; then
-			/etc/init.d/https-dns-proxy start >/dev/null 2>&1
-			_doh_fo_event "автопереключение выключено — DNS снова идёт через DoH"
+			# Выходим из «временно без DoH»: DoH поднимаем только через сервер, который отвечает,
+			# иначе служба включится на мёртвом сервере и DNS на роутере пропадёт.
+			# _doh_apply сам проверит, завёлся ли DNS, и вернёт настройки назад при неудаче.
+			pref="$(_doh_fo_get pref "")"; [ -n "$pref" ] || pref="$(_doh_cur_id)"
+			for c in "$pref" $(_doh_fo_pool "$pref" ""); do
+				_doh_ok "$c" || continue
+				_doh_apply "$c" >/dev/null 2>&1 || continue
+				_doh_bad_clear "$c"
+				_doh_fo_put active "$c"
+				restored="$c"
+				break
+			done
+			if [ -n "$restored" ]; then
+				_doh_fo_event "автопереключение выключено — DNS снова идёт через DoH ($(_doh_name "$restored"))"
+			else
+				keepst=1
+				_doh_fo_event "автопереключение выключено — ни один сервер DoH не отвечает, DNS остаётся через обычные серверы"
+			fi
+		else
+			v="$(_doh_cur_id)"; pref="$(_doh_fo_get pref "")"
+			if [ -n "$v" ] && [ -n "$pref" ] && [ "$v" != "$pref" ] && _doh_ok "$pref" && _doh_apply "$pref" >/dev/null 2>&1; then
+				_doh_fo_put active "$pref"
+				_doh_fo_event "автопереключение выключено — вернулись на основной $(_doh_name "$pref")"
+			fi
 		fi
-		v="$(_doh_cur_id)"; pref="$(_doh_fo_get pref "")"
-		if [ -n "$v" ] && [ -n "$pref" ] && [ "$v" != "$pref" ] && _doh_ok "$pref" && _doh_apply "$pref" >/dev/null 2>&1; then
-			_doh_fo_put active "$pref"
-			_doh_fo_event "автопереключение выключено — вернулись на основной $(_doh_name "$pref")"
-		fi
-		rm -f "$DOH_FO_STATE"
+		[ -n "$keepst" ] || rm -f "$DOH_FO_STATE"
 	fi
 	_zo_doh_follow
 	printf '%s\n' "$(_doh_fo_json)"
@@ -36911,16 +36997,19 @@ _stl_hist_push() {
 	f="$d/$(date +%s)-$$.json"
 	( umask 077; cp -f "$src" "$f" ) 2>/dev/null || return 0
 	chmod 600 "$f" 2>/dev/null
-	for n in $(ls -1t "$d" 2>/dev/null | sed -n '6,$p'); do rm -f "$d/$n"; done
+	ls -1t "$d" 2>/dev/null | sed -n '6,$p' | while IFS= read -r n; do rm -f "$d/$n"; done
 	return 0
 }
 _stl_hist_json() {
 	local d="$ST_DIR/spec-history" n sep="" rules at
 	printf '{"items":['
-	for n in $(ls -1t "$d" 2>/dev/null | grep -E '^[0-9]+-[0-9]+\.json$'); do
+	while IFS= read -r n; do
+		[ -n "$n" ] || continue
 		at="${n%%-*}"; rules="$(grep -o '"out":' "$d/$n" 2>/dev/null | wc -l | tr -d ' ')"
 		printf '%s{"id":"%s","at":%s,"rules":%s}' "$sep" "${n%.json}" "$at" "${rules:-0}"; sep=","
-	done
+	done <<EOF
+$(ls -1t "$d" 2>/dev/null | grep -E '^[0-9]+-[0-9]+\.json$')
+EOF
 	printf ']}\n'
 }
 _stl_hist_restore() {
@@ -44394,7 +44483,7 @@ _st_ping_measure() {
 			[ -s "$dir/$i" ] && [ ! -f "$dir/$i.kind" ] && echo t > "$dir/$i.kind"
 		done
 	fi
-	for f in $(ls "$dir"/*.n 2>/dev/null | sed 's#.*/##; s#\.n$##' | sort -n); do
+	ls "$dir"/*.n 2>/dev/null | sed 's#.*/##; s#\.n$##' | sort -n | while IFS= read -r f; do
 		read -r k < "$dir/$f.k"
 		kd=""; [ -f "$dir/$f.kind" ] && read -r kd < "$dir/$f.kind"
 		if [ "$kd" = b ]; then ms=0
@@ -44871,14 +44960,6 @@ do_steer_lanset() {
 	_st_secs_fw
 	_st_respec
 	_rb_say "Готово"
-}
-
-# Секция из результата _st_where: id секции первого действующего («on») списка.
-_st_where_wsec() { printf '%s' "$1" | tr '}' '\n' | awk -F'"' '/"state":"on"/ { for (i = 1; i <= NF; i++) if ($i == "wsec") { print $(i + 2); exit } }'; }
-# Секция, если среди действующих («on») строк _st_where все строки из одной секции и она не основная.
-_st_where_wsec_uniq() {
-	printf '%s' "$1" | tr '}' '\n' | awk -F'"' '/"state":"on"/ { for (i = 1; i <= NF; i++) if ($i == "wsec") { print $(i + 2); break } }' \
-		| awk '!x[$0]++' | awk '{ n++; v = $0 } END { if (n == 1 && v != "") printf "%s", v }'
 }
 
 # Секция по строке _st_where. Строки идут в порядке модели, а это тот же порядок, в котором ядро
@@ -58206,6 +58287,15 @@ return view.extend({
 			if (typeof only !== 'string') only = '';
 			var steps = [];
 			var bw = bootWant();
+			if (!only && foChanged()) steps.push(function() {
+				var w = foDraft, main = foMain(), ch = w.chain.filter(function(id) { return id !== main; });
+				logLines.push('   → ' + (w.on ? 'Сохраняем цепочку: ' + [ label(main) ].concat(ch.map(label)).join(' → ') + (w.direct ? ' → без DoH' : '') : 'Выключаем автопереключение'));
+				return zm.dohFailoverSet('fo=' + (w.on ? 1 : 0) + ' direct=' + (w.on && w.direct ? 1 : 0) + ' chain=' + ch.join(',')).then(function(r) {
+					if (!r || r.error) throw new Error((r && r.error) || 'Роутер не ответил');
+					data.failover = r;
+					logLines.push('   ✓ ' + (r.fo || r.direct ? 'Автопереключение включено — основной сервер проверяется раз в 2 минуты' : 'Автопереключение выключено'));
+				});
+			});
 			if (!only && bootChanged()) steps.push(function() {
 				logLines.push('   → ' + (bw ? 'Ставим Bootstrap DNS: ' + bw.split(',').join(', ') : 'Возвращаем Bootstrap DNS в режим «Авто»'));
 				return zm.dohBootstrapSet(bw).then(function(res) {
@@ -58237,15 +58327,6 @@ return view.extend({
 					logLines.push(res.stopped ? '   ✓ ' + label(id) + ' выбран — DoH остановлен, DNS пойдёт через этот сервер после «Запустить»' : '   ✓ ' + label(id) + ' применён — DNS на роутере отвечает');
 					if (res.boot_note) logLines.push('   · Bootstrap DNS: ' + res.boot_note);
 					else logLines.push('   · Bootstrap DNS: ' + (res.bootstrap ? bootFmt(res.bootstrap) : 'не задан — https-dns-proxy использует встроенные'));
-				});
-			});
-			if (!only && foChanged()) steps.push(function() {
-				var w = foDraft, main = foMain(), ch = w.chain.filter(function(id) { return id !== main; });
-				logLines.push('   → ' + (w.on ? 'Сохраняем цепочку: ' + [ label(main) ].concat(ch.map(label)).join(' → ') + (w.direct ? ' → без DoH' : '') : 'Выключаем автопереключение'));
-				return zm.dohFailoverSet('fo=' + (w.on ? 1 : 0) + ' direct=' + (w.on && w.direct ? 1 : 0) + ' chain=' + ch.join(',')).then(function(r) {
-					if (!r || r.error) throw new Error((r && r.error) || 'Роутер не ответил');
-					data.failover = r;
-					logLines.push('   ✓ ' + (r.fo || r.direct ? 'Автопереключение включено — основной сервер проверяется раз в 2 минуты' : 'Автопереключение выключено'));
 				});
 			});
 			if ((!only || only === 'force') && pickForce && pickForce !== curForce()) steps.push(function() {
@@ -58580,7 +58661,7 @@ return view.extend({
 		}
 
 		var foCard = E('div', { 'class': 'zm-card', 'style': 'display:none' }), foDraft = null, foPicking = false, foLats = {};
-		var FO_MAX = 3;
+		var FO_MAX = 4;
 		var KIND_TEXT = { plain: 'Без фильтрации — только шифрование', safe: 'Защита от угроз', geo: 'С обходом геоблокировок', family: 'Семейный фильтр', own: 'Свой сервер' };
 		function at(ts) {
 			if (!ts) return '';
@@ -58605,7 +58686,7 @@ return view.extend({
 			if (busy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
 			var c = foCur(), d = { on: c.on, chain: c.chain.slice(), direct: c.direct };
 			fn(d);
-			d.chain = d.chain.filter(function(id, i) { return id && d.chain.indexOf(id) === i; }).slice(0, FO_MAX);
+			d.chain = d.chain.filter(function(id, i) { return id && id !== foMain() && d.chain.indexOf(id) === i; }).slice(0, FO_MAX);
 			foDraft = JSON.stringify(d) === JSON.stringify(foSaved()) ? null : d;
 			render();
 		}
@@ -64449,8 +64530,8 @@ return view.extend({
 				badge(mqSt[0], mqSt[1])
 			]));
 			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, mq.have
-				? 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP), не требует установки AmbeziaWG. Для работы возможно нужен Zapret.'
-				: 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP), не требует установки AmbeziaWG. Для работы возможно нужен Zapret. Панель сама получит у Cloudflare ключи P-256 и адрес туннеля.'));
+				? 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP), не требует установки AmneziaWG. Для работы возможно нужен Zapret.'
+				: 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP), не требует установки AmneziaWG. Для работы возможно нужен Zapret. Панель сама получит у Cloudflare ключи P-256 и адрес туннеля.'));
 			if (mq.have) mqCard.appendChild(E('div', { 'class': 'zm-mq-info' }, [
 				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'Адрес в туннеле'), E('span', { 'class': 'zm-mq-v' }, mq.address || '—') ]),
 				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'Точка входа'), E('span', { 'class': 'zm-mq-v' }, (mq.server || '162.159.198.1') + ':' + String(mq.port || '443')) ]),
@@ -71941,6 +72022,34 @@ html.zm-theme-dark body:not(.zmw-body) .zm-meter-bar { background: rgba(255,255,
 .zm-sp-pay-t b { font-size: 21px; }
 .zm-sp-pay-t span { font-size: 14.5px; opacity: .85; }
 .zm-sp-pay-t .zm-sp-go { margin-top: 6px; font-size: 15.5px; font-weight: 700; opacity: 1; }
+
+/* Криптокошельки в карточке «Поддержать проект» */
+.zm-sp-don { display: flex; gap: 16px; align-items: flex-start; }
+.zm-sp-don .zm-sp-pays { flex: 1 1 0; min-width: 0; gap: 12px; }
+.zm-sp-don .zm-sp-pay { flex: 1 1 0; min-width: 0; padding: 12px 14px 12px 12px; gap: 12px; border-radius: 18px; }
+.zm-sp-don .zm-sp-qr { padding: 6px; border-radius: 12px; }
+.zm-sp-don .zm-sp-qr svg { width: 96px; height: 96px; }
+.zm-sp-don .zm-sp-pay-t b { font-size: 17px; }
+.zm-sp-don .zm-sp-pay-t span { font-size: 12.5px; }
+.zm-sp-don .zm-sp-pay-t .zm-sp-go { font-size: 14px; }
+.zm-sp-crypt { flex: 0 0 380px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.zm-sp-coin { display: flex; flex-direction: column; gap: 1px; padding: 7px 10px; border-radius: 10px; cursor: pointer; text-align: left; border: 0; background: transparent; color: inherit; font: inherit; }
+.zm-sp-coin:hover { background: rgba(127,127,127,.12); }
+.zm-sp-coin:active { background: rgba(127,127,127,.2); }
+.zm-sp-coin-n { font-size: 13px; font-weight: 600; }
+.zm-sp-addr { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.zm-sp-coin.zm-done .zm-sp-addr { color: #1a7f37; }
+html.zm-theme-dark .zm-sp-coin.zm-done .zm-sp-addr { color: #3fb950; }
+@media (max-width: 1100px) {
+	.zm-sp-don { flex-direction: column; }
+	.zm-sp-crypt { flex: 1 1 auto; width: 100%; }
+	.zm-sp-addr { font-size: 12px; }
+}
+@media (max-width: 720px) {
+	.zm-sp-don .zm-sp-pay { flex: 1 1 100%; }
+	.zm-sp-don .zm-sp-pay-t b { font-size: 16px; }
+	.zm-sp-don .zm-sp-qr svg { width: 84px; height: 84px; }
+}
 .zm-kvn { display: flex; flex-direction: column; gap: 18px; }
 .zm-kv-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 14px 24px; }
 .zm-kv-t { flex: 1 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
@@ -76184,6 +76293,11 @@ var SP_PAY = [
 	{ id: 'tb', title: 'ТБанк донаты', url: 'https://pay.cloudtips.ru/p/0d41f298' },
 	{ id: 'oz', title: 'Ozon донаты', url: 'https://finance.ozon.ru/apps/sbp/ozonbankpay/019f8e08-d609-710b-ab0e-47fae3a07547?attempt=1' }
 ];
+var SP_CRYPT = [
+	{ name: 'USDT TON (GRAM)', addr: 'UQBfpAzrmGdTVmG_UdWyAu79OsIUjoRYrE02CD1lb3bZ2fLt' },
+	{ name: 'USDT TRC20', addr: 'TDjGJp9GxvXjXfnqLmYNdq3xnUgJWDNQoL' },
+	{ name: 'Bitcoin', addr: 'bc1qy4x4ruu679x6fnveh5l3a2lhyt7maqustgf5fx' }
+];
 var SP_KVN_BOT = 'https://t.me/StressKVN_bot?start=zm_bot';
 var SP_KVN_SITE = 'http://stresskvn.lol/';
 var SP_KVN_ICO = {
@@ -76444,20 +76558,34 @@ return view.extend({
 
 		wrap.appendChild(E('div', { 'class': 'zm-card' }, [
 			E('h3', {}, 'Поддержать проект'),
-			E('div', { 'class': 'zm-sp-pays' }, SP_PAY.map(function(p) {
-				var pic = E('span', { 'class': 'zm-sp-qr' });
-				pic.innerHTML = zm.qrSvg(p.url, 132);
-				var svg = pic.firstChild;
-				if (svg && svg.setAttribute) svg.setAttribute('aria-label', 'QR-код: ' + p.title);
-				return E('a', { 'class': 'zm-sp-pay zm-sp-' + p.id, 'href': p.url, 'target': '_blank', 'rel': 'noreferrer' }, [
-					pic,
-					E('span', { 'class': 'zm-sp-pay-t' }, [
-						E('b', {}, p.title),
-						E('span', {}, 'По СБП или любой картой'),
-						E('span', { 'class': 'zm-sp-go' }, 'Поддержать →')
-					])
-				]);
-			}))
+			E('div', { 'class': 'zm-sp-don' }, [
+				E('div', { 'class': 'zm-sp-pays' }, SP_PAY.map(function(p) {
+					var pic = E('span', { 'class': 'zm-sp-qr' });
+					pic.innerHTML = zm.qrSvg(p.url, 132);
+					var svg = pic.firstChild;
+					if (svg && svg.setAttribute) svg.setAttribute('aria-label', 'QR-код: ' + p.title);
+					return E('a', { 'class': 'zm-sp-pay zm-sp-' + p.id, 'href': p.url, 'target': '_blank', 'rel': 'noreferrer' }, [
+						pic,
+						E('span', { 'class': 'zm-sp-pay-t' }, [
+							E('b', {}, p.title),
+							E('span', {}, 'По СБП или любой картой'),
+							E('span', { 'class': 'zm-sp-go' }, 'Поддержать →')
+						])
+					]);
+				})),
+				E('div', { 'class': 'zm-sp-crypt' }, SP_CRYPT.map(function(c) {
+					var row = E('button', { 'type': 'button', 'class': 'zm-sp-coin', 'title': 'Нажмите, чтобы скопировать адрес' }, [
+						E('span', { 'class': 'zm-sp-coin-n' }, c.name),
+						E('span', { 'class': 'zm-sp-addr' }, c.addr)
+					]);
+					row.addEventListener('click', function() {
+						zm.copyText(c.addr, 'Адрес скопирован');
+						row.classList.add('zm-done');
+						setTimeout(function() { row.classList.remove('zm-done'); }, 1400);
+					});
+					return row;
+				}))
+			])
 		]));
 
 		wrap.appendChild(E('div', { 'class': 'zm-card zm-kvn' }, [
