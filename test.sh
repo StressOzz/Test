@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.218
+# Version: 5.226
 ZM_VERSION_EOF
 set -e
 
@@ -6224,11 +6224,13 @@ health() {
 		if _tsc_running; then if [ "$(cat "$TSC_STATE" 2>/dev/null)" = Running ]; then tss=1; else tss=3; fi
 		elif _tsc_enabled; then tss=2; else tss=5; fi
 	fi
+	local d_ts d_wgr
+	d_wgr="$(_wgr_dot)"; d_ts="$(_tsc_dot "$d_wgr")"
 	printf '{"dots":{"zapret":%s,"zapret2":%s,"bytetube":%s,"tg":%s,"mixomo":%s,"doh":%s,"hosts":%s,"adblock":%s,"steer":%s,"forkop":%s,"awg":%s,"term":%s,"ts":%s,"podkop":%s},' \
-		"$d_zr" "$d_zr2" "$d_bt" "$d_tg" "$d_mx" "$d_doh" "$hs" "$d_ab" "$d_sr" "${d_fk:-0}" "${d_awg:-0}" "$d_term" "$(_tsc_dot)" "$pk"
-	printf '"zapret":%s,"zapret2":%s,"bytetube":%s,"tg":%s,"mixomo":%s,"doh":%s,"hosts":%s,"steer":%s,"steer_off":%s,"steer_fail":%s,"steer_exit":"%s","awg":%s,"forkop":%s,"flow_warn":%s,"steer_flow_warn":%s,"ipv6_warn":%s,"gh_warn":%s,"reboot_hint":"%s","nav_hidden":"%s","pages_off":"%s","tsc":%s,"htop":%s,"fk_info":"%s","tg_info":"%s","oom":%s,"zmw":%s}\n' \
+		"$d_zr" "$d_zr2" "$d_bt" "$d_tg" "$d_mx" "$d_doh" "$hs" "$d_ab" "$d_sr" "${d_fk:-0}" "${d_awg:-0}" "$d_term" "$d_ts" "$pk"
+	printf '"zapret":%s,"zapret2":%s,"bytetube":%s,"tg":%s,"mixomo":%s,"doh":%s,"hosts":%s,"steer":%s,"steer_off":%s,"steer_fail":%s,"steer_exit":"%s","awg":%s,"forkop":%s,"flow_warn":%s,"steer_flow_warn":%s,"ipv6_warn":%s,"gh_warn":%s,"reboot_hint":"%s","nav_hidden":"%s","pages_off":"%s","tsc":%s,"wgr":%s,"htop":%s,"fk_info":"%s","tg_info":"%s","oom":%s,"zmw":%s}\n' \
 		"$zr" "$zr2" "$bt" "$tg" "$mx" "$doh" "$hs" "$sr" \
-		"$([ -f /etc/zm-steer/stopped ] && echo true || echo false)" "$sf" "$sx" "$awgj" "$fkh" "$fw" "$fws" "$v6" "$(_zm_ghp_warn && echo true || echo false)" "$(esc "$(_zm_reboot_hint_get)")" "$(esc "$(ui_nav_get)")" "$(esc "$(_zpg_offlist)")" "$tss" "$([ -x /usr/bin/htop ] && echo true || echo false)" \
+		"$([ -f /etc/zm-steer/stopped ] && echo true || echo false)" "$sf" "$sx" "$awgj" "$fkh" "$fw" "$fws" "$v6" "$(_zm_ghp_warn && echo true || echo false)" "$(esc "$(_zm_reboot_hint_get)")" "$(esc "$(ui_nav_get)")" "$(esc "$(_zpg_offlist)")" "$tss" "$d_wgr" "$([ -x /usr/bin/htop ] && echo true || echo false)" \
 		"$(esc "$fki")" "$([ "$tg" != 0 ] && esc "$(_tg_dash_info)")" "$(_zm_oom_json)" "$(_zmw_port || echo 0)"
 }
 
@@ -10074,11 +10076,27 @@ TSC_CRON_TAG="# zm-tailscale"
 
 TSC_MANUAL="$TSC_DIR/approved.manual"
 
-_tsc_dot() {
-	_tsc_installed || { echo 0; return; }
-	if _tsc_running; then
-		[ "$(cat "$TSC_STATE" 2>/dev/null)" = Running ] && echo 1 || echo 4
-	elif _tsc_enabled; then echo 2; else echo 4; fi
+# health() и точка меню живут в ядре, а mod/remote.sh грузится только по требованию — поэтому
+# состояние своего WireGuard (zmwg) читаем здесь сами, теми же uci/ifstatus, без модуля.
+_wgr_dot() {   # 0 — не настроен, 1 — поднят, 2 — включён, но не поднят, 4 — настроен и выключен; имя интерфейса — WGR_IF в mod/remote.sh
+	[ "$(uci -q get network.zmwg)" = interface ] || { echo 0; return 0; }
+	ifstatus zmwg 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null | grep -qx true && { echo 1; return 0; }
+	if [ "$(uci -q get network.zmwg.auto)" = 0 ]; then echo 4; else echo 2; fi
+}
+_tsc_dot() {   # точка «Удалённого доступа» в меню: Tailscale и свой WireGuard. $1 — уже посчитанное состояние zmwg
+	local t=0 w="${1-}"
+	[ -n "$w" ] || w="$(_wgr_dot)"
+	if _tsc_installed; then
+		if _tsc_running; then
+			[ "$(cat "$TSC_STATE" 2>/dev/null)" = Running ] && t=1 || t=4
+		elif _tsc_enabled; then t=2; else t=4; fi
+	fi
+	case "$t$w" in
+		*1*) echo 1 ;;   # хоть что-то из двух работает — зелёная
+		*2*) echo 2 ;;   # включено, но не поднято
+		*4*) echo 4 ;;   # настроено и выключено
+		*) echo 0 ;;
+	esac
 }
 
 MON_HTOP_PID="$JOBS_DIR/htop.pid"
@@ -20685,6 +20703,175 @@ _ow_pin() {
 	printf '{"ok":true,%s}\n' "$(_ow_devs_json)"
 }
 
+# ---- Проброс портов: секции type=redirect в конфигурации firewall ----------
+# Это те же правила, что открываются в LuCI: Сеть -> Межсетевой экран -> Перенаправление портов.
+# Правило из панели получает имя zm_fwd_*: по нему _ow_fw_commit отличает своё от правок, сделанных вручную.
+_ow_fw_zone() {   # секция зоны wan: по имени «wan», иначе первая зона с masq=1
+	local s ss
+	ss="$(uci -q -X show firewall 2>/dev/null | sed -n 's/^firewall\.\([^.]*\)=zone$/\1/p')"
+	for s in $ss; do [ "$(uci -q get "firewall.$s.name")" = wan ] && { printf '%s' "$s"; return 0; }; done
+	for s in $ss; do [ "$(uci -q get "firewall.$s.masq")" = 1 ] && { printf '%s' "$s"; return 0; }; done
+	return 1
+}
+_ow_fw_wanip() {   # внешний IPv4 роутера (для строки «внешний адрес роутера»)
+	local z n ip
+	z="$(_ow_fw_zone)"
+	for n in wan $( [ -n "$z" ] && uci -q get "firewall.$z.network" 2>/dev/null ); do
+		case "$n" in ''|*[!A-Za-z0-9_.-]*) continue ;; esac
+		ip="$(ifstatus "$n" 2>/dev/null | jsonfilter -e "@['ipv4-address'][0].address" 2>/dev/null)"
+		[ -n "$ip" ] && { printf '%s' "$ip"; return 0; }
+	done
+	return 1
+}
+_ow_fw_grey() { case "$1" in 10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;; esac; return 1; }
+_ow_fw_secs() { uci -q -X show firewall 2>/dev/null | sed -n 's/^firewall\.\([^.]*\)=redirect$/\1/p'; }
+_ow_fw_proto() {   # proto из конфига → tcp | udp | tcp udp; прочее (icmp и т. п.) — как записано
+	local p
+	p="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9 ' | awk '{ $1 = $1; print }')"
+	case " $p " in
+		*" tcp "*udp*|*" udp "*tcp*) printf 'tcp udp' ;;
+		*" udp "*) printf 'udp' ;;
+		*" tcp "*) printf 'tcp' ;;
+		"  "|" ") printf 'tcp' ;;
+		*) printf '%s' "$p" ;;
+	esac
+}
+_ow_fw_rng() {   # «80» → «80 80», «5000-6000» → «5000 6000»; иначе код 1
+	local a="${1:-}" b
+	case "$a" in ''|*[!0-9-]*|*-*-*) return 1 ;; esac
+	case "$a" in *-*) b="${a#*-}"; a="${a%%-*}" ;; *) b="$a" ;; esac
+	case "$a" in ''|0*|*[!0-9]*) return 1 ;; esac
+	case "$b" in ''|0*|*[!0-9]*) return 1 ;; esac
+	[ "$a" -ge 1 ] && [ "$b" -le 65535 ] && [ "$a" -le "$b" ] || return 1
+	printf '%s %s' "$a" "$b"
+}
+_ow_fw_ison() {   # 0 — правило включено; выключенным считаем enabled = 0, no, off, false
+	case "$(uci -q get "firewall.$1.enabled")" in 0|no|off|false) return 1 ;; esac
+	return 0
+}
+_ow_fw_bad() {   # почему секцию нельзя править как проброс; пусто — можно
+	if [ -z "$1" ] || [ "$(uci -q get "firewall.$1")" != redirect ]; then
+		printf '%s' 'это правило уже не существует — обновите страницу'; return 0
+	fi
+	case "$(uci -q get "firewall.$1.target")" in ''|DNAT) ;; *) printf '%s' 'это правило не проброс портов — обновите страницу' ;; esac
+}
+_ow_n2ip() { printf '%s' "$1" | awk '{ n = $1 % 4294967296; printf "%d.%d.%d.%d", int(n / 16777216) % 256, int(n / 65536) % 256, int(n / 256) % 256, n % 256 }'; }
+_ow_fw_json() {
+	local lan wan s name proto dport dip dp on sep="" lip lpf
+	lan="$(_ow_lan)"; lip="${lan% *}"; lpf="${lan#* }"
+	_ow_int "$lpf" && [ "$lpf" -ge 8 ] && [ "$lpf" -le 30 ] || lpf=24
+	wan="$(_ow_fw_wanip 2>/dev/null)"
+	printf '"forwards":{"wan":"%s","grey":%s,"lan_ip":"%s","lan_pfx":%s,"list":[' \
+		"$(esc "$wan")" "$([ -n "$wan" ] && _ow_fw_grey "$wan" && echo true || echo false)" "$(esc "$lip")" "$lpf"
+	for s in $(_ow_fw_secs); do
+		case "$(uci -q get "firewall.$s.target")" in ''|DNAT) ;; *) continue ;; esac
+		proto="$(_ow_fw_proto "$(uci -q get "firewall.$s.proto")")"
+		case "$proto" in tcp|udp|'tcp udp') ;; *) continue ;; esac   # icmp и прочее — не проброс портов
+		name="$(uci -q get "firewall.$s.name")"
+		dport="$(uci -q get "firewall.$s.src_dport")"
+		dip="$(uci -q get "firewall.$s.dest_ip")"
+		dp="$(uci -q get "firewall.$s.dest_port")"; [ -n "$dp" ] || dp="$dport"
+		_ow_fw_ison "$s" && on=true || on=false
+		printf '%s{"sec":"%s","name":"%s","proto":"%s","dport":"%s","ip":"%s","port":"%s","on":%s}' \
+			"$sep" "$(esc "$s")" "$(esc "$name")" "$(esc "$proto")" "$(esc "$dport")" "$(esc "$dip")" "$(esc "$dp")" "$on"
+		sep=","
+	done
+	printf ']}'
+}
+_ow_fw_commit() {   # $1 — наша секция; чужие незакоммиченные правки firewall не забираем
+	local s f=""
+	for s in $(uci -q changes firewall 2>/dev/null | sed -n 's/^firewall\.\([^.=+]*\)[.=+].*/\1/p' | sort -u); do
+		case "$s" in "$1"|zm*) ;; *) f=1 ;; esac
+	done
+	if [ -n "$f" ]; then uci -q commit "firewall.$1" 2>/dev/null || uci -q commit firewall
+	else uci -q commit firewall; fi
+}
+_ow_fw_err() { printf '{"error":"%s"}\n' "$(esc "$1")"; }
+_ow_fwd_set() {
+	local d="$1" op sec name proto dport port ip on zname lan base pf nb nl n r1 r2 sp1 sp2 dp1 dp2 plab nsec o osrc op2 or1 od1 od2 dname dport2 t b
+	command -v jsonfilter >/dev/null 2>&1 || { _ow_fw_err "на роутере нет jsonfilter"; return 1; }
+	op="$(_ow_jf "$d" '@.op')"
+	sec="$(_ow_jf "$d" '@.sec')"
+	case "$op" in
+		tog)
+			b="$(_ow_fw_bad "$sec")"; [ -z "$b" ] || { _ow_fw_err "$b"; return 1; }
+			if _ow_fw_ison "$sec"; then uci -q set "firewall.$sec.enabled=0"; else uci -q delete "firewall.$sec.enabled"; fi
+			_ow_fw_commit "$sec"; _zm_fw_reload >/dev/null 2>&1
+			printf '{"ok":true,%s}\n' "$(_ow_fw_json)"; return 0 ;;
+		del)
+			b="$(_ow_fw_bad "$sec")"; [ -z "$b" ] || { _ow_fw_err "$b"; return 1; }
+			uci -q delete "firewall.$sec"
+			_ow_fw_commit "$sec"; _zm_fw_reload >/dev/null 2>&1
+			printf '{"ok":true,%s}\n' "$(_ow_fw_json)"; return 0 ;;
+		save) ;;
+		*) _ow_fw_err "неизвестная команда"; return 1 ;;
+	esac
+	if [ -n "$sec" ]; then b="$(_ow_fw_bad "$sec")"; [ -z "$b" ] || { _ow_fw_err "$b"; return 1; }; fi
+
+	name="$(_ow_jf "$d" '@.name' | tr -d '\000-\037' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/[[:space:]][[:space:]]*/ /g')"
+	[ "$(printf '%s' "$name" | wc -c)" -le 96 ] || { _ow_fw_err "название слишком длинное — до 48 букв"; return 1; }
+	proto="$(_ow_jf "$d" '@.proto')"
+	case "$proto" in tcp|udp|'tcp udp') ;; *) _ow_fw_err "протокол — TCP, UDP или оба"; return 1 ;; esac
+	dport="$(_ow_jf "$d" '@.dport' | tr -d ' ')"
+	r1="$(_ow_fw_rng "$dport")" || { _ow_fw_err "Порт снаружи указан неверно: нужно число от 1 до 65535 или диапазон, например 50000-60000."; return 1; }
+	set -- $r1; sp1="$1"; sp2="$2"; dport="$sp1"; [ "$sp1" = "$sp2" ] || dport="$sp1-$sp2"
+	lan="$(_ow_lan)"; base="${lan% *}"; pf="${lan#* }"
+	ip="$(_ow_jf "$d" '@.ip' | tr -d ' ')"
+	n="$(_ow_ip2n "$ip")" || { _ow_fw_err "Адрес устройства указан неверно: нужен IPv4-адрес, например ${base%.*}.50."; return 1; }
+	ip="$(_ow_n2ip "$n")"
+	nb="$(_ow_ip2n "$base")" || { _ow_fw_err "не удалось определить адрес роутера в домашней сети"; return 1; }
+	nl="$(awk -v a="$n" -v b="$nb" -v p="$pf" 'BEGIN { s = 2 ^ (32 - p); na = a - a % s; nr = b - b % s; if (na != nr) printf "net %d.%d.%d.%d", int(nr / 16777216), int(nr / 65536) % 256, int(nr / 256) % 256, nr % 256; else if (a == na || a == na + s - 1) print "edge"; else if (a == b) print "router"; else print "ok" }')"
+	case "$nl" in
+		net*) _ow_fw_err "Адрес должен быть из домашней сети ${nl#net }/$pf"; return 1 ;;
+		edge) _ow_fw_err "Этот адрес служебный — выберите другой"; return 1 ;;
+		router) _ow_fw_err "Это адрес самого роутера — укажите адрес устройства в сети"; return 1 ;;
+	esac
+	port="$(_ow_jf "$d" '@.port' | tr -d ' ')"
+	[ -n "$port" ] || port="$dport"
+	r2="$(_ow_fw_rng "$port")" || { _ow_fw_err "Порт на устройстве указан неверно: нужно число от 1 до 65535."; return 1; }
+	set -- $r2; dp1="$1"; dp2="$2"; port="$dp1"; [ "$dp1" = "$dp2" ] || port="$dp1-$dp2"
+	[ "$((sp2 - sp1))" = "$((dp2 - dp1))" ] || { _ow_fw_err "Диапазоны должны быть одинаковой длины: $dport → $port не сойдётся."; return 1; }
+
+	# тот же порт уже проброшен другим включённым правилом?
+	zname="$(uci -q get "firewall.$(_ow_fw_zone).name" 2>/dev/null)"; [ -n "$zname" ] || zname=wan
+	for o in $(_ow_fw_secs); do
+		[ -n "$sec" ] && [ "$o" = "$sec" ] && continue
+		case "$(uci -q get "firewall.$o.target")" in ''|DNAT) ;; *) continue ;; esac
+		_ow_fw_ison "$o" || continue
+		osrc="$(uci -q get "firewall.$o.src")"
+		[ -z "$osrc" ] || [ "$osrc" = "$zname" ] || continue
+		op2="$(_ow_fw_proto "$(uci -q get "firewall.$o.proto")")"
+		[ "$proto" = "$op2" ] || [ "$proto" = 'tcp udp' ] || [ "$op2" = 'tcp udp' ] || continue
+		or1="$(_ow_fw_rng "$(uci -q get "firewall.$o.src_dport" | tr -d ' ')")" || continue
+		set -- $or1; od1="$1"; od2="$2"
+		[ "$sp1" -le "$od2" ] && [ "$od1" -le "$sp2" ] || continue
+		dname="$(uci -q get "firewall.$o.name")"
+		dport2="$(uci -q get "firewall.$o.dest_port")"; [ -n "$dport2" ] || dport2="$(uci -q get "firewall.$o.src_dport")"
+		case "$proto" in tcp) plab=TCP ;; udp) plab=UDP ;; *) plab='TCP и UDP' ;; esac
+		_ow_fw_err "Порт $dport ($plab) уже проброшен правилом «${dname:-без названия}» → $(uci -q get "firewall.$o.dest_ip"):$dport2. Укажите другой порт или измените то правило."
+		return 1
+	done
+
+	on="$(_ow_jf "$d" '@.on')"
+	if [ -z "$sec" ]; then
+		nsec="$(uci -q add firewall redirect)" || { _ow_fw_err "не удалось добавить правило в настройки файрвола"; return 1; }
+		[ -n "$nsec" ] || { _ow_fw_err "не удалось добавить правило в настройки файрвола"; return 1; }
+		case "$nsec" in cfg*) t="zm_fwd_${nsec#cfg}"; uci -q rename "firewall.$nsec=$t" 2>/dev/null && nsec="$t" ;; esac
+		sec="$nsec"
+		uci -q set "firewall.$sec.target=DNAT"
+		uci -q set "firewall.$sec.src=$zname"
+	fi
+	if [ -n "$name" ]; then uci -q set "firewall.$sec.name=$name"; else uci -q delete "firewall.$sec.name"; fi
+	uci -q set "firewall.$sec.proto=$proto"
+	uci -q set "firewall.$sec.src_dport=$dport"
+	uci -q set "firewall.$sec.dest_ip=$ip"
+	uci -q set "firewall.$sec.dest_port=$port"
+	case "$on" in true|1) uci -q delete "firewall.$sec.enabled" ;; *) uci -q set "firewall.$sec.enabled=0" ;; esac
+	_ow_fw_commit "$sec"
+	_zm_fw_reload >/dev/null 2>&1
+	printf '{"ok":true,%s}\n' "$(_ow_fw_json)"
+}
+
 _ow_rb_get() { grep -F "$OW_RB_TAG" "$CRON_FILE" 2>/dev/null | head -n1; }
 
 _ow_rb_json() {
@@ -20741,11 +20928,11 @@ owrt_reboot_run() {
 owrt_status() {
 	local v6m
 	v6m="$(_ow_v6_mode)"
-	printf '{%s,%s,"router":{"hostname":"%s","ipv6":{"on":%s,"mode":"%s","wan6":%s,"pppoe":%s,"up":%s},%s},%s,%s,"job":%s}\n' \
+	printf '{%s,%s,"router":{"hostname":"%s","ipv6":{"on":%s,"mode":"%s","wan6":%s,"pppoe":%s,"up":%s},%s},%s,%s,%s,"job":%s}\n' \
 		"$(_ow_flow_json)" "$(_ow_wifi_json)" "$(esc "$(uci -q get system.@system[0].hostname)")" \
 		"$([ "$v6m" = off ] && echo false || echo true)" "$v6m" "$([ -n "$(uci -q get network.wan6)" ] && echo true || echo false)" \
 		"$([ "$(uci -q get network.wan.proto)" = pppoe ] && echo true || echo false)" "$(_ow_v6_up && echo true || echo false)" \
-		"$(_ow_upnp_json)" "$(_ow_devs_json),$(_pc_json)" "$(_ow_rb_json)" "$(_job_running owrt && echo true || echo false)"
+		"$(_ow_upnp_json)" "$(_ow_devs_json),$(_pc_json)" "$(_ow_rb_json)" "$(_ow_fw_json)" "$(_job_running owrt && echo true || echo false)"
 }
 
 _pc_eval() {
@@ -20973,6 +21160,7 @@ owrt_set() {
 		pin)      _ow_pin "$2" ;;
 		reboot)   _ow_rb_set "$2" ;;
 		parental) _pc_set "$2" ;;
+		forwards) _ow_fwd_set "$2" ;;
 		*) echo '{"error":"неизвестная команда"}'; return 1 ;;
 	esac
 }
@@ -37591,7 +37779,7 @@ _st_mq_keygen_openssl() {   # $1 — путь к openssl; кладёт M_PRIV/M_
 	rm -f "$pem" "$der" "$pder"
 	( umask 077; "$tool" ecparam -name prime256v1 -genkey -noout -out "$pem" ) 2>/dev/null ||
 	( umask 077; "$tool" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$pem" ) 2>/dev/null ||
-	{ rm -f "$pem"; echo "   openssl не создал ключ P-256"; return 1; }
+	{ rm -f "$pem"; return 1; }
 	# Закрытый ключ — SEC1 DER (как x509.MarshalECPrivateKey у ядра steer), у P-256 это 121 байт.
 	( umask 077; "$tool" ec -in "$pem" -outform DER -out "$der" ) 2>/dev/null || rm -f "$der"
 	if [ ! -s "$der" ] || [ "$(wc -c < "$der" 2>/dev/null | tr -d ' ')" != 121 ]; then
@@ -37622,7 +37810,7 @@ _st_mq_keygen_mbedtls() {   # gen_key (+ cert_req запасным путём): 
 	rm -f "$pem" "$der"
 	# gen_key печатает приватный ключ (D, X, Y) в stdout — перехватываем в переменную и наружу не отдаём
 	out="$( ( umask 077; "$gk" type=ec ec_curve=secp256r1 filename="$der" format=der ) 2>/dev/null )"
-	[ -s "$der" ] || { rm -f "$der"; echo "   gen_key не создал ключ P-256"; return 1; }
+	[ -s "$der" ] || { rm -f "$der"; return 1; }
 	# Открытый ключ — из X_Q/Y_Q, которые gen_key печатает: hex без ведущих нулей, добиваем до 32 Б.
 	# SPKI P-256 = префикс (26 Б) + 04 + X (32 Б) + Y (32 Б) = 91 Б.
 	pubhex="$(printf '%s\n' "$out" | awk -v pre="$pre" '
@@ -37652,7 +37840,7 @@ _st_mq_keygen_mbedtls() {   # gen_key (+ cert_req запасным путём): 
 		"$pre"*) [ "${#pubhex}" = 182 ] || pubhex="" ;;
 		*) pubhex="" ;;
 	esac
-	if [ -z "$pubhex" ]; then rm -f "$der"; echo "   не удалось получить открытый ключ P-256 из gen_key"; return 1; fi
+	if [ -z "$pubhex" ]; then rm -f "$der"; return 1; fi
 	M_PRIV="$(_st_masque_b64f "$der" "")"
 	[ -n "$M_PRIV" ] || M_PRIV="$(_st_mq_b64hex "$(_st_mq_hexf "$der")")"
 	M_PUB="$(_st_mq_b64hex "$pubhex")"
@@ -37664,13 +37852,13 @@ _st_mq_keygen_awk() {   # ключ P-256 на busybox awk: /dev/urandom + awk, �
 	# Таблица comb: база G всегда одна и та же, поэтому V[u] = u * (2^(32j)) * G посчитаны заранее
 	# (255 точек). Скалярное умножение — 32 удвоения и до 32 сложений вместо 256 удвоений и 128 сложений;
 	# квадрат считается отдельно (136 умножений вместо 256), инверсия — по цепочке под p-2 (13 умножений).
-	# На роутере это единицы секунд, поэтому только когда openssl/gen_key недоступны.
+	# На роутере это единицы секунд, поэтому только когда openssl/gen_key не установлены.
 	local hex out d x y sec1 spki i ok="" N="ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
 	i=0
 	while [ "$i" -lt 4 ]; do
 		i=$((i + 1))
 		hex="$(_st_mq_rand32)"
-		[ "${#hex}" = 64 ] || { echo "   нет 32 случайных байт из /dev/urandom"; return 1; }
+		[ "${#hex}" = 64 ] || { echo "   !! нет 32 случайных байт из /dev/urandom"; return 1; }
 		out="$(awk -v D="$hex" '
 # P-256 (secp256r1) keygen на busybox awk: d из -v D=<64 hex> → печатает d, X, Y (hex)
 # Только целочисленная арифметика в double (лимбы 16 бит, произведения < 2^53): без пакетов.
@@ -37923,17 +38111,17 @@ TB = TB "318 25873 7073 25895 7237 48345 40456 64761 21399 44199 61835 61316 238
 	print tohex(dd)
 	print tohex(ax)
 	print tohex(ay)
-}' 2>/dev/null)" || { echo "   awk не посчитал ключ P-256"; return 1; }
+}' 2>/dev/null)" || { echo "   !! awk не посчитал ключ P-256"; return 1; }
 		set -- $out
 		d="$1"; x="$2"; y="$3"
-		[ "${#d}" = 64 ] && [ "${#x}" = 64 ] && [ "${#y}" = 64 ] || { echo "   awk не посчитал ключ P-256"; return 1; }
+		[ "${#d}" = 64 ] && [ "${#x}" = 64 ] && [ "${#y}" = 64 ] || { echo "   !! awk не посчитал ключ P-256"; return 1; }
 		# d должно быть 1..n-1: ноль и d >= n отбрасываем (вероятность ~2^-32), берём новые байты
 		[ "$d" != "0000000000000000000000000000000000000000000000000000000000000000" ] || continue
 		# d < n: строки одной длины, поэтому сравниваем посимвольно (как строки, не как числа)
 		awk -v d="$d" -v n="$N" 'BEGIN { exit !(("x" d) < ("x" n)) }' || continue
 		ok=1; break
 	done
-	[ -n "$ok" ] || { echo "   не удалось получить d из диапазона 1..n-1"; return 1; }
+	[ -n "$ok" ] || { echo "   !! не удалось получить d из диапазона 1..n-1"; return 1; }
 	# SEC1 ECPrivateKey DER (121 Б): 30 77 02 01 01 04 20 | d | a0 0a 06 08 <oid P-256> | a1 44 03 42 00 | 04 X Y
 	sec1="30770201010420${d}a00a06082a8648ce3d030107a14403420004${x}${y}"
 	# SubjectPublicKeyInfo DER (91 Б): <заголовок P-256 SPKI> | 04 X Y
@@ -37942,35 +38130,44 @@ TB = TB "318 25873 7073 25895 7237 48345 40456 64761 21399 44199 61835 61316 238
 	M_PUB="$(_st_mq_b64hex "$spki")"
 	[ -n "$M_PRIV" ] && [ -n "$M_PUB" ]
 }
-_st_masque_keygen() {
-	local kind
+_st_masque_keygen() {   # ключ P-256 для MASQUE; говорит, чем делает и что готово
+	local kind how
 	mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
 	M_PRIV=""; M_PUB=""
 	kind="$(_st_mq_kind)"
-	if [ "$kind" = openssl ]; then
-		_st_mq_keygen_openssl "$(command -v openssl 2>/dev/null)" || { M_PRIV=""; M_PUB=""; }
-	elif [ "$kind" = mbedtls ]; then
-		_st_mq_keygen_mbedtls || { M_PRIV=""; M_PUB=""; }
+	case "$kind" in
+		openssl) how="openssl" ;;
+		mbedtls) how="gen_key" ;;
+		*) how="" ;;
+	esac
+	if [ -n "$how" ]; then
+		echo "   → генерируем ключ P-256 на роутере"
+		if [ "$kind" = openssl ]; then
+			_st_mq_keygen_openssl "$(command -v openssl 2>/dev/null)" || { M_PRIV=""; M_PUB=""; }
+		else
+			_st_mq_keygen_mbedtls || { M_PRIV=""; M_PUB=""; }
+		fi
 	fi
 	if [ -z "$M_PRIV" ] || [ -z "$M_PUB" ]; then
 		# ничего готового нет (или готовое не смогло) — считаем P-256 сами на busybox awk.
 		# Пакеты не ставим: mbedtls-util/openssl-util больше не нужны.
-		if [ -n "$kind" ]; then
-			echo "   $kind не создал ключ P-256 — считаем сами на awk (пакеты не ставим)"
+		if [ -n "$how" ]; then
+			echo "   → $how не справился — считаем ключ сами"
 		else
-			echo "   ключ P-256 считаем сами на awk (без mbedtls-util и openssl-util)"
+			echo "   → генерируем ключ P-256 на роутере"
 		fi
 		kind="awk"
-		_st_mq_keygen_awk || { echo "   ключ P-256 сделать нечем: awk не посчитал (ошибка выше)"; M_PRIV=""; M_PUB=""; return 1; }
+		_st_mq_keygen_awk || { echo "   !! ключ P-256 создать не удалось"; M_PRIV=""; M_PUB=""; return 1; }
 	fi
 	if [ -z "$M_PRIV" ] || [ -z "$M_PUB" ]; then
-		echo "   $kind не отдал ключ P-256"
+		echo "   !! ключ P-256 создать не удалось ($kind)"
 		M_PRIV=""; M_PUB=""
 		return 1
 	fi
 	# Страховка: это должен быть именно P-256 в нужном виде (SEC1 121 Б, SPKI 91 Б).
-	case "${#M_PRIV}" in 164) ;; *) echo "   неожиданный формат закрытого ключа P-256 ($kind)"; M_PRIV=""; M_PUB=""; return 1 ;; esac
-	case "${#M_PUB}" in 124) ;; *) echo "   неожиданный формат открытого ключа P-256 ($kind)"; M_PRIV=""; M_PUB=""; return 1 ;; esac
+	case "${#M_PRIV}" in 164) ;; *) echo "   !! неожиданный формат закрытого ключа P-256 ($kind)"; M_PRIV=""; M_PUB=""; return 1 ;; esac
+	case "${#M_PUB}" in 124) ;; *) echo "   !! неожиданный формат открытого ключа P-256 ($kind)"; M_PRIV=""; M_PUB=""; return 1 ;; esac
+	echo "   ✓ ключ P-256 создан"
 	return 0
 }
 
@@ -38080,7 +38277,7 @@ _st_masque_from_usque() {
 		} > "$ST_MASQUE_CRED"
 	) || return 1
 	chmod 600 "$ST_MASQUE_CRED" 2>/dev/null
-	echo "   ключи MASQUE взяты из конфига usque: адрес $v4"
+	echo "   ✓ ключи MASQUE взяты из конфига usque: адрес $v4"
 	return 0
 }
 
@@ -38101,7 +38298,9 @@ _st_masque_register() {
 	local reg="$ST_MASQUE_DIR/reg.$$.json" code id tok wg ser tos pk v4 v6 ep epp eph via pair api cfv ok="" tool pre msg base net=""
 	tool="$(command -v openssl 2>/dev/null)"
 	mkdir -p "$ST_MASQUE_DIR"
+	echo "==> Получаем ключи MASQUE у Cloudflare"
 	_st_masque_keygen || return 1
+	echo "   → регистрируемся в Cloudflare"
 	via="$(_st_masque_via 2>/dev/null || true)"
 	wg=""
 	[ -n "$tool" ] && wg="$("$tool" rand -base64 32 2>/dev/null | tr -d '\n\r ')"
@@ -38192,9 +38391,11 @@ _st_masque_register() {
 			if [ -n "${STL_MASQUE_PATH:-}" ]; then printf 'api=%s\n' "$STL_MASQUE_PATH"; fi
 			if [ -n "${STL_MASQUE_CFV:-}" ]; then printf 'cfv=%s\n' "$STL_MASQUE_CFV"; fi
 		} > "$ST_MASQUE_CRED"
-	) || { echo "   не удалось сохранить ключи в $ST_MASQUE_CRED"; return 1; }
+	) || { echo "   !! не удалось сохранить ключи в $ST_MASQUE_CRED"; return 1; }
 	chmod 600 "$ST_MASQUE_CRED" 2>/dev/null
-	echo "   ключи MASQUE получены: адрес $v4, точка входа ${eph:-$STL_MASQUE_SRV}:$epp"
+	# Точку входа печатаем ровно так, как её покажет панель: с учётом настроек MASQUE
+	# (server= / port= / port_ok=), а не только того, что выдал Cloudflare при регистрации.
+	echo "   ✓ ключи MASQUE получены: адрес $v4, точка входа $(_st_masque_srv):$(_st_masque_port)"
 	return 0
 }
 
@@ -54513,6 +54714,22 @@ function badge(ok, textOk, textBad) {
 	]);
 }
 
+// «Удалённый доступ» = Tailscale (tsc: 1 работает, 2 не запущен, 3 нужен вход, 5 выключен)
+// и свой WireGuard на роутере (wgr: 1 поднят, 2 включён без поднятия, 4 выключен)
+function remoteInfo(ts, wg) {
+	ts = +ts || 0; wg = +wg || 0;
+	if (ts === 1 || wg === 1) return { ok: true, text: ts === 1 && wg === 1 ? 'работает — Tailscale и WireGuard' : wg === 1 ? 'работает — WireGuard' : 'работает' };
+	if (ts === 2 || wg === 2) return { ok: false, cls: 'zm-bad', text: 'не работает' };
+	if (ts === 3) return { ok: false, cls: 'zm-warn', text: 'нужно войти в Tailscale' };
+	if (ts === 5 || wg === 4) return { ok: false, cls: 'zm-off', text: 'выключен' };
+	return { ok: false, cls: 'zm-off', text: 'не установлен' };
+}
+function remoteTip(ts, wg) {   // подсказка точки «Удалённого доступа» в меню — для любого состояния, не только «работает»
+	var i = remoteInfo(ts, wg);
+	if (!i.ok) return i.text;
+	return wg === 1 ? (ts === 1 ? i.text : 'работает — WireGuard (свой сервер)') : 'работает — Tailscale';
+}
+
 function logMinPref() {
 	try { return localStorage.getItem('zm.log.min') === '1'; } catch (e) { return false; }
 }
@@ -56886,6 +57103,8 @@ function findEmptyNext(sc) {
 return baseclass.extend({
 	injectCss: injectCss,
 	badge: badge,
+	remoteInfo: remoteInfo,
+	remoteTip: remoteTip,
 	pollJob: pollJob,
 	settle: settle,
 	changed: changed,
@@ -57254,9 +57473,11 @@ return view.extend({
 				: awgSt === 2 ? zm.badge(false, '', 'туннели не отвечают')
 				: awgSt === 5 ? offBadge('установлен, туннелей нет')
 				: zm.badge(false, '', 'не установлен')));
-			var tsSt = +h.tsc || 0;
-			if (tsSt !== 0) items.push(row('Удалённый доступ', tsSt === 1 ? zm.badge(true, 'работает', '') : tsSt === 3 ? warnBadge('нужно войти в Tailscale')
-				: tsSt === 2 ? zm.badge(false, '', 'не работает') : tsSt === 5 ? offBadge('выключен') : zm.badge(false, '', 'не установлен')));
+			var tsSt = +h.tsc || 0, wgSt = +h.wgr || 0, rinfo = zm.remoteInfo(tsSt, wgSt);
+			if (rinfo.text !== 'не установлен') items.push(row('Удалённый доступ', rinfo.ok ? zm.badge(true, rinfo.text, '')
+				: rinfo.cls === 'zm-warn' ? warnBadge(rinfo.text)
+				: rinfo.cls === 'zm-off' ? offBadge(rinfo.text)
+				: zm.badge(false, '', rinfo.text)));
 			var trSt = h && h.dots && typeof h.dots.term === 'number' ? h.dots.term : 0;
 			if (trSt !== 0) items.push(row('Терминал', trSt === 1 ? zm.badge(true, 'работает', '') : trSt === 2 ? zm.badge(false, '', 'не работает') : trSt === 4 ? offBadge('выключен') : zm.badge(false, '', 'не установлен')));
 			var plSt = h && h.dots && typeof h.dots.podkop === 'number' ? h.dots.podkop : 0;
@@ -73089,6 +73310,7 @@ html.zm-theme-dark .zm-dock .zm-refresh-banner { background: #2f2a1c; color: #e3
 .zm-ow-tr { text-align: right; white-space: nowrap; }
 .zm-ow-tr .zm-badge { margin-right: 8px; }
 .zm-ow-tr .cbi-button { margin: 0; }
+.zm-ow-fwact .cbi-button + .cbi-button { margin-left: 6px; }
 .zm-ow-muted { font-size: 12px; opacity: .55; }
 .zm-ow-name { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 4px; min-width: 0; }
 .zm-ow-name-btn { -webkit-appearance: none !important; appearance: none !important; background: transparent !important; border: 0 !important; box-shadow: none !important; padding: 2px 6px 2px 0 !important; margin: 0 !important; width: auto !important; height: auto !important; min-width: 0 !important; min-height: 0 !important; border-radius: 0 !important; font: inherit !important; line-height: 1.35 !important; letter-spacing: inherit !important; text-transform: none !important; text-shadow: none !important; color: inherit !important; cursor: pointer; display: inline-flex !important; align-items: baseline; gap: 6px; text-align: left; white-space: normal !important; max-width: 100%; overflow: visible !important; }
@@ -76898,6 +77120,135 @@ return view.extend({
 		renderDevices();
 		put('devices', devCard);
 		anchor('Адреса устройств', devCard);
+
+		// ---- Проброс портов: секции type=redirect в настройках firewall (как в LuCI: Сеть → Межсетевой экран → Перенаправление портов) ----
+		var fwdCard = E('div', { 'class': 'zm-card' });
+		var FW_PROTOS = [ [ 'tcp', 'TCP' ], [ 'udp', 'UDP' ], [ 'tcp udp', 'TCP и UDP' ] ];
+		function fwNumToIp(n) { n = n >>> 0; return [ (n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255 ].join('.'); }
+		function fwRange(s) {
+			var m = /^(\d{1,5})(?:\s*-\s*(\d{1,5}))?$/.exec(String(s == null ? '' : s).trim());
+			if (!m) return null;
+			var a = +m[1], b = m[2] ? +m[2] : a;
+			return (a >= 1 && b <= 65535 && a <= b) ? [ a, b ] : null;
+		}
+		function fwPortText(s) { var r = fwRange(s); return r ? (r[0] === r[1] ? String(r[0]) : r[0] + '-' + r[1]) : ''; }
+		function fwIpText(s) { var t = String(s == null ? '' : s).trim(), n = ipNum(t); return n < 0 ? t : fwNumToIp(n); }
+		function fwProtoLabel(p) { return p === 'udp' ? 'UDP' : p === 'tcp udp' ? 'TCP и UDP' : p === 'tcp' || !p ? 'TCP' : String(p).toUpperCase(); }
+		function fwRangesHit(a, b) { var x = fwRange(a), y = fwRange(b); return !!x && !!y && x[0] <= y[1] && y[0] <= x[1]; }
+		function fwProtoHit(a, b) { return a === b || a === 'tcp udp' || b === 'tcp udp'; }
+		function fwLanInfo() {
+			var f = st.forwards || {}, ip = String(f.lan_ip || ''), pf = +f.lan_pfx, base = ipNum(ip);
+			if (!(pf >= 8 && pf <= 30)) pf = 24;
+			if (base < 0) return { ip: '', pf: pf, mask: 0, net: 0, cidr: '', hint: '' };
+			var mask = (0xFFFFFFFF << (32 - pf)) >>> 0, net = (base & mask) >>> 0, size = Math.pow(2, 32 - pf), off = Math.min(size - 2, 100);
+			if (off < 1) off = 1;
+			return { ip: ip, pf: pf, mask: mask, net: net, cidr: fwNumToIp(net) + '/' + pf, hint: fwNumToIp((net + off) >>> 0) };
+		}
+		function fwList() { return ((st.forwards || {}).list || []).slice(); }
+		function fwDest(it) { return (it.ip || '—') + ':' + (it.port || it.dport || ''); }
+		function fwCheck(v, self) {
+			var li = fwLanInfo(), sp = fwRange(v.dport), dp = fwRange(v.port), i, o;
+			if (!sp) return 'Порт снаружи указан неверно: нужно число от 1 до 65535 или диапазон, например 50000-60000.';
+			if (ipNum(v.ip) < 0) return 'Адрес устройства указан неверно: нужен IPv4-адрес, например ' + (li.hint || '192.168.1.50') + '.';
+			if (li.mask && ((ipNum(v.ip) & li.mask) >>> 0) !== li.net) return 'Адрес должен быть из домашней сети ' + li.cidr + '.';
+			if (li.ip && v.ip === li.ip) return 'Это адрес самого роутера — укажите адрес устройства в сети.';
+			if (!dp) return 'Порт на устройстве указан неверно: нужно число от 1 до 65535.';
+			if (sp[1] - sp[0] !== dp[1] - dp[0]) return 'Диапазоны должны быть одинаковой длины: ' + fwPortText(v.dport) + ' → ' + fwPortText(v.port) + ' не сойдётся.';
+			var l = fwList();
+			for (i = 0; i < l.length; i++) {
+				o = l[i];
+				if (o.sec === self || o.on === false) continue;
+				if (fwProtoHit(v.proto, o.proto) && fwRangesHit(o.dport, v.dport))
+					return 'Порт ' + fwPortText(v.dport) + ' (' + fwProtoLabel(v.proto) + ') уже проброшен правилом «' + (o.name || 'без названия') + '» → ' + fwDest(o) + '. Укажите другой порт или измените то правило.';
+			}
+			return '';
+		}
+		function fwAsk(v, err) {
+			var li = fwLanInfo(), bl = [];
+			if (err) bl.push({ type: 'note', kind: 'warn', text: err });
+			bl.push(
+				{ type: 'input', id: 'name', title: 'Название', placeholder: 'Например: Веб-камера', value: v.name || '', hint: 'Подпись правила в списке. Можно оставить пустым.' },
+				{ type: 'choice', id: 'proto', title: 'Протокол', value: v.proto || 'tcp', options: FW_PROTOS.map(function(x) { return { id: x[0], label: x[1] }; }) },
+				{ type: 'input', id: 'dport', title: 'Порт снаружи', placeholder: '8080 или 50000-60000', value: v.dport || '', hint: 'Порт на роутере, по которому сервис открывается из интернета. Число от 1 до 65535 или диапазон через дефис.' },
+				{ type: 'input', id: 'ip', title: 'Адрес устройства', placeholder: li.hint || '192.168.1.50', value: v.ip || '', hint: 'Адрес устройства в домашней сети' + (li.cidr ? ' (' + li.cidr + ')' : '') + '. Он должен быть постоянным — закрепите его в «Постоянных адресах устройств» выше.' },
+				{ type: 'input', id: 'port', title: 'Порт на устройстве', placeholder: '80', value: v.port || '', hint: 'Порт, который слушает сервис на устройстве. Пусто — тот же, что снаружи.' },
+				{ type: 'switch', id: 'on', label: 'Правило включено', value: v.on !== false, hint: 'Выключенное правило остаётся в списке, но не действует.' }
+			);
+			return zm.dialog({ title: v.sec ? 'Изменить проброс портов' : 'Новый проброс портов', intro: 'Всё, что приходит из интернета на внешний порт роутера, уйдёт на выбранный адрес и порт в домашней сети.', okText: v.sec ? 'Сохранить' : 'Добавить', wide: true, blocks: bl }).then(function(x) {
+				if (!x) return null;
+				var rawPort = String(x.port == null ? '' : x.port).trim();
+				var nv = {
+					sec: v.sec || '',
+					name: String(x.name || '').replace(/\s+/g, ' ').trim(),
+					proto: x.proto || 'tcp',
+					dport: fwPortText(x.dport) || String(x.dport == null ? '' : x.dport).trim(),
+					ip: fwIpText(x.ip),
+					port: rawPort === '' ? fwPortText(x.dport) : (fwPortText(rawPort) || rawPort),
+					on: !!x.on
+				};
+				var e = fwCheck(nv, nv.sec);
+				return e ? fwAsk(nv, e) : nv;
+			});
+		}
+		function fwSend(arg, start, done) {
+			return call('forwards', arg, start).then(function(r) {
+				if (!r) return null;
+				st.forwards = r.forwards || st.forwards;
+				if (done) zm.toast(done, 'info');
+				renderFwd();
+				return r;
+			});
+		}
+		function fwRow(it, i) {
+			var on = it.on !== false, title = it.name || ('Проброс ' + (i + 1));
+			return E('tr', {}, [
+				E('td', { 'class': 'zm-ow-name-td' }, [ E('div', { 'class': 'zm-ow-name' }, [ E('b', {}, title), on ? badge(true, 'включён', '') : badge(false, '', 'выключен') ]) ]),
+				E('td', {}, [ E('span', { 'class': 'zm-ow-muted' }, fwProtoLabel(it.proto) + ' · '), (fwPortText(it.dport) || it.dport || '?') + ' → ' + fwDest(it) ]),
+				E('td', { 'class': 'zm-ow-tr zm-ow-fwact' }, [
+					E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
+						fwSend({ op: 'tog', sec: it.sec }, on ? 'Выключаем правило' : 'Включаем правило', title + (on ? ': выключено' : ': включено'));
+					} }, on ? 'Выключить' : 'Включить'),
+					E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
+						fwAsk({ sec: it.sec, name: it.name || '', proto: it.proto, dport: it.dport, ip: it.ip, port: it.port, on: on }).then(function(nv) {
+							if (nv) fwSave(nv);
+						});
+					} }, 'Изменить'),
+					E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
+						zm.ask('Удалить ' + (it.name ? '«' + it.name + '»' : 'проброс порта ' + (fwPortText(it.dport) || it.dport)) + '?\n\nПорт ' + (fwPortText(it.dport) || it.dport) + ' (' + fwProtoLabel(it.proto) + ') перестанет открываться из интернета. На устройстве ничего не меняется.').then(function(yes) {
+							if (yes) fwSend({ op: 'del', sec: it.sec }, 'Удаляем правило', 'Проброс удалён');
+						});
+					} }, 'Удалить')
+				])
+			]);
+		}
+		function fwSave(nv) {
+			var isNew = !nv.sec;
+			return fwSend({ op: 'save', sec: nv.sec, name: nv.name, proto: nv.proto, dport: nv.dport, ip: nv.ip, port: nv.port, on: nv.on },
+				isNew ? 'Добавляем проброс' : 'Сохраняем правило',
+				(isNew ? 'Проброс добавлен' : 'Правило сохранено') + (nv.on ? '' : ' — но выключено'));
+		}
+		function renderFwd() {
+			var f = st.forwards || {}, list = (f.list || []).slice(), on = list.filter(function(x) { return x.on !== false; }).length, li = fwLanInfo();
+			fwdCard.innerHTML = '';
+			fwdCard.appendChild(E('h3', {}, [ 'Проброс портов ', !list.length ? E([]) : on ? badge(true, 'включено: ' + on, '') : badge(false, '', 'все выключены') ]));
+			fwdCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Открывает доступ из интернета к устройству в вашей сети: всё, что приходит на внешний порт роутера, уходит на адрес и порт внутри сети. Это те же правила, что в LuCI: Сеть → Межсетевой экран → Перенаправление портов.'));
+			fwdCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Внешний адрес роутера: ' + (f.wan || 'не определён') + (li.cidr ? ' · домашняя сеть: ' + li.cidr : '')));
+			if (f.wan && f.grey) fwdCard.appendChild(E('p', { 'class': 'zm-hint zm-ab-warn' }, 'У роутера серый адрес — снаружи он не виден, и проброс портов работать не будет. Нужен белый IP от провайдера.'));
+			if (!list.length) {
+				fwdCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Пробросов пока нет. Нажмите «Добавить проброс», чтобы открыть порт устройства в интернет.'));
+			} else {
+				fwdCard.appendChild(E('div', { 'class': 'zm-ow-tbox' }, [ E('table', { 'class': 'zm-ow-table' }, [
+					E('thead', {}, [ E('tr', {}, [ E('th', {}, 'Правило'), E('th', {}, 'Куда идёт'), E('th', { 'class': 'zm-ow-tr' }, 'Управление') ]) ]),
+					E('tbody', {}, list.map(fwRow))
+				]) ]));
+			}
+			fwdCard.appendChild(E('div', { 'class': 'zm-actions' }, [ E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
+				fwAsk({ sec: '', proto: 'tcp', on: true }).then(function(nv) { if (nv) fwSave(nv); });
+			} }, 'Добавить проброс') ]));
+		}
+		renderFwd();
+		put('forwards', fwdCard);
+		anchor('Проброс портов', fwdCard);
 
 		var pcCard = E('div', { 'class': 'zm-card' }), pcEd = null;
 		var PC_DAYS = [ [ '1', 'Пн' ], [ '2', 'Вт' ], [ '3', 'Ср' ], [ '4', 'Чт' ], [ '5', 'Пт' ], [ '6', 'Сб' ], [ '7', 'Вс' ] ];
@@ -90165,7 +90516,8 @@ function applyHealth(h) {
 		if (k === 'awg' && h.awg_total) title = 'туннелей работает: ' + (h.awg_up || 0) + ' из ' + h.awg_total;
 		else if (k === 'awg' && h.awg === 1) title = 'установлен, туннелей нет';
 		else if (k === 'awg' && h.awg === 3) title = 'установлен не полностью — откройте вкладку и нажмите «Доустановить»';
-		if (h.dots && h.dots[k] === 4) title = null;
+		else if (k === 'ts') title = zm.remoteTip(h.tsc, h.wgr);
+		if (h.dots && h.dots[k] === 4 && k !== 'ts') title = null;   // у «Удалённого доступа» свой текст и для серой точки
 		setDot(navDots[k], h.dots && typeof h.dots[k] === 'number' ? h.dots[k] : h[k], title);
 	});
 	navFoldPaint();
