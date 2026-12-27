@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.234
+# Version: 5.150
 ZM_VERSION_EOF
 set -e
 
@@ -9662,7 +9662,7 @@ steer_action() {
 		masque_recreate) _st_mq_cron_set "$mode" ;;
 		masque_cron) _st_mq_cron_tick ;;
 		lan_list) steer_lan_list ;;
-		masque_status|masque_register|masque_remove|masque_set|masque_autoport) stl_masque_action "$action" "$mode" ;;
+		masque_status|masque_register|masque_remove|masque_set|masque_autoport|masque_import|masque_creds|masque_config) stl_masque_action "$action" "$mode" ;;
 		spec_history) _stl_hist_json ;;
 		spec_restore) _stl_hist_restore "$mode" ;;
 		fw_check)
@@ -12688,16 +12688,31 @@ system_toggle_quic() {
 	_sys_quic_flip
 }
 
+_sys_quic_del() {   # снести правила блокировки QUIC — и именованные, и старые анонимные
+	local rule idx
+	for rule in Block_UDP_80 Block_UDP_443; do
+		while true; do
+			idx=$(uci show firewall | grep "name='$rule'" | cut -d. -f2 | cut -d= -f1 | head -n1)
+			[ -z "$idx" ] && break
+			uci -q delete "firewall.$idx" >/dev/null 2>&1 || break
+		done
+	done
+	uci -q delete firewall.zm_quic_udp80 >/dev/null 2>&1
+	uci -q delete firewall.zm_quic_udp443 >/dev/null 2>&1
+}
+_sys_quic_rule() {   # $1 — секция, $2 — порт, $3 — имя правила, $4 — src, $5 — dest
+	uci -q delete "firewall.$1" >/dev/null 2>&1
+	uci set "firewall.$1=rule" >/dev/null 2>&1
+	uci set "firewall.$1.name=$3" >/dev/null 2>&1
+	uci add_list "firewall.$1.proto=udp" >/dev/null 2>&1
+	uci set "firewall.$1.src=$4" >/dev/null 2>&1
+	uci set "firewall.$1.dest=$5" >/dev/null 2>&1
+	uci set "firewall.$1.dest_port=$2" >/dev/null 2>&1
+	uci set "firewall.$1.target=REJECT" >/dev/null 2>&1
+}
 _sys_quic_flip() {
 	if [ "$(_quic_blocked)" = "true" ]; then
-		local rule idx
-		for rule in Block_UDP_80 Block_UDP_443; do
-			while true; do
-				idx=$(uci show firewall | grep "name='$rule'" | cut -d. -f2 | cut -d= -f1 | head -n1)
-				[ -z "$idx" ] && break
-				uci -q delete "firewall.$idx" >/dev/null 2>&1 || break
-			done
-		done
+		_sys_quic_del
 		_fw_commit >/dev/null 2>&1
 		/etc/init.d/firewall restart >/dev/null 2>&1
 		printf '{"ok":true,"quic_blocked":false}\n'
@@ -12705,20 +12720,11 @@ _sys_quic_flip() {
 	fi
 	local lz wz
 	lz="$(_zm_lan_zone)"; wz="$(_zm_wan_zone)"
-	uci add firewall rule >/dev/null 2>&1
-	uci set firewall.@rule[-1].name='Block_UDP_80' >/dev/null 2>&1
-	uci add_list firewall.@rule[-1].proto='udp' >/dev/null 2>&1
-	uci set "firewall.@rule[-1].src=$lz" >/dev/null 2>&1
-	uci set "firewall.@rule[-1].dest=$wz" >/dev/null 2>&1
-	uci set firewall.@rule[-1].dest_port='80' >/dev/null 2>&1
-	uci set firewall.@rule[-1].target='REJECT' >/dev/null 2>&1
-	uci add firewall rule >/dev/null 2>&1
-	uci set firewall.@rule[-1].name='Block_UDP_443' >/dev/null 2>&1
-	uci add_list firewall.@rule[-1].proto='udp' >/dev/null 2>&1
-	uci set "firewall.@rule[-1].src=$lz" >/dev/null 2>&1
-	uci set "firewall.@rule[-1].dest=$wz" >/dev/null 2>&1
-	uci set firewall.@rule[-1].dest_port='443' >/dev/null 2>&1
-	uci set firewall.@rule[-1].target='REJECT' >/dev/null 2>&1
+	# 5.235: секции с префиксом zm — _fw_commit считает такие своими и коммитит;
+	# анонимные (uci add → cfgXXXXXX) он принимал за чужие и не сохранял в /etc/config/firewall.
+	_sys_quic_del
+	_sys_quic_rule zm_quic_udp80 80 Block_UDP_80 "$lz" "$wz"
+	_sys_quic_rule zm_quic_udp443 443 Block_UDP_443 "$lz" "$wz"
 	_fw_commit >/dev/null 2>&1
 	/etc/init.d/firewall restart >/dev/null 2>&1
 	printf '{"ok":true,"quic_blocked":true}\n'
@@ -38370,6 +38376,183 @@ _st_masque_from_usque() {
 	return 0
 }
 
+# ---- Импорт готового конфига MASQUE (v2rayNG/Happ, usque, плоский JSON) -------------------------
+# Из чужого конфига берём только то, что нужно туннелю: ключи P-256, адрес в туннеле, точку входа,
+# порт и SNI. Маршруты, DNS, локальный прокси и ALPN не переносим — у панели своя логика.
+_st_masque_privok() {
+	case "$1" in ''|*[!A-Za-z0-9+/=]*) return 1 ;; esac
+	[ "${#1}" -ge 40 ] && [ "${#1}" -le 200 ]
+}
+_st_masque_imp_first() {   # $1 — файл; $2.. — выражения jsonfilter; печатает первое непустое
+	local f="$1" e v
+	shift
+	for e in "$@"; do
+		v="$(jsonfilter -i "$f" -e "$e" 2>/dev/null | head -n 1)"
+		[ -n "$v" ] && { printf '%s' "$v"; return 0; }
+	done
+	return 1
+}
+_st_masque_imp_json() {    # $1 — текст, $2 — файл: вырезает от первой «{» до последней «}»
+	awk '{ t = t $0 "\n" }
+		END {
+			i = index(t, "{"); j = 0
+			for (k = length(t); k > 0; k--) if (substr(t, k, 1) == "}") { j = k; break }
+			if (!i || !j || j <= i) exit 1
+			printf "%s\n", substr(t, i, j - i + 1)
+		}' "$1" > "$2" 2>/dev/null
+}
+_st_masque_import_parse() {   # $1 — файл с конфигом; результат в M_*; при ошибке код 1 и текст в M_ERR
+	local f="$1" g="$1.j" hp
+	M_PRIV=""; M_PUB=""; M_V4=""; M_V6=""; M_SRV=""; M_PORT=""; M_SNI=""; M_ID=""; M_ERR=""
+	[ -s "$f" ] || { M_ERR="пустой конфиг — вставьте его целиком"; return 1; }
+	_st_masque_imp_json "$f" "$g" || { rm -f "$g"; M_ERR="в тексте нет JSON-конфига — вставьте его целиком, как скопировали"; return 1; }
+	jsonfilter -i "$g" -e '@' >/dev/null 2>&1 || { rm -f "$g"; M_ERR="конфиг не разобрался как JSON — возможно, скопирован не полностью"; return 1; }
+	M_PRIV="$(_st_masque_imp_first "$g" \
+		'@.outbounds[@.protocol="masque"].streamSettings.masqueSettings.warp.privateKey' \
+		'@.outbounds[@.protocol="masque"].streamSettings.masqueSettings.privateKey' \
+		'@.warp.privateKey' '@.privateKey' '@.private_key')"
+	M_PUB="$(_st_masque_imp_first "$g" \
+		'@.outbounds[@.protocol="masque"].streamSettings.masqueSettings.warp.publicKey' \
+		'@.outbounds[@.protocol="masque"].streamSettings.masqueSettings.publicKey' \
+		'@.warp.publicKey' '@.publicKey' '@.public_key' '@.endpoint_pub_key')"
+	M_V4="$(_st_masque_imp_first "$g" \
+		'@.outbounds[@.protocol="masque"].streamSettings.masqueSettings.warp.address[0]' \
+		'@.warp.address[0]' '@.ipv4' '@.address' '@.addresses[0]')"
+	M_V6="$(_st_masque_imp_first "$g" \
+		'@.outbounds[@.protocol="masque"].streamSettings.masqueSettings.warp.address[1]' \
+		'@.warp.address[1]' '@.ipv6' '@.address6')"
+	M_SRV="$(_st_masque_imp_first "$g" \
+		'@.outbounds[@.protocol="masque"].settings.address' \
+		'@.server' '@.endpoint' '@.endpoint_v4' '@.host')"
+	M_PORT="$(_st_masque_imp_first "$g" \
+		'@.outbounds[@.protocol="masque"].settings.port' \
+		'@.port' '@.endpoint_port')"
+	M_SNI="$(_st_masque_imp_first "$g" \
+		'@.outbounds[@.protocol="masque"].streamSettings.tlsSettings.serverName' \
+		'@.tlsSettings.serverName' '@.sni' '@.serverName')"
+	M_ID="$(_st_masque_imp_first "$g" '@.id' '@.device_id' '@.deviceId')"
+	rm -f "$g"
+	M_V4="${M_V4%%/*}"; M_V6="${M_V6%%/*}"
+	case "$M_SRV" in
+		*:*:*|'') ;;
+		*:*) hp="${M_SRV##*:}"; [ -n "$M_PORT" ] || M_PORT="$hp"; M_SRV="${M_SRV%%:*}" ;;
+	esac
+	case "$M_PORT" in ''|*[!0-9]*) M_PORT="" ;; esac
+	_st_masque_port_ok "${M_PORT:-0}" || M_PORT=""
+	[ -n "$M_PRIV" ] && [ -n "$M_PUB" ] || { M_ERR="в конфиге нет ключей MASQUE — нужны закрытый и открытый"; return 1; }
+	_st_masque_privok "$M_PRIV" || { M_ERR="закрытый ключ из конфига не похож на ключ P-256"; return 1; }
+	_st_masque_b64ok "$M_PUB" || { M_ERR="открытый ключ из конфига не похож на ключ P-256"; return 1; }
+	_st_masque_v4ok "$M_V4" || { M_ERR="адрес в туннеле из конфига не похож на адрес — нужен вид 172.16.0.2"; return 1; }
+	[ -z "$M_V6" ] || printf '%s' "$M_V6" | grep -qE '^[0-9A-Fa-f:]+$' || M_V6=""
+	[ -z "$M_SRV" ] || _st_masque_host_ok "$M_SRV" || { M_ERR="точка входа из конфига не похожа на адрес или имя"; return 1; }
+	[ -z "$M_SNI" ] || _st_masque_host_ok "$M_SNI" || M_SNI=""
+	return 0
+}
+_st_masque_cred_write() {   # $1=private_key $2=public_key $3=address $4=address6 $5=server $6=port $7=device_id
+	local d="$ST_MASQUE_DIR" f
+	mkdir -p "$d" 2>/dev/null || return 1
+	f="$ST_MASQUE_CRED.$$"
+	( umask 077
+		{
+			printf 'private_key=%s\n' "$1"
+			printf 'public_key=%s\n' "$2"
+			printf 'address=%s\n' "$3"
+			printf 'address6=%s\n' "$4"
+			printf 'server=%s\n' "$5"
+			printf 'port=%s\n' "$6"
+			printf 'device_id=%s\n' "$7"
+		} > "$f" ) || { rm -f "$f"; return 1; }
+	mv -f "$f" "$ST_MASQUE_CRED" || { rm -f "$f"; return 1; }
+	chmod 600 "$ST_MASQUE_CRED" 2>/dev/null
+	return 0
+}
+_st_masque_creds_save() {   # $1=priv $2=pub $3=addr4 $4=addr6 $5=server $6=port(auto|N) $7=sni $8=device_id
+	local priv="$1" pub="$2" v4="$3" v6="$4" srv="$5" port="$6" sni="$7" id="$8" probe
+	probe="$(_st_masque_probe)"
+	# пустая точка входа — не затираем прежнюю (в чужом конфиге её может не быть)
+	[ -n "$srv" ] || srv="$(_st_masque_srv)"
+	[ -n "$port" ] || port="auto"
+	_st_masque_cred_write "$priv" "$pub" "$v4" "$v6" "$srv" "$port" "$id" || return 1
+	_st_masque_set_write "$port" "$srv" "$sni" "$probe" "" || return 1
+	return 0
+}
+_st_masque_after_creds() {   # после сохранения ключей: включить MASQUE и применить
+	: > "$ST_MASQUE_ON"
+	_st_installed || { _rb_say "Ключи MASQUE сохранены — включите Steer и выберите MASQUE"; return 0; }
+	[ -f "$ST_OFF" ] && { _rb_say "Ключи MASQUE сохранены — Steer выключен, MASQUE включится вместе с ним"; return 0; }
+	[ -z "$(_st_blocker)" ] || { _rb_say "Ключи MASQUE сохранены — применим, когда ядро steer освободится"; return 0; }
+	_st_work || { _rb_say "Ключи MASQUE сохранены — выберите сервисы, чтобы пустить их через MASQUE"; return 0; }
+	_st_apply || return 1
+	[ "$(_st_masque_probe)" = 1 ] || return 0
+	_st_masque_in_spec || return 0
+	_st_masque_wait_up 14 && return 0
+	_rb_say "MASQUE не поднялся на порту $(_st_masque_port) — подбираем рабочий порт"
+	_st_masque_autoport_run
+}
+_st_masque_config_json() {   # что панель показывает в «Показать и изменить конфиг»
+	local on=false have=false auto=false
+	_st_masque_have && have=true
+	_st_masque_on && on=true
+	[ "$(_st_masque_autoport)" = 1 ] && auto=true
+	printf '{"on":%s,"have":%s,"private_key":"%s","public_key":"%s","address":"%s","address6":"%s","server":"%s","port":"%s","auto":%s,"sni":"%s","device_id":"%s"}' \
+		"$on" "$have" \
+		"$(esc "$(_st_masque_val private_key)")" \
+		"$(esc "$(_st_masque_val public_key)")" \
+		"$(esc "$(_st_masque_val address)")" \
+		"$(esc "$(_st_masque_val address6)")" \
+		"$(esc "$(_st_masque_srv)")" \
+		"$(_st_masque_port)" \
+		"$auto" \
+		"$(esc "$(_st_masque_sni)")" \
+		"$(esc "$(_st_masque_val device_id)")"
+}
+
+do_steer_masque_import() {   # $1 — файл с вставленным конфигом, $2 — keep
+	local src="$1" keep="$2" sni
+	_st_phase rules
+	mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
+	[ -s "$src" ] || { echo "ОШИБКА: конфиг не передан"; return 1; }
+	_st_masque_import_parse "$src" || { echo "ОШИБКА: $M_ERR"; rm -f "$src" "$src.j"; return 1; }
+	rm -f "$src" "$src.j"
+	sni="$M_SNI"; [ -n "$sni" ] || sni="$(_st_masque_setv sni)"
+	_st_masque_creds_save "$M_PRIV" "$M_PUB" "$M_V4" "$M_V6" "$M_SRV" "$M_PORT" "$sni" "$M_ID" || { echo "ОШИБКА: не удалось сохранить ключи MASQUE"; return 1; }
+	_rb_say "Ключи MASQUE взяты из конфига: адрес $M_V4, точка входа $(_st_masque_srv):$(_st_masque_port)$([ -n "$M_SNI" ] && echo ", SNI $M_SNI")"
+	[ "$keep" = keep ] || { echo masque > "$ST_EXIT"; _st_vpn_zone off; }
+	_st_masque_after_creds
+}
+
+do_steer_masque_creds() {    # $1 — private_key=…|public_key=…|address=…|address6=…|server=…|port=…|sni=…
+	local arg="$1" priv="" pub="" v4="" v6="" srv="" port="" sni="" id="" kv
+	_st_phase rules
+	mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
+	for kv in $(printf '%s' "$arg" | tr '|' ' '); do
+		case "$kv" in
+			private_key=*) priv="${kv#private_key=}" ;;
+			public_key=*) pub="${kv#public_key=}" ;;
+			address=*) v4="${kv#address=}" ;;
+			address6=*) v6="${kv#address6=}" ;;
+			server=*) srv="${kv#server=}" ;;
+			port=*) port="${kv#port=}" ;;
+			sni=*) sni="${kv#sni=}" ;;
+			device_id=*) id="${kv#device_id=}" ;;
+		esac
+	done
+	[ -n "$priv" ] || priv="$(_st_masque_val private_key)"
+	[ -n "$pub" ] || pub="$(_st_masque_val public_key)"
+	[ -n "$v4" ] || v4="$(_st_masque_val address)"
+	[ -n "$v6" ] || v6="$(_st_masque_val address6)"
+	[ -n "$id" ] || id="$(_st_masque_val device_id)"
+	_st_masque_privok "$priv" || { echo "ОШИБКА: закрытый ключ не похож на ключ P-256"; return 1; }
+	_st_masque_b64ok "$pub" || { echo "ОШИБКА: открытый ключ не похож на ключ P-256"; return 1; }
+	_st_masque_v4ok "$v4" || { echo "ОШИБКА: адрес в туннеле нужен вида 172.16.0.2"; return 1; }
+	[ -z "$srv" ] || _st_masque_host_ok "$srv" || { echo "ОШИБКА: точка входа «$srv» не похожа на адрес или имя"; return 1; }
+	[ -z "$sni" ] || _st_masque_host_ok "$sni" || { echo "ОШИБКА: SNI «$sni» не похож на имя"; return 1; }
+	case "$port" in ''|auto) ;; *) _st_masque_port_ok "$port" || { echo "ОШИБКА: порт «$port» — нужно число от 1 до 65535"; return 1; } ;; esac
+	_st_masque_creds_save "$priv" "$pub" "$v4" "$v6" "$srv" "$port" "$sni" "$id" || { echo "ОШИБКА: не удалось сохранить ключи MASQUE"; return 1; }
+	_rb_say "Ключи MASQUE сохранены: адрес $v4, точка входа $(_st_masque_srv):$(_st_masque_port)"
+	_st_masque_after_creds
+}
+
 _st_masque_usque_try() {
 	local ub cfg="$ST_MASQUE_DIR/usque.json"
 	# 1) положили готовый config.json от usque
@@ -38694,6 +38877,17 @@ stl_masque_action() {
 			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
 			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
 			job_start steer do_steer_masque_autoport ;;
+		masque_config) _st_masque_config_json ;;
+		masque_import)
+			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
+			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+			mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
+			printf '%s' "$2" > "$ST_MASQUE_DIR/import.json" || { echo '{"error":"не удалось сохранить вставленный конфиг"}'; return 1; }
+			job_start steer do_steer_masque_import "$ST_MASQUE_DIR/import.json" ;;
+		masque_creds)
+			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
+			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+			job_start steer do_steer_masque_creds "$2" ;;
 		*) echo '{"error":"неизвестное действие"}'; return 1 ;;
 	esac
 }
@@ -60990,7 +61184,7 @@ return view.extend({
 			keepCard.appendChild(E('div', { 'class': 'zm-sx-grid' }, items));
 		}
 		var secCard = E('div', { 'class': 'zm-card zm-kv' }), connCard = E('div', { 'class': 'zm-card zm-kv' });
-		var mqCard = E('div', { 'class': 'zm-card' }), mqDraft = null;
+		var mqCard = E('div', { 'class': 'zm-card' }), mqDraft = null, mqPaste = '', mqPasteOpen = false;
 		var secCur = 'main', secGen = 0, connPick = null, ifChoose = false, ifSel = null, nameDraft = null, wayOpen = false, warpExitAfter = false;
 		try { secCur = localStorage.getItem('zm.steer.sec') || 'main'; } catch (e) {}
 
@@ -61088,6 +61282,8 @@ return view.extend({
 			else if (lastAction === 'engine_ver') msg = 'Версия ядра steer сменена';
 			else if (lastAction === 'masque_set') msg = 'Настройки MASQUE сохранены и применены';
 			else if (lastAction === 'masque_autoport') msg = 'Порт MASQUE подобран';
+			else if (lastAction === 'masque_import') msg = 'Ключи MASQUE взяты из конфига';
+			else if (lastAction === 'masque_creds') msg = 'Конфиг MASQUE сохранён';
 			else if (lastAction === 'lists_bg') msg = 'Готово, свежие списки работают';
 			else if (lastAction === 'sec_kind') msg = 'Подключение секции «' + secName(secCur) + '» применено';
 			else if (lastAction === 'sec_del') msg = 'Секция удалена';
@@ -64516,6 +64712,42 @@ return view.extend({
 
 		function mqHostOk(v) { return v.length <= 253 && /^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(v) && v.indexOf('..') < 0; }
 
+		function mqConfigDlg() {   // «Показать и изменить конфиг»: ключи и основные параметры
+			if (busy) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return; }
+			zm.steerAction('masque_config', '').then(function(c) {
+				if (!c || c.error) { zm.toast((c && c.error) || 'Роутер не ответил', 'error'); return null; }
+				return zm.dialog({
+					wide: true,
+					title: 'Конфиг MASQUE',
+					intro: 'Панель использует только эти поля. Всё остальное из чужого конфига — маршруты, DNS, локальный прокси — не переносится.',
+					blocks: [
+						{ type: 'input', id: 'server', title: 'Точка входа', value: c.server || '', placeholder: '162.159.198.1', hint: 'Адрес или имя сервера Cloudflare, к которому подключается туннель.' },
+						{ type: 'input', id: 'port', title: 'Порт входа', value: c.port || '443', placeholder: '443', hint: 'Число от 1 до 65535. Если провайдер режет UDP — подберите порт кнопкой «Подобрать порт» в карточке.' },
+						{ type: 'input', id: 'sni', title: 'SNI рукопожатия', value: c.sni || '', placeholder: 'google.com', hint: 'Имя, которое видно провайдеру при подключении.' },
+						{ type: 'input', id: 'address', title: 'Адрес в туннеле', value: c.address || '', placeholder: '172.16.0.2', hint: 'Адрес роутера внутри туннеля — его выдаёт Cloudflare вместе с ключами.' },
+						{ type: 'input', id: 'address6', title: 'Адрес в туннеле (IPv6)', value: c.address6 || '', placeholder: 'не используется', hint: 'Можно оставить пустым.' },
+						{ type: 'input', id: 'private_key', title: 'Закрытый ключ', value: c.private_key || '', hint: 'Хранится только на роутере — не пересылайте его никому.' },
+						{ type: 'input', id: 'public_key', title: 'Открытый ключ', value: c.public_key || '', hint: 'Ключ сервера Cloudflare из вашей регистрации.' },
+						{ type: 'note', text: 'После сохранения туннель перезапустится на пару секунд.' }
+					],
+					okText: 'Сохранить'
+				});
+			}).then(function(v) {
+				if (!v || typeof v !== 'object') return;
+				var p = String(v.port || '').trim(), srv = String(v.server || '').trim(), sni = String(v.sni || '').trim();
+				var a4 = String(v.address || '').trim(), a6 = String(v.address6 || '').trim();
+				if (!/^[0-9]+$/.test(p) || +p < 1 || +p > 65535) { zm.toast('Порт — число от 1 до 65535', 'error'); return; }
+				if (srv && !mqHostOk(srv)) { zm.toast('Точка входа не похожа на адрес или имя', 'error'); return; }
+				if (sni && !mqHostOk(sni)) { zm.toast('SNI не похож на имя', 'error'); return; }
+				if (!/^([0-9]{1,3}\.){3}[0-9]{1,3}$/.test(a4)) { zm.toast('Адрес в туннеле нужен вида 172.16.0.2', 'error'); return; }
+				if (a6 && !/^[0-9A-Fa-f:]+$/.test(a6)) { zm.toast('Адрес IPv6 указан неверно', 'error'); return; }
+				mqDraft = null;
+				act('masque_creds', 'private_key=' + String(v.private_key || '').trim() + '|public_key=' + String(v.public_key || '').trim() +
+					'|address=' + a4 + '|address6=' + a6 + '|server=' + srv + '|port=' + p + '|sni=' + sni,
+					'Сохраняем конфиг MASQUE');
+			}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
+		}
+
 		function renderMq() {
 			mqCard.innerHTML = '';
 			var mq = data.masque || {};
@@ -64539,6 +64771,27 @@ return view.extend({
 				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'SNI рукопожатия'), E('span', { 'class': 'zm-mq-v' }, mq.sni || 'google.com') ])
 			]));
 			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Провайдеры часто режут UDP/443 — тогда выберите «подбирать»: панель переберёт порты Cloudflare и запомнит рабочий. Настройки применяются, когда MASQUE включён.'));
+			mqCard.appendChild(E('div', { 'class': 'zm-actions', 'style': 'margin:10px 0 0' }, [
+				E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { if (busy) return; mqPasteOpen = !mqPasteOpen; renderMq(); } }, mqPasteOpen ? 'Скрыть поле' : 'Вставить конфиг'),
+				E('button', { 'class': 'cbi-button', 'disabled': (busy || !mq.have) ? '' : null, 'click': function() { if (busy) return; mqConfigDlg(); } }, 'Показать и изменить конфиг')
+			]));
+			if (mqPasteOpen) {
+				var mqTa = E('textarea', { 'class': 'zm-config-editor zm-secret-in', 'spellcheck': 'false', 'autocapitalize': 'off', 'rows': '8',
+					'style': 'min-height:170px', 'placeholder': 'Вставьте конфиг целиком — JSON из v2rayNG, Happ, PattNG или usque', 'aria-label': 'Конфиг MASQUE для импорта' });
+				mqTa.value = mqPaste;
+				mqTa.addEventListener('input', function() { mqPaste = mqTa.value; });
+				mqCard.appendChild(mqTa);
+				mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Панель возьмёт из конфига ключи, адрес в туннеле, точку входа, порт и SNI. Маршруты, DNS и локальный прокси не переносятся — панель сама решает, что пускать через туннель.'));
+				mqCard.appendChild(E('div', { 'class': 'zm-actions' }, [
+					E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
+						if (busy) return;
+						var t = String(mqPaste || '').trim();
+						if (!t) { zm.toast('Вставьте конфиг в поле выше', 'warning'); return; }
+						mqPaste = ''; mqPasteOpen = false; mqDraft = null;
+						act('masque_import', t, 'Разбираем конфиг и подставляем ключи MASQUE');
+					} }, 'Импортировать')
+				]));
+			}
 
 
 			function current() {
