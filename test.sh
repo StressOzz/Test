@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.233
+# Version: 5.234
 ZM_VERSION_EOF
 set -e
 
@@ -72024,7 +72024,7 @@ html.zm-theme-dark body:not(.zmw-body) .zm-meter-bar { background: rgba(255,255,
 .zm-sp-pay-t .zm-sp-go { margin-top: 6px; font-size: 15.5px; font-weight: 700; opacity: 1; }
 
 /* Криптокошельки в карточке «Поддержать проект» */
-.zm-sp-don { display: flex; gap: 16px; align-items: flex-start; }
+.zm-sp-don { display: flex; gap: 12px; align-items: stretch; }
 .zm-sp-don .zm-sp-pays { flex: 1 1 0; min-width: 0; gap: 12px; }
 .zm-sp-don .zm-sp-pay { flex: 1 1 0; min-width: 0; padding: 12px 14px 12px 12px; gap: 12px; border-radius: 18px; }
 .zm-sp-don .zm-sp-qr { padding: 6px; border-radius: 12px; }
@@ -72032,8 +72032,8 @@ html.zm-theme-dark body:not(.zmw-body) .zm-meter-bar { background: rgba(255,255,
 .zm-sp-don .zm-sp-pay-t b { font-size: 17px; }
 .zm-sp-don .zm-sp-pay-t span { font-size: 12.5px; }
 .zm-sp-don .zm-sp-pay-t .zm-sp-go { font-size: 14px; }
-.zm-sp-crypt { flex: 0 0 380px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.zm-sp-coin { display: flex; flex-direction: column; gap: 1px; padding: 7px 10px; border-radius: 10px; cursor: pointer; text-align: left; border: 0; background: transparent; color: inherit; font: inherit; }
+.zm-sp-crypt { flex: 0 0 380px; min-width: 0; display: grid; grid-template-rows: repeat(3, minmax(0, 1fr)); align-content: stretch; }
+.zm-sp-coin { display: flex; flex-direction: column; justify-content: center; gap: 1px; padding: 2px 10px; border-radius: 10px; cursor: pointer; text-align: left; border: 0; background: transparent; color: inherit; font: inherit; min-height: 0; }
 .zm-sp-coin:hover { background: rgba(127,127,127,.12); }
 .zm-sp-coin:active { background: rgba(127,127,127,.2); }
 .zm-sp-coin-n { font-size: 13px; font-weight: 600; }
