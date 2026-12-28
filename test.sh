@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.151
+# Version: 5.161
 ZM_VERSION_EOF
 set -e
 
@@ -161,6 +161,16 @@ _zm_zskip_fp() (
 	for n in /sys/class/net/*; do { read -r t < "$n/type"; } 2>/dev/null && [ "$t" = 65534 ] && echo "if ${n##*/}"; done
 	for n in $ZSKIP_SVC; do [ -d "/sys/fs/cgroup/services/$n" ] && set -- $(ls -id "/sys/fs/cgroup/services/$n" 2>/dev/null) && echo "svc $n $1"; done
 )
+AB_IP_NFT="zm_adblock_ip"
+# Для проверки таблицы и её handle не нужны десятки тысяч адресов bad4.
+_ab_ip_table() {
+	local rc
+	nft -t "$@" list table inet "$AB_IP_NFT" 2>/dev/null && return 0
+	rc=$?
+	# Если -t поддерживается, сохраняем ошибку чтения (например, таблицы нет).
+	if [ "$rc" -ge 126 ] || nft -t --version >/dev/null 2>&1; then return "$rc"; fi
+	nft "$@" list table inet "$AB_IP_NFT" 2>/dev/null
+}
 if [ "$1" = zm_watch ]; then
 	[ -z "$ZM_WATCH_FORCE" ] && [ -f /opt/zapret-manager-luci/state/watch.off ] && exit 0
 	mkdir -p /tmp/zapret-manager-luci 2>/dev/null; : > /tmp/zapret-manager-luci/watch.last 2>/dev/null
@@ -219,7 +229,7 @@ if [ "$1" = zm_watch ]; then
 				for v in /var/etc/dnsmasq.conf.*; do [ "$v" -nt /var/etc/zm-adblock-free.conf ] && return 1; done
 			fi
 			if grep -q '^tch=.*\(et_spamhaus_block\|hagezi_tif_ip_block\|botnet_attackers_ip_block\)' "$s/adblock/settings" 2>/dev/null; then
-				nft list table inet zm_adblock_ip >/dev/null 2>&1 || return 1
+				_ab_ip_table >/dev/null || return 1
 			fi
 		elif [ -e /var/run/zm-adblock-free.pid ]; then return 1
 		fi
@@ -283,6 +293,15 @@ _zm_fw_reload() {
 		  /etc/init.d/firewall reload ) 8>"$lk" 2>/dev/null
 	else
 		/etc/init.d/firewall reload >/dev/null 2>&1
+	fi
+}
+_zm_fw_restart() {
+	local lk; lk="$(_zm_lock_dir)/zm-fw.lock"
+	if : >> "$lk" 2>/dev/null; then
+		( command -v flock >/dev/null 2>&1 && flock -x 8
+		  /etc/init.d/firewall restart ) 8>"$lk" 2>/dev/null
+	else
+		/etc/init.d/firewall restart >/dev/null 2>&1
 	fi
 }
 ZM_EV_FILE="$ZM_STATE_DIR/events.log"
@@ -7695,7 +7714,7 @@ _fw_commit() {
 	for s in $anon; do uci -q commit "firewall.$s" 2>/dev/null; done
 	if [ -z "${ZM_FW_FOREIGN:-}" ]; then
 		ZM_FW_FOREIGN=1
-		_rb_warn "В firewall есть чужие незакоммиченные правки (${foreign# }) — их не трогаем, сохранили только правила Zapret Manager"
+		_rb_warn "В firewall есть чужие незакоммиченные правки (${foreign# }) — их не трогаем, сохранили только правила Zapret Manager" >&2
 	fi
 	return 0
 }
@@ -7922,6 +7941,19 @@ _awg_kmod_ver() {
 	else
 		_awg_pkg_ver kmod-amneziawg
 	fi
+}
+
+# Ядро AmneziaWG: смена I1 на живом интерфейсе (awg set i1 / повторный setconf) в сборках
+# до 18.03.2026 писала за границу массива модификаторов (upstream 7239c05) и роняла ядро —
+# роутер зависал до выключения питания; до 25.03.2026 к этому добавлялась гонка при
+# переинициализации (ac946a9). Дату сборки берём из версии пакета kmod-amneziawg.
+AWG_KMOD_I1_FIX=20260326
+_awg_kmod_date() { _awg_kmod_ver 2>/dev/null | grep -oE '(19|20)[0-9]{6}' | head -n1; }
+_awg_i1_live_ok() {
+	local d
+	d="$(_awg_kmod_date)"
+	[ -n "$d" ] || return 0   # версия без даты — не гадаем, считаем, что модуль свежий
+	[ "$d" -ge "$AWG_KMOD_I1_FIX" ]
 }
 _awg_kmod_manual_rm() {
 	[ -f "$AWG_KMOD_MANUAL" ] || return 0
@@ -8154,16 +8186,217 @@ _st_fw_live() {
 	done
 	return 0
 }
+_st_fw_dev_of() {   # $1 — интерфейс (секция network) → имя устройства в системе
+	local n="$1" d=""
+	[ -n "$n" ] || return 1
+	d="$(ifstatus "$n" 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)"
+	[ -n "$d" ] || d="$(ifstatus "$n" 2>/dev/null | jsonfilter -e '@.device' 2>/dev/null)"
+	[ -n "$d" ] || d="$n"
+	printf '%s' "$d"
+}
+_st_fw_dev_state() {   # up | down | absent
+	local d
+	d="$(_st_fw_dev_of "$1")" || return 1
+	[ -d "/sys/class/net/$d" ] || { echo absent; return 1; }
+	[ "$(cat "/sys/class/net/$d/operstate" 2>/dev/null)" = down ] && { echo down; return 1; }
+	echo up
+	return 0
+}
+_st_fw_dev_line() {   # строка про интерфейс: «zmwarp — поднят, proto amneziawg»
+	local n="$1" d st p
+	d="$(_st_fw_dev_of "$n")"
+	st="$(_st_fw_dev_state "$n")"
+	p="$(uci -q get "network.$n.proto" 2>/dev/null)"
+	printf '%s' "$n"
+	[ -n "$d" ] && [ "$d" != "$n" ] && printf ' (%s)' "$d"
+	case "$st" in
+		up) printf ' — поднят' ;;
+		down) printf ' — не поднят (operstate down)' ;;
+		*) printf ' — интерфейса нет на роутере' ;;
+	esac
+	[ -n "$p" ] && printf ', proto %s' "$p"
+	return 0
+}
+_st_fw_proto_bad() {   # протоколы интерфейсов, которых не знает netifd
+	local d p h
+	h="$(ubus call network get_proto_handlers 2>/dev/null)"
+	for d in "$@"; do
+		[ -n "$d" ] || continue
+		p="$(uci -q get "network.$d.proto" 2>/dev/null)"
+		case "$p" in ''|none|static|dhcp|loopback) continue ;; esac
+		printf '%s' "$h" | grep -q "\"$p\"" || echo "$p"
+	done
+}
+_st_fw_wait_up() {   # $1 — сколько секунд ждать, дальше — интерфейсы; 0 — все поднялись
+	local tmo="$1" w=0 ok d
+	shift
+	while [ "$w" -le "$tmo" ]; do
+		ok=1
+		for d in "$@"; do
+			[ -n "$d" ] || continue
+			_st_fw_dev_state "$d" >/dev/null || { ok=0; break; }
+		done
+		[ "$ok" = 1 ] && return 0
+		w=$((w + 1))
+		sleep 1
+	done
+	return 1
+}
+_st_fw_wait_dev() {   # $1 — сколько секунд ждать, дальше — устройства; 0 — устройства появились на роутере
+	local tmo="$1" w=0 ok d
+	shift
+	while [ "$w" -le "$tmo" ]; do
+		ok=1
+		for d in "$@"; do
+			[ -n "$d" ] || continue
+			[ -d "/sys/class/net/$(_st_fw_dev_of "$d")" ] || { ok=0; break; }
+		done
+		[ "$ok" = 1 ] && return 0
+		w=$((w + 1))
+		sleep 1
+	done
+	return 1
+}
+_st_fw_net_restart() {   # не перезапускаем сеть чаще раза в 2 минуты (защита от петли с hotplug)
+	local stamp="$ST_RUN/fw.netrestart" now last
+	mkdir -p "$ST_RUN" 2>/dev/null
+	now="$(date +%s)"
+	last="$(cat "$stamp" 2>/dev/null)"
+	case "$last" in ''|*[!0-9]*) last=0 ;; esac
+	if [ "$last" -gt 0 ] && [ "$((now - last))" -lt 120 ]; then
+		echo "   · сеть уже перезапускали $((now - last)) с назад — повторно не перезапускаем"
+		return 1
+	fi
+	echo "$now" > "$stamp"
+	return 0
+}
+_st_fw_report() {   # итог по каждому устройству: есть ли в правилах fw4 и что с интерфейсом
+	local d
+	for d in "$@"; do
+		[ -n "$d" ] || continue
+		if _st_fw_live "$d"; then echo "   ✓ $d — есть в правилах firewall"
+		else echo "   ✗ $d — нет в правилах firewall"; fi
+		echo "     $(_st_fw_dev_line "$d")"
+	done
+	return 0
+}
 _st_fw_check() {
-	# Как steer-ui-fw-zone: устройства нет в цепочках fw4 — перечитываем firewall.
+	# Как steer-ui-fw-zone: устройства выходов должны быть в живых правилах fw4 — иначе они не выйдут в туннель.
+	# Если их нет: перечитываем firewall; интерфейсы не подняты — перезапускаем сеть (/etc/init.d/network restart),
+	# затем снова firewall; в конце проверяем, что всё встало. Всё с подробным выводом.
+	# Туннели, которых нет в настройках сети (MASQUE и т.п.), создаёт ядро steer: перезапуск сети их не создаёт.
+	# Для них ждём, пока устройство появится на роутере, и только потом перечитываем firewall.
+	local devs d bad proto_bad tun_no tun_on tun_new pre="" quiet=0 twait=10 k
+	devs="$*"
+	[ -n "$(printf '%s' "$devs" | tr -d ' \t')" ] || return 0
 	_st_fw_live "$@" && return 0
+	# во время операции Steer интерфейсы могут ещё только создаваться — долго не ждём, проверим после неё
+	_st_running && { quiet=1; twait=3; }
+	# что уже есть на роутере до первого перечитывания firewall: если туннель появится позже, перечитаем ещё раз
+	for d in "$@"; do
+		[ -n "$d" ] || continue
+		[ -d "/sys/class/net/$(_st_fw_dev_of "$d")" ] && pre="$pre $d"
+	done
+	_rb_say "Устройств выходов нет в правилах firewall: $devs — перечитываем firewall"
 	_zm_fw_reload >/dev/null 2>&1
 	sleep 1
-	_st_fw_live "$@" && return 0
-	_zm_fw_reload >/dev/null 2>&1
-	sleep 1
-	_st_fw_live "$@" && return 0
-	_rb_warn "Устройства выходов не появились в правилах firewall — выполните /etc/init.d/firewall reload"
+	if _st_fw_live "$@"; then
+		echo "   ✓ Firewall перечитан — устройства в правилах: $devs"
+		logger -t zm-steer "Firewall перечитан — устройства выходов в правилах firewall: $devs"
+		return 0
+	fi
+	_rb_say "Проверяем интерфейсы выходов"
+	bad=""; tun_no=""; tun_on=""
+	for d in "$@"; do
+		[ -n "$d" ] || continue
+		echo "   · $(_st_fw_dev_line "$d")"
+		if [ -n "$(uci -q get "network.$d" 2>/dev/null)" ]; then   # интерфейс из настроек сети — его поднимает netifd
+			_st_fw_dev_state "$d" >/dev/null || bad="$bad $d"
+			continue
+		fi
+		if [ -d "/sys/class/net/$(_st_fw_dev_of "$d")" ]; then   # устройство есть, но в настройках сети его нет
+			tun_on="$tun_on $d"
+			_st_fw_dev_state "$d" >/dev/null || echo "     (устройство на роутере есть, но не поднято; в настройках сети его нет — перезапуск сети не поможет)"
+			continue
+		fi
+		tun_no="$tun_no $d"
+		echo "     (интерфейса нет в настройках сети — перезапуск сети его не создаст: туннель поднимает ядро steer)"
+	done
+	proto_bad="$(_st_fw_proto_bad "$@" | tr '\n' ' ' | sed 's/ *$//')"
+	[ -n "$proto_bad" ] && echo "   ! netifd не знает протокол: $proto_bad — без перезапуска сети интерфейсы не поднимутся"
+	# Туннель, которого нет в настройках сети (MASQUE): устройство создаёт ядро steer — ждём его появления
+	if [ -n "$tun_no" ]; then
+		_st_fw_wait_dev "$twait" $tun_no
+		k="$tun_no"; tun_no=""
+		for d in $k; do
+			if [ -d "/sys/class/net/$(_st_fw_dev_of "$d")" ]; then tun_on="$tun_on $d"
+			else tun_no="$tun_no $d"; fi
+		done
+	fi
+	# Туннель появился уже после первого перечитывания firewall — перечитываем ещё раз, теперь с ним
+	tun_new=""
+	for d in $tun_on; do
+		case "$pre " in *" $d "*) ;; *) tun_new="$tun_new $d" ;; esac
+	done
+	if [ -n "$tun_new" ]; then
+		_rb_say "Туннель появился на роутере:$tun_new — перечитываем firewall"
+		_zm_fw_reload >/dev/null 2>&1
+		sleep 1
+		if _st_fw_live "$@"; then
+			echo "   ✓ Туннель поднят — устройства в правилах firewall: $devs"
+			logger -t zm-steer "Туннель поднят — устройства выходов в правилах firewall: $devs"
+			return 0
+		fi
+	fi
+	if [ "$quiet" = 1 ] && [ -n "$bad$proto_bad$tun_no" ]; then
+		echo "   · идёт операция Steer — перезапуск сети отложен, проверим и починим сразу после неё"
+		if [ -z "${ZM_FW_DEFER:-}" ]; then
+			( ZM_FW_DEFER=1; w=0
+			  while _st_running && [ "$w" -lt 60 ]; do sleep 5; w=$((w + 1)); done
+			  sleep 2; mkdir -p "$ST_RUN" 2>/dev/null
+			  _st_fw_check "$@" >> "$ST_RUN/fw.check.log" 2>&1 ) </dev/null >/dev/null 2>&1 &
+		fi
+	elif [ -n "$bad" ] || [ -n "$proto_bad" ]; then
+		_rb_warn "Интерфейсы не подняты:${bad:- $proto_bad} — перезапускаем сеть (/etc/init.d/network restart)"
+		logger -t zm-steer "Интерфейсы выходов не подняты:${bad:- $proto_bad} — перезапускаем сеть"
+		if _st_fw_net_restart; then
+			_zm_run 90 /etc/init.d/network restart >/dev/null 2>&1
+			_zm_sleep 3
+			_rb_rpcd_ensure
+			if _st_fw_wait_up 30 $bad; then
+				echo "   ✓ Сеть перезапущена — интерфейсы подняты:$bad"
+			else
+				_rb_warn "Интерфейсы так и не поднялись:"
+				for d in $bad; do echo "   ✗ $(_st_fw_dev_line "$d")"; done
+			fi
+		fi
+		_rb_say "Перечитываем firewall после перезапуска сети"
+		_zm_fw_reload >/dev/null 2>&1
+		sleep 1
+		if _st_fw_live "$@"; then
+			echo "   ✓ Сеть перезапущена — устройства выходов в правилах firewall: $devs"
+			logger -t zm-steer "Сеть перезапущена — интерфейсы подняты, устройства выходов в правилах firewall: $devs"
+			return 0
+		fi
+	fi
+	_rb_say "Перезапускаем firewall (/etc/init.d/firewall restart)"
+	_zm_fw_restart
+	sleep 2
+	if _st_fw_live "$@"; then
+		echo "   ✓ Firewall перезапущен — устройства выходов в правилах firewall: $devs"
+		logger -t zm-steer "Firewall перезапущен — устройства выходов в правилах firewall: $devs"
+		return 0
+	fi
+	echo "   · итог проверки:"
+	_st_fw_report "$@"
+	if [ -n "$tun_no" ]; then
+		_rb_warn "Туннель не поднят:$tun_no — ядро steer не создало устройство, поэтому в правилах firewall его нет. Перезапуск сети этого не исправит: проверьте MASQUE в Steer и системный журнал"
+	elif [ -n "$tun_on" ]; then
+		_rb_warn "Устройство на роутере есть, но в правилах firewall его нет:$tun_on — зона firewall его не включает. Проверьте «Межсетевой экран» и системный журнал (logread)"
+	else
+		_rb_warn "Устройства выходов не появились в правилах firewall: $devs — проверьте зону «Межсетевой экран» и системный журнал (logread)"
+	fi
+	logger -t zm-steer "Устройства выходов не появились в правилах firewall: $devs"
 	return 0
 }
 _st_warp_is_ru() { case " $ST_RU_COLOS " in *" $1 "*) return 0 ;; esac; [ "$2" = RU ] && return 0; return 1; }
@@ -9667,7 +9900,7 @@ steer_action() {
 		spec_restore) _stl_hist_restore "$mode" ;;
 		fw_check)
 			[ -n "$mode" ] || { printf '{"ok":true}\n'; return 0; }
-			_st_fw_check "$mode"
+			_st_fw_check "$mode" >&2
 			printf '{"ok":true}\n' ;;
 		tun_list) steer_tun_list ;;
 		tun_up)
@@ -10861,7 +11094,6 @@ AB_TG_LIST="$AB_DIR/tg.domains"
 AB_TG_URL="${GH_RAW}/Flowseal/tg-ws-proxy/refs/heads/main/.github/cfproxy-domains.txt"
 AB_TCH_DOM="android_ads_block telemetry_mobile_block win_spy xiaomi_smarttv_ads gambling_block"
 AB_TCH_IP="et_spamhaus_block hagezi_tif_ip_block botnet_attackers_ip_block"
-AB_IP_NFT="zm_adblock_ip"
 AB_IP_DIR="$AB_DIR/ip"
 AB_DNS_STAMP="$AB_DIR/dns.hosts"
 _ab_dns_bg() { ( sleep "${1:-20}"; _ab_dns_sync ) >/dev/null 2>&1 </dev/null & }
@@ -14532,12 +14764,20 @@ backup_action() {
 
 _mirror_swap() { printf '%s\n' "$1" | sed -E "s#^https?://[^ ]+/(releases|snapshots)/#https://$2/\1/#"; }
 
+# Новый список пишется в сторону (zm-new) и ставится на место только после sync, как в
+# _fk_put_file: с sed -i прямо на месте и без sync обрыв питания оставлял пустыми и сам
+# список репозиториев, и его копию (zm-bak).
 _mirror_write() {
 	local f
 	f="$(_confz)"
 	[ -f "$f" ] || return 1
-	cp -p "$f" "$f.zm-bak" 2>/dev/null
-	sed -i -E "s#https?://[^ ]+/(releases|snapshots)/#https://$1/\1/#g" "$f"
+	if cp -p "$f" "$f.zm-bak" &&
+		sed -E "s#https?://[^ ]+/(releases|snapshots)/#https://$1/\\1/#g" "$f" > "$f.zm-new"; then
+		sync
+		mv -f "$f.zm-new" "$f" && return 0
+	fi
+	rm -f "$f.zm-new" "$f.zm-bak"
+	return 1
 }
 
 _mirror_undo() { local f; rm -f "$ZM_SI_STATIC"; f="$(_confz)"; [ -f "$f.zm-bak" ] && mv -f "$f.zm-bak" "$f"; }
@@ -20050,7 +20290,7 @@ _ow_flow_json() {
 }
 
 _ow_flow_set() {
-	local m="$1" old o1 o2 note=""
+	local m="$1" old o1 o2 note="" cw=""
 	case "$m" in off|sw|hw) ;; *) echo '{"error":"неизвестный режим ускорения"}'; return 1 ;; esac
 	uci -q get firewall.@defaults[0] >/dev/null || { echo '{"error":"в настройках файрвола нет общего раздела (defaults) — изменить нельзя"}'; return 1; }
 	old="$(_fw4_offload_mode)"
@@ -20061,7 +20301,7 @@ _ow_flow_set() {
 		sw) uci -q set firewall.@defaults[0].flow_offloading=1; uci -q delete firewall.@defaults[0].flow_offloading_hw ;;
 		hw) uci -q set firewall.@defaults[0].flow_offloading=1; uci -q set firewall.@defaults[0].flow_offloading_hw=1 ;;
 	esac
-	_fw_commit
+	cw="$(_fw_commit 2>&1)"; [ -n "$cw" ] && note="${cw#!! }"
 	if [ "$m" != off ] && [ -f "$FW4_TPL" ]; then
 		if { [ -x /etc/init.d/zapret ] || [ -x /etc/init.d/zapret2 ]; } && [ ! -f "$FT_ZAPRET_OFF" ] && [ "$(_flow_offloading_fix_applied)" = false ]; then
 			_fw4_offload_set keep 1 && logger -t zapret-manager "Flow Offloading: поправка для Zapret применена"
@@ -20074,14 +20314,14 @@ _ow_flow_set() {
 	if [ -f "$FW4_TPL" ] && command -v nft >/dev/null 2>&1 && ! nft list table inet fw4 >/dev/null 2>&1; then
 		if [ -n "$o1" ]; then uci -q set firewall.@defaults[0].flow_offloading="$o1"; else uci -q delete firewall.@defaults[0].flow_offloading; fi
 		if [ -n "$o2" ]; then uci -q set firewall.@defaults[0].flow_offloading_hw="$o2"; else uci -q delete firewall.@defaults[0].flow_offloading_hw; fi
-		_fw_commit
+		_fw_commit >/dev/null 2>&1
 		_zm_fw_reload >/dev/null 2>&1
 		echo '{"error":"файрвол не принял этот режим — возвращён прежний"}'
 		return 1
 	fi
 	if [ "$m" = hw ] && [ -f "$FW4_TPL" ] && command -v nft >/dev/null 2>&1 && ! _ow_flow_hw_active; then
 		uci -q delete firewall.@defaults[0].flow_offloading_hw
-		_fw_commit
+		_fw_commit >/dev/null 2>&1
 		note="Чип роутера не умеет аппаратное ускорение — включено программное"
 		m=sw
 	fi
@@ -20787,7 +21027,9 @@ _ow_fw_json() {
 		name="$(uci -q get "firewall.$s.name")"
 		dport="$(uci -q get "firewall.$s.src_dport")"
 		dip="$(uci -q get "firewall.$s.dest_ip")"
-		dp="$(uci -q get "firewall.$s.dest_port")"; [ -n "$dp" ] || dp="$dport"
+		# пустой dest_port = «тот же, что снаружи»; не подменяем его внешним портом, иначе в диалоге
+		# правки он выглядит заданным и при смене внешнего порта остаётся старым (51821 → 51820)
+		dp="$(uci -q get "firewall.$s.dest_port")"
 		_ow_fw_ison "$s" && on=true || on=false
 		printf '%s{"sec":"%s","name":"%s","proto":"%s","dport":"%s","ip":"%s","port":"%s","on":%s}' \
 			"$sep" "$(esc "$s")" "$(esc "$name")" "$(esc "$proto")" "$(esc "$dport")" "$(esc "$dip")" "$(esc "$dp")" "$on"
@@ -38571,7 +38813,9 @@ _st_masque_register() {
 	tool="$(command -v openssl 2>/dev/null)"
 	mkdir -p "$ST_MASQUE_DIR"
 	echo "==> Получаем ключи MASQUE у Cloudflare"
+	MQ_STAGE="keygen"; MQ_WHY=""
 	_st_masque_keygen || return 1
+	MQ_STAGE="register"
 	echo "   → регистрируемся в Cloudflare"
 	via="$(_st_masque_via 2>/dev/null || true)"
 	wg=""
@@ -38586,16 +38830,17 @@ _st_masque_register() {
 		[ -n "$api" ] || continue
 		[ -n "$cfv" ] || cfv="$STL_MASQUE_CFV"
 		api="${api%/reg}"; base="$(_st_masque_base "$api")"
+		MQ_STAGE="register"; MQ_WHY=""
 		rm -f "$reg"
 		MQ_PREFER="$via"; MQ_QUIET=1
 		if _st_mq_http POST "$base" "{\"key\":\"$wg\",\"key_type\":\"curve25519\",\"tunnel_type\":\"wireguard\",\"fcm_token\":\"\",\"install_id\":\"\",\"locale\":\"en_US\",\"model\":\"PC\",\"os_version\":\"\",\"serial_number\":\"$ser\",\"tos\":\"$tos\"}" "$reg" "" "$cfv"; then code=200; else code="${MQ_CODE:-000}"; fi
 		MQ_PREFER=""; MQ_QUIET=""
-		[ "$MQ_NET" = 1 ] && { net=1; echo "   api.cloudflareclient.com недоступен ни напрямую, ни через IPv4, прокси и туннели (проверьте DNS, ca-bundle, блокировку провайдера)"; rm -f "$reg"; break; }
+		[ "$MQ_NET" = 1 ] && { net=1; MQ_WHY="api.cloudflareclient.com недоступен ни напрямую, ни через IPv4, прокси и туннели"; echo "   ключ P-256 создан, но зарегистрировать его не удалось: $MQ_WHY"; echo "   проверьте DNS, ca-bundle и блокировку у провайдера"; rm -f "$reg"; break; }
 		case "$code" in
 			200|201) ;;
-			429) echo "   Cloudflare: слишком много запросов (HTTP 429) — попробуйте позже"; rm -f "$reg"; return 1 ;;
-			'') echo "   $api: нет связи (curl не получил ответа)"; rm -f "$reg"; continue ;;
-			*) msg="$(jsonfilter -i "$reg" -e '@.errors[0].message' 2>/dev/null)"; echo "   $api: HTTP $code${msg:+ — $msg}"; rm -f "$reg"; continue ;;
+			429) MQ_WHY="Cloudflare ограничил частоту запросов (HTTP 429) — попробуйте позже"; echo "   Cloudflare: слишком много запросов (HTTP 429) — попробуйте позже"; rm -f "$reg"; return 1 ;;
+			'') MQ_WHY="Cloudflare не ответил на запрос регистрации (curl не получил ответа)"; echo "   $api: нет связи (curl не получил ответа)"; rm -f "$reg"; continue ;;
+			*) msg="$(jsonfilter -i "$reg" -e '@.errors[0].message' 2>/dev/null)"; MQ_WHY="Cloudflare ответил на регистрацию HTTP $code${msg:+ — $msg}"; echo "   $api: HTTP $code${msg:+ — $msg}"; rm -f "$reg"; continue ;;
 		esac
 		id=""; tok=""
 		for pre in '@.result' '@'; do
@@ -38611,7 +38856,7 @@ _st_masque_register() {
 		MQ_PREFER=""; MQ_QUIET=""
 		case "$code" in
 			200|201) ok=1 ;;
-			*) msg="$(jsonfilter -i "$reg" -e '@.errors[0].message' 2>/dev/null)"; echo "   PATCH $api/$id: HTTP ${code:-000}${msg:+ — $msg}"; rm -f "$reg"; continue ;;
+			*) msg="$(jsonfilter -i "$reg" -e '@.errors[0].message' 2>/dev/null)"; MQ_STAGE="patch"; MQ_WHY="Cloudflare не принял привязку ключа P-256 (PATCH, HTTP ${code:-000}${msg:+: $msg})"; echo "   PATCH $api/$id: HTTP ${code:-000}${msg:+ — $msg}"; rm -f "$reg"; continue ;;
 		esac
 		# Как warp-keys.sh: без warp_enabled туннель не пускает трафик.
 		curl -s ${via:+--interface "$via"} --connect-timeout 6 --max-time 15 -X PATCH \
@@ -38626,8 +38871,12 @@ _st_masque_register() {
 	if [ -z "$ok" ]; then
 		rm -f "$reg"
 		_st_masque_usque_try && return 0
-		if [ -n "$net" ]; then echo "   Возможный выход: установите Zapret или Zapret2 и попробуйте снова"
-		else echo "   Cloudflare не выдал ключи ни через одну версию API — смотрите ответы выше"; fi
+		if [ -n "$net" ]; then
+			echo "   что делать: включите Zapret или Zapret2 (обход блокировки) и повторите — либо вставьте готовый конфиг MASQUE вручную"
+		else
+			[ -n "$MQ_WHY" ] || MQ_WHY="Cloudflare не выдал ключи ни через одну версию API"
+			echo "   Cloudflare не выдал ключи ни через одну версию API — смотрите ответы выше"
+		fi
 		return 1
 	fi
 	pk=""; v4=""; v6=""
@@ -38644,9 +38893,10 @@ _st_masque_register() {
 	done
 	rm -f "$reg"
 	pk="$(_st_masque_pk_clean "$pk")"
-	[ -n "$pk" ] && [ -n "$v4" ] || { echo "   в ответе Cloudflare нет ключа сервера и адреса туннеля"; return 1; }
-	_st_masque_b64ok "$pk" || { echo "   в ответе Cloudflare ключ сервера не похож на ключ P-256 (ждём base64 SPKI 124 символа, точку 44/88 или PEM): $pk"; return 1; }
-	_st_masque_v4ok "$v4" || { echo "   в ответе Cloudflare адрес туннеля не похож на IPv4: $v4"; return 1; }
+	MQ_STAGE="parse"
+	[ -n "$pk" ] && [ -n "$v4" ] || { MQ_WHY="в ответе Cloudflare нет ключа сервера и адреса туннеля"; echo "   в ответе Cloudflare нет ключа сервера и адреса туннеля"; return 1; }
+	_st_masque_b64ok "$pk" || { MQ_WHY="ключ сервера от Cloudflare не похож на ключ P-256"; echo "   в ответе Cloudflare ключ сервера не похож на ключ P-256 (ждём base64 SPKI 124 символа, точку 44/88 или PEM): $pk"; return 1; }
+	_st_masque_v4ok "$v4" || { MQ_WHY="адрес туннеля от Cloudflare не похож на IPv4: $v4"; echo "   в ответе Cloudflare адрес туннеля не похож на IPv4: $v4"; return 1; }
 	case "$v6" in ''|*[!0-9A-Fa-f:.]*) v6="" ;; esac
 	[ "${#v6}" -le 64 ] || v6=""
 	( umask 077
@@ -38663,7 +38913,7 @@ _st_masque_register() {
 			if [ -n "${STL_MASQUE_PATH:-}" ]; then printf 'api=%s\n' "$STL_MASQUE_PATH"; fi
 			if [ -n "${STL_MASQUE_CFV:-}" ]; then printf 'cfv=%s\n' "$STL_MASQUE_CFV"; fi
 		} > "$ST_MASQUE_CRED"
-	) || { echo "   !! не удалось сохранить ключи в $ST_MASQUE_CRED"; return 1; }
+	) || { MQ_STAGE="save"; MQ_WHY="не удалось записать $ST_MASQUE_CRED"; echo "   !! не удалось сохранить ключи в $ST_MASQUE_CRED"; return 1; }
 	chmod 600 "$ST_MASQUE_CRED" 2>/dev/null
 	# Точку входа печатаем ровно так, как её покажет панель: с учётом настроек MASQUE
 	# (server= / port= / port_ok=), а не только того, что выдал Cloudflare при регистрации.
@@ -38671,12 +38921,38 @@ _st_masque_register() {
 	return 0
 }
 
+_st_masque_fail_say() {   # $1 — были ли ключи до этой попытки (1/0), $2 — адрес прежних ключей; причина — в MQ_STAGE/MQ_WHY
+	local had="$1" old4="$2" st="${MQ_STAGE:-}" why="${MQ_WHY:-}"
+	case "$st" in
+		keygen)   echo "ОШИБКА: ключи MASQUE не получены — ключ P-256 на роутере создать не удалось" ;;
+		register) echo "ОШИБКА: ключи MASQUE не получены — ключ P-256 создан, но зарегистрировать его в Cloudflare не удалось" ;;
+		patch)    echo "ОШИБКА: ключи MASQUE не получены — ключ P-256 создан и зарегистрирован, но Cloudflare не принял его привязку" ;;
+		parse)    echo "ОШИБКА: ключи MASQUE не получены — Cloudflare ответил, но в ответе нет пригодных ключа сервера и адреса туннеля" ;;
+		save)     echo "ОШИБКА: ключи MASQUE получены от Cloudflare, но сохранить их на роутере не удалось" ;;
+		*)        echo "ОШИБКА: ключи MASQUE не получены" ;;
+	esac
+	[ -n "$why" ] && echo "   причина: $why"
+	case "$st" in
+		keygen) echo "   регистрировать в Cloudflare нечего — ключа P-256 нет" ;;
+		register|patch) echo "   адрес туннеля и ключ сервера Cloudflare выдаёт только после регистрации ключа P-256 — без неё ключи MASQUE не собрать" ;;
+		parse) echo "   ключ P-256 в Cloudflare зарегистрирован, но собрать из ответа ключи туннеля не получилось" ;;
+		save) echo "   ключи от Cloudflare есть, но файл $ST_MASQUE_CRED записать не удалось — проверьте место на флешке" ;;
+	esac
+	if [ "$had" = 1 ]; then
+		echo "   прежние ключи целы (адрес ${old4:-неизвестен}) — MASQUE продолжает работать на них, связь не потеряна"
+	else
+		echo "   ключей MASQUE на роутере нет — MASQUE не включится, пока регистрация не пройдёт"
+	fi
+	echo "   подробности — в строках выше"
+}
+
 do_steer_masque_register() {
-	local km="$1"
+	local km="$1" had=0 old4=""
 	_st_phase rules
 	mkdir -p "$ST_MASQUE_DIR"
+	_st_masque_have && { had=1; old4="$(_st_masque_val address)"; }
 	if ! _st_masque_register; then
-		echo "ОШИБКА: ключи WARP (MASQUE) не получены"
+		_st_masque_fail_say "$had" "$old4"
 		return 1
 	fi
 	: > "$ST_MASQUE_ON"
@@ -39061,6 +39337,9 @@ _st_warp_prescreen() {
 	addr="$(uci -q get "network.$dev.addresses" | tr ' ' '\n' | grep -v ':' | head -n1)"
 	[ -n "$addr" ] || addr="$AWG_BOOT_IP/32"
 	i1="$(uci -q get "network.$dev.awg_i1")"
+	# В старых модулях удаление интерфейса с I1, где есть <r N> (случайные байты), роняло
+	# ядро при teardown (upstream #139). Для временных интерфейсов убираем такие вставки.
+	_awg_i1_live_ok || i1="$(printf '%s' "$i1" | sed 's/<r [0-9][0-9]*>//g')"
 	rm -rf "$d"; mkdir -p "$d"
 	for ep; do
 		_st_stopped && break
@@ -39254,6 +39533,12 @@ _st_warp_scan() {
 	_st_stopped && { [ -n "$fall" ] && echo "$fall"; [ -n "$fall" ]; return; }
 	orig="$(uci -q get "network.$dev.awg_i1")"
 	[ -n "$orig" ] || { [ -n "$fall" ] && echo "$fall"; [ -n "$fall" ]; return; }
+	if ! _awg_i1_live_ok; then
+		echo "   модуль AmneziaWG $(_awg_kmod_ver) старее 26.03.2026 — смена маски на живом туннеле в нём роняет ядро (роутер зависает до выключения питания). Обновите модуль на вкладке AmneziaWG; маску не меняем" >&2
+		[ -n "$fall" ] && echo "$fall"
+		[ -n "$fall" ]
+		return
+	fi
 	if [ -n "$fall" ]; then
 		echo "   хорошей зарубежной точки нет — пробуем другие маски первого пакета (I1), запасная точка остаётся" >&2
 	else
@@ -47691,6 +47976,11 @@ sysinfo_get() {
 }
 ZM_INSTALLER_EOF
 cat > "$_zmi_st/mod/adblock.sh" << 'ZM_INSTALLER_EOF'
+# При обновлении старый backend может подгрузить уже заменённый модуль.
+if ! command -v _ab_ip_table >/dev/null 2>&1; then
+	_ab_ip_table() { nft "$@" list table inet "$AB_IP_NFT" 2>/dev/null; }
+fi
+
 _ab_devmap() {
 	{
 		printf 'R\t127.0.0.1\nR\t::1\n'
@@ -48223,7 +48513,7 @@ _ab_stats_reset() {
 	rm -f "$AB_STATS_DIR"/h.* "$AB_STATS_DIR/folded" "$AB_STATS_DIR/jb" "$AB_STATS_DIR/ja" "$AB_STATS_DIR"/chunk.* "$AB_STATS_DIR"/devmap.*
 	rm -f "$AB_STATS_ALL" "$AB_STATS_ALL.zm" "$AB_STATS_ALL.c" "$AB_STATS_ALL.new"
 	_ab_put stats_since "$(date +%s)"
-	if nft list table inet "$AB_IP_NFT" >/dev/null 2>&1; then echo "$(_ab_ip_tbl) $(_ab_ip_hits)" > "$JOBS_DIR/adblock.ip.hits0"; else rm -f "$JOBS_DIR/adblock.ip.hits0"; fi
+	if _ab_ip_table >/dev/null; then echo "$(_ab_ip_tbl) $(_ab_ip_hits)" > "$JOBS_DIR/adblock.ip.hits0"; else rm -f "$JOBS_DIR/adblock.ip.hits0"; fi
 	rmdir "$lk" 2>/dev/null
 	return 0
 }
@@ -48837,19 +49127,19 @@ _ab_ip_load() {
 _ab_ip_sync() {
 	local ids sig n=0 id
 	ids="$(_ab_tch_ip | tr '\n' ' ' | sed 's/ $//')"
-	if ! _ab_on || [ -z "$ids" ]; then nft list table inet "$AB_IP_NFT" >/dev/null 2>&1 && _ab_ip_stop; return 0; fi
+	if ! _ab_on || [ -z "$ids" ]; then _ab_ip_table >/dev/null && _ab_ip_stop; return 0; fi
 	for id in $ids; do [ -s "$AB_IP_DIR/$id.txt" ] && n=$((n + $(wc -l < "$AB_IP_DIR/$id.txt"))); done
 	sig="$ids $n"
-	[ "$1" != force ] && [ "$(cat "$JOBS_DIR/adblock.ip.sig" 2>/dev/null)" = "$sig" ] && nft list table inet "$AB_IP_NFT" >/dev/null 2>&1 && return 0
+	[ "$1" != force ] && [ "$(cat "$JOBS_DIR/adblock.ip.sig" 2>/dev/null)" = "$sig" ] && _ab_ip_table >/dev/null && return 0
 	_ab_ip_load "$ids"
 }
 
-_ab_ip_tbl() { nft -a list table inet "$AB_IP_NFT" 2>/dev/null | sed -n '1s/.*# handle \([0-9]*\).*/\1/p'; }
+_ab_ip_tbl() { _ab_ip_table -a | sed -n '1s/.*# handle \([0-9]*\).*/\1/p'; }
 _ab_ip_hits() { for c in forward_bad input_bad output_bad; do nft list chain inet "$AB_IP_NFT" "$c" 2>/dev/null; done | awk '/drop/ { for (i = 1; i < NF; i++) if ($i == "packets") s += $(i + 1) } END { print s + 0 }'; }
 
 _ab_ip_json() {
 	local live=false n=0 hits=0 h0
-	if nft list table inet "$AB_IP_NFT" >/dev/null 2>&1; then
+	if _ab_ip_table >/dev/null; then
 		live=true
 		n="$(_ab_ip_cnt)"
 		hits="$(_ab_ip_hits)"
@@ -49183,7 +49473,7 @@ _ab_watch() {
 	_ab_stats_logcap
 	if ! _ab_on; then
 		{ _ab_free_alive || nft list table inet "$AB_FREE_NFT" >/dev/null 2>&1; } && _ab_free_stop
-		nft list table inet "$AB_IP_NFT" >/dev/null 2>&1 && _ab_ip_stop
+		_ab_ip_table >/dev/null && _ab_ip_stop
 		return 0
 	fi
 	_job_alive adblock || _ab_free_sync >/dev/null 2>&1
@@ -53862,6 +54152,10 @@ case "$1" in
 	call)
 		t="/tmp/zm-rpc.$$"
 		call_method "$2" > "$t"
+		if [ -s "$t" ] && [ "$(head -c 1 "$t" 2>/dev/null)" != "{" ] && grep -q '^{' "$t" 2>/dev/null; then
+			nl="$(grep -n '^{' "$t" | head -n 1 | cut -d: -f1)"
+			[ -n "$nl" ] && tail -n +"$nl" "$t" > "$t.j" && mv -f "$t.j" "$t"
+		fi
 		sz="$(wc -c 2>/dev/null < "$t" | tr -d ' ')"
 		if [ "${sz:-0}" -gt 400000 ]; then
 			echo '{"error":"ответ роутера слишком большой — отменено, чтобы не перегрузить службу входа (rpcd)"}'
@@ -74129,10 +74423,11 @@ html.zm-theme-dark .zm-wn-list li { background: rgba(255,255,255,.05); }
 .zm-mq-i { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 9px 12px; border-radius: 10px; border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.06); }
 .zm-mq-k { font-size: 11px; letter-spacing: .04em; text-transform: uppercase; opacity: .6; }
 .zm-mq-v { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.zm-mq-wrap { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.zm-mq-wrap { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
 #zmw-view .zm-mq-wrap > .zm-card { margin: 0 !important; }
+#zmw-view .zm-mq-wrap:not(:last-child) { margin-bottom: 18px; }
+html[data-zm-dens="c"] #zmw-view .zm-mq-wrap { gap: 10px; margin-bottom: 10px; }
 html[data-zm-dens="c"] #zmw-view .zm-mq-wrap > .zm-card + .zm-card { margin-top: 0 !important; }
-html[data-zm-dens="c"] #zmw-view .zm-mq-wrap { gap: 10px; }
 .zm-mq-sub { margin: 16px 0 0; padding: 14px 0 0; border-top: 1px solid rgba(127,127,127,.22); }
 .zm-mq-sub > h4 { margin: 0 0 4px !important; }
 .zm-mq-info.zm-mq-info-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -77618,7 +77913,7 @@ return view.extend({
 						fwSend({ op: 'tog', sec: it.sec }, on ? 'Выключаем правило' : 'Включаем правило', title + (on ? ': выключено' : ': включено'));
 					} }, on ? 'Выключить' : 'Включить'),
 					E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
-						fwAsk({ sec: it.sec, name: it.name || '', proto: it.proto, dport: it.dport, ip: it.ip, port: it.port, on: on }).then(function(nv) {
+						fwAsk({ sec: it.sec, name: it.name || '', proto: it.proto, dport: it.dport, ip: it.ip, port: (it.port && it.port !== it.dport) ? it.port : '', on: on }).then(function(nv) {
 							if (nv) fwSave(nv);
 						});
 					} }, 'Изменить'),
@@ -90352,7 +90647,7 @@ function currentRoute() {
 	return ROUTE_BY_ID[id] ? id : 'dashboard';
 }
 
-var root, shell = null, viewEl, titleEl, subEl, navLinks = {}, navDots = {}, deviceEl, verEl, updateEl, memEl;
+var root, shell = null, viewEl, titleEl, subEl, navLinks = {}, navDots = {}, deviceEl, verEl, updateEl, memEl, shellZm = null;
 
 var NAV_LOCK = { dashboard: 1, thanks: 1 }, NAV_BUILTIN = { dashboard: 1, look: 1, system: 1, openwrt: 1, watch: 1, monitor: 1, cleanup: 1, sysinfo: 1, backup: 1, pages: 1, thanks: 1 };
 var PAGES_OFF = navParse(sget('zmw.pgoff')), navHidden = navParse(sget(K_NAV)), navEdit = null, navSaving = false, navGroups = [], navGear = null, navNav = null, navHealth = null;
@@ -90650,6 +90945,7 @@ function renderAlerts(h) {
 	alertsKey = key;
 	if (!key) { alertsEl.innerHTML = ''; return; }
 	requireModule('zapret-manager.common').then(function(zm) {
+		shellZm = zm;
 		alertsEl.innerHTML = '';
 		alertsEl.appendChild(zm.alertBanners(h, function() { alertsKey = '?'; setTimeout(refreshShellStatus, 1500); }));
 		mountAlerts();
@@ -90899,6 +91195,7 @@ var statusBusy = false;
 var DOT_TEXT = { 1: 'работает', 2: 'ошибка — не работает', 3: 'работает частично', 4: 'установлен, не запущен или не настроен' };
 function refreshShellStatus() {
 	if (!shell || !sid || statusBusy) return;
+	if (!shellZm) requireModule('zapret-manager.common').then(function (m) { shellZm = m; }).catch(function () {});
 	statusBusy = true;
 	callHealth().then(function (h) {
 		if (h && typeof h.zapret === 'number') return h;
@@ -90921,13 +91218,15 @@ function applyHealth(h) {
 	navFromHealth(h);
 	renderAlerts(h);
 	Object.keys(navDots).forEach(function(k) {
+		try {
 		var title = null;
 		if (k === 'awg' && h.awg_total) title = 'туннелей работает: ' + (h.awg_up || 0) + ' из ' + h.awg_total;
 		else if (k === 'awg' && h.awg === 1) title = 'установлен, туннелей нет';
 		else if (k === 'awg' && h.awg === 3) title = 'установлен не полностью — откройте вкладку и нажмите «Доустановить»';
-		else if (k === 'ts') title = zm.remoteTip(h.tsc, h.wgr);
+		else if (k === 'ts') title = shellZm && shellZm.remoteTip ? shellZm.remoteTip(h.tsc, h.wgr) : null;
 		if (h.dots && h.dots[k] === 4 && k !== 'ts') title = null;   // у «Удалённого доступа» свой текст и для серой точки
 		setDot(navDots[k], h.dots && typeof h.dots[k] === 'number' ? h.dots[k] : h[k], title);
+		} catch (e) {}   // одна точка не должна ронять остальные
 	});
 	navFoldPaint();
 }
