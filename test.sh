@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.150
+# Version: 5.151
 ZM_VERSION_EOF
 set -e
 
@@ -61184,7 +61184,7 @@ return view.extend({
 			keepCard.appendChild(E('div', { 'class': 'zm-sx-grid' }, items));
 		}
 		var secCard = E('div', { 'class': 'zm-card zm-kv' }), connCard = E('div', { 'class': 'zm-card zm-kv' });
-		var mqCard = E('div', { 'class': 'zm-card' }), mqDraft = null, mqPaste = '', mqPasteOpen = false;
+		var mqCard = E('div', { 'class': 'zm-mq-wrap' }), mqDraft = null, mqPaste = '', mqPasteOpen = false;
 		var secCur = 'main', secGen = 0, connPick = null, ifChoose = false, ifSel = null, nameDraft = null, wayOpen = false, warpExitAfter = false;
 		try { secCur = localStorage.getItem('zm.steer.sec') || 'main'; } catch (e) {}
 
@@ -64757,43 +64757,29 @@ return view.extend({
 			if (mqCard.parentNode !== panes.conn || mqCard.previousSibling !== connCard) panes.conn.insertBefore(mqCard, connCard.nextSibling);
 			var d = mqDraft || (mqDraft = { pm: mq.auto ? 'auto' : 'fixed', port: String(mq.port || '443'), server: String(mq.srv_set || ''), sni: String(mq.sni || ''), probe: mq.probe !== false });
 			var mqSt = mq.on ? [ 'zm-ok', 'включён' ] : mq.have ? [ 'zm-warn', 'выключен' ] : [ 'zm-off', 'ключей нет' ];
-			mqCard.appendChild(E('div', { 'class': 'zm-mq-hd' }, [
-				E('h3', {}, 'Настройки MASQUE'),
+
+			// 1. Информация — что панель знает о туннеле
+			var infoCard = E('div', { 'class': 'zm-card' });
+			infoCard.appendChild(E('div', { 'class': 'zm-mq-hd' }, [
+				E('h3', {}, 'Информация'),
 				badge(mqSt[0], mqSt[1])
 			]));
-			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, mq.have
+			infoCard.appendChild(E('p', { 'class': 'zm-hint' }, mq.have
 				? 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP), не требует установки AmneziaWG. Для работы возможно нужен Zapret.'
 				: 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP), не требует установки AmneziaWG. Для работы возможно нужен Zapret. Панель сама получит у Cloudflare ключи P-256 и адрес туннеля.'));
-			if (mq.have) mqCard.appendChild(E('div', { 'class': 'zm-mq-info' }, [
+			if (mq.have) infoCard.appendChild(E('div', { 'class': 'zm-mq-info zm-mq-info-3' }, [
 				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'Адрес в туннеле'), E('span', { 'class': 'zm-mq-v' }, mq.address || '—') ]),
 				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'Точка входа'), E('span', { 'class': 'zm-mq-v' }, (mq.server || '162.159.198.1') + ':' + String(mq.port || '443')) ]),
-				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'Порт'), E('span', { 'class': 'zm-mq-v' }, mq.auto ? 'подбирается' : 'фиксированный') ]),
 				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'SNI рукопожатия'), E('span', { 'class': 'zm-mq-v' }, mq.sni || 'google.com') ])
 			]));
-			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Провайдеры часто режут UDP/443 — тогда выберите «подбирать»: панель переберёт порты Cloudflare и запомнит рабочий. Настройки применяются, когда MASQUE включён.'));
-			mqCard.appendChild(E('div', { 'class': 'zm-actions', 'style': 'margin:10px 0 0' }, [
-				E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { if (busy) return; mqPasteOpen = !mqPasteOpen; renderMq(); } }, mqPasteOpen ? 'Скрыть поле' : 'Вставить конфиг'),
-				E('button', { 'class': 'cbi-button', 'disabled': (busy || !mq.have) ? '' : null, 'click': function() { if (busy) return; mqConfigDlg(); } }, 'Показать и изменить конфиг')
-			]));
-			if (mqPasteOpen) {
-				var mqTa = E('textarea', { 'class': 'zm-config-editor zm-secret-in', 'spellcheck': 'false', 'autocapitalize': 'off', 'rows': '8',
-					'style': 'min-height:170px', 'placeholder': 'Вставьте конфиг целиком — JSON из v2rayNG, Happ, PattNG или usque', 'aria-label': 'Конфиг MASQUE для импорта' });
-				mqTa.value = mqPaste;
-				mqTa.addEventListener('input', function() { mqPaste = mqTa.value; });
-				mqCard.appendChild(mqTa);
-				mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Панель возьмёт из конфига ключи, адрес в туннеле, точку входа, порт и SNI. Маршруты, DNS и локальный прокси не переносятся — панель сама решает, что пускать через туннель.'));
-				mqCard.appendChild(E('div', { 'class': 'zm-actions' }, [
-					E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
-						if (busy) return;
-						var t = String(mqPaste || '').trim();
-						if (!t) { zm.toast('Вставьте конфиг в поле выше', 'warning'); return; }
-						mqPaste = ''; mqPasteOpen = false; mqDraft = null;
-						act('masque_import', t, 'Разбираем конфиг и подставляем ключи MASQUE');
-					} }, 'Импортировать')
-				]));
-			}
+			if (!mq.have) infoCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' }, 'Ключи MASQUE ещё не получены — настройки сохранятся и применятся, когда ключи появятся.'));
+			else if (!mq.on) infoCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' }, 'MASQUE сейчас выключен — настройки применятся, когда вы его включите.'));
+			mqCard.appendChild(infoCard);
 
-
+			// 2. Генерация MASQUE — порт, точка входа, SNI, проверка и готовый конфиг
+			var genCard = E('div', { 'class': 'zm-card' });
+			genCard.appendChild(E('h3', {}, 'Генерация MASQUE'));
+			genCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Порт входа, точка входа и SNI рукопожатия — то, что панель показывает Cloudflare при подключении. Провайдеры часто режут UDP/443 — тогда выберите «Подбирать»: панель переберёт порты Cloudflare и запомнит рабочий.'));
 			function current() {
 				var p = String(d.port || '').replace(/\s+/g, ''), srv = String(d.server || '').trim(), sni = String(d.sni || '').trim();
 				if (d.pm === 'fixed') { if (!/^[0-9]+$/.test(p) || +p < 1 || +p > 65535) return null; }
@@ -64808,7 +64794,7 @@ return view.extend({
 				return c.port !== (mq.auto ? 'auto' : String(mq.port || '443')) || c.server !== String(mq.srv_set || '') ||
 					c.sni !== String(mq.sni || '') || c.probe !== (mq.probe === false ? '0' : '1');
 			}
-			var saveBtn = E('button', { 'class': 'cbi-button cbi-button-positive' }, 'Сохранить');
+			var saveBtn = E('button', { 'class': 'cbi-button cbi-button-positive' }, 'Применить параметры');
 			function sync() { if (!busy && !!current() && dirty()) saveBtn.removeAttribute('disabled'); else saveBtn.setAttribute('disabled', ''); }
 
 			function segItem(id, label) {
@@ -64817,30 +64803,30 @@ return view.extend({
 				return E('div', { 'class': 'zm-seg-item' + (on ? ' zm-active' : ''), 'role': 'radio', 'aria-checked': on ? 'true' : 'false', 'tabindex': '0',
 					'click': go, 'keydown': function(ev) { if ((ev.key === 'Enter' || ev.key === ' ') && !busy && d.pm !== id) { ev.preventDefault(); go(); } } }, label);
 			}
-			mqCard.appendChild(E('div', { 'class': 'zm-row zm-st-mode' }, [ E('span', { 'class': 'zm-label' }, 'Порт входа'), E('div', { 'class': 'zm-seg', 'role': 'radiogroup', 'aria-label': 'Порт входа MASQUE' }, [
+			genCard.appendChild(E('div', { 'class': 'zm-row zm-st-mode' }, [ E('span', { 'class': 'zm-label' }, 'Порт входа'), E('div', { 'class': 'zm-seg', 'role': 'radiogroup', 'aria-label': 'Порт входа MASQUE' }, [
 				segItem('auto', 'Подбирать'), segItem('fixed', 'Указать порт')
 			]) ]));
 			if (d.pm === 'auto') {
 				var pl = String(mq.ports || '').split(' ').filter(function(x) { return !!x; });
-				mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-2px 0 10px' },
+				genCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-2px 0 10px' },
 					'Порты для перебора: ' + (pl.length ? pl.join(', ') : '443, 500, 1701, 4500') + '. Сейчас используется ' + String(mq.port || '443') + (mq.port_ok ? ' — он и подобран' : '') + '.'));
 			} else {
 				var portIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'inputmode': 'numeric', 'autocomplete': 'off', 'spellcheck': 'false', 'placeholder': '443', 'style': 'width:110px', 'aria-label': 'Порт входа MASQUE' });
 				portIn.value = d.port;
 				portIn.addEventListener('input', function() { d.port = portIn.value; sync(); });
-				mqCard.appendChild(row('Порт', portIn));
+				genCard.appendChild(row('Порт', portIn));
 			}
 			var srvIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'autocomplete': 'off', 'spellcheck': 'false', 'autocapitalize': 'off', 'placeholder': '162.159.198.1', 'style': 'width:220px; max-width:100%', 'aria-label': 'Точка входа MASQUE' });
 			srvIn.value = d.server;
 			srvIn.addEventListener('input', function() { d.server = srvIn.value; sync(); });
-			mqCard.appendChild(row('Точка входа', srvIn));
-			mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Пусто — 162.159.198.1. Cloudflare для MASQUE: 162.159.198.1 и 162.159.198.2.'));
+			genCard.appendChild(row('Точка входа', srvIn));
+			genCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Пусто — 162.159.198.1. Cloudflare для MASQUE: 162.159.198.1 и 162.159.198.2.'));
 			var sniIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'autocomplete': 'off', 'spellcheck': 'false', 'autocapitalize': 'off', 'placeholder': 'google.com', 'style': 'width:340px; max-width:100%', 'aria-label': 'SNI рукопожатия MASQUE' });
 			sniIn.value = d.sni;
 			sniIn.addEventListener('input', function() { d.sni = sniIn.value; sync(); });
-			mqCard.appendChild(row('SNI рукопожатия', sniIn));
-			mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Пусто — google.com. Меняют, если рукопожатие режут по имени.'));
-			mqCard.appendChild(zm.swRow(d.probe, 'Проверять рукопожатие', 'После сохранения убедиться, что туннель поднялся, и если нет — подобрать рабочий порт', function() { if (busy) return; d.probe = !d.probe; renderMq(); }, busy));
+			genCard.appendChild(row('SNI рукопожатия', sniIn));
+			genCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Пусто — google.com. Меняют, если рукопожатие режут по имени.'));
+			genCard.appendChild(zm.swRow(d.probe, 'Проверять рукопожатие', 'После сохранения убедиться, что туннель поднялся, и если нет — подобрать рабочий порт', function() { if (busy) return; d.probe = !d.probe; renderMq(); }, busy));
 
 			saveBtn.addEventListener('click', function() {
 				if (busy) return;
@@ -64854,7 +64840,40 @@ return view.extend({
 				mqDraft = null;
 				act('masque_autoport', '', 'Подбираем порт MASQUE — перебираем порты Cloudflare');
 			} }, 'Подобрать порт');
-			mqCard.appendChild(E('div', { 'class': 'zm-actions' }, [ saveBtn, pickBtn ]));
+			genCard.appendChild(E('div', { 'class': 'zm-actions' }, [ saveBtn, pickBtn ]));
+			genCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:10px 0 0' }, 'Настройки применяются, когда MASQUE включён.'));
+
+			var impSub = E('div', { 'class': 'zm-mq-sub' });
+			impSub.appendChild(E('h4', {}, 'Конфиг MASQUE'));
+			impSub.appendChild(E('p', { 'class': 'zm-hint' }, 'Готовый конфиг из v2rayNG, Happ, PattNG или usque — панель возьмёт из него ключи, адрес в туннеле, точку входа, порт и SNI. Кнопка «Показать и изменить конфиг» открывает текущие ключи и поля для правки.'));
+			impSub.appendChild(E('div', { 'class': 'zm-actions', 'style': 'margin:10px 0 0' }, [
+				E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { if (busy) return; mqPasteOpen = !mqPasteOpen; renderMq(); } }, mqPasteOpen ? 'Скрыть поле' : 'Вставить конфиг'),
+				E('button', { 'class': 'cbi-button', 'disabled': (busy || !mq.have) ? '' : null, 'click': function() { if (busy) return; mqConfigDlg(); } }, 'Показать и изменить конфиг')
+			]));
+			if (mqPasteOpen) {
+				var mqTa = E('textarea', { 'class': 'zm-config-editor zm-secret-in', 'spellcheck': 'false', 'autocapitalize': 'off', 'rows': '8',
+					'style': 'min-height:170px', 'placeholder': 'Вставьте конфиг целиком — JSON из v2rayNG, Happ, PattNG или usque', 'aria-label': 'Конфиг MASQUE для импорта' });
+				mqTa.value = mqPaste;
+				mqTa.addEventListener('input', function() { mqPaste = mqTa.value; });
+				impSub.appendChild(mqTa);
+				impSub.appendChild(E('p', { 'class': 'zm-hint' }, 'Панель возьмёт из конфига ключи, адрес в туннеле, точку входа, порт и SNI. Маршруты, DNS и локальный прокси не переносятся — панель сама решает, что пускать через туннель.'));
+				impSub.appendChild(E('div', { 'class': 'zm-actions' }, [
+					E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
+						if (busy) return;
+						var t = String(mqPaste || '').trim();
+						if (!t) { zm.toast('Вставьте конфиг в поле выше', 'warning'); return; }
+						mqPaste = ''; mqPasteOpen = false; mqDraft = null;
+						act('masque_import', t, 'Разбираем конфиг и подставляем ключи MASQUE');
+					} }, 'Импортировать')
+				]));
+			}
+			genCard.appendChild(impSub);
+			mqCard.appendChild(genCard);
+
+			// 3. Сторож MASQUE — пересоздание ключей по расписанию и когда связь пропала
+			var wdCard = E('div', { 'class': 'zm-card' });
+			wdCard.appendChild(E('h3', {}, 'Сторож MASQUE'));
+			wdCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 0' }, 'Следит за связью через MASQUE и сам пересоздаёт ключи, когда Cloudflare перестал пускать.'));
 			// Пересоздание ключей по расписанию — то же, что кнопка «Пересоздать MASQUE»
 			var rv = String(mq.recreate || ''), rp = rv.split(':'), rm = rp[0], rn = parseInt(rp[1], 10), rmn = parseInt(rp[2] || '0', 10);
 			var rId = 'off';
@@ -64918,10 +64937,10 @@ return view.extend({
 				rTime.focus();
 			} }, 'Свой интервал');
 			rGrid.appendChild(rTile);
-			mqCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Пересоздание ключей по расписанию'));
-			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Ключи MASQUE пересоздаются сами — как кнопкой «Пересоздать MASQUE». Связь прервётся на пару секунд. Помогает, если Cloudflare перестал пускать.'));
-			mqCard.appendChild(rGrid);
-			mqCard.appendChild(rCustomRow);
+			wdCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Пересоздание ключей по расписанию'));
+			wdCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Ключи MASQUE пересоздаются сами — как кнопкой «Пересоздать MASQUE». Связь прервётся на пару секунд. Помогает, если Cloudflare перестал пускать.'));
+			wdCard.appendChild(rGrid);
+			wdCard.appendChild(rCustomRow);
 			rSync();
 			// Сторож MASQUE: проверяет связь и пересоздаёт ключи, если её нет (как кнопка «Пересоздать MASQUE»)
 			var fx = mq.fix || {}, fxOn = !!fx.on, fxMax = parseInt(fx.max, 10) || 3;
@@ -64941,10 +64960,11 @@ return view.extend({
 					if (v === 'on') setTimeout(refresh, 12000);
 				}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
 			}
-			mqCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Сторож MASQUE'));
-			mqCard.appendChild(zm.swRow(fxOn, 'Пересоздавать, если не работает',
+			var wdSub = E('div', { 'class': 'zm-mq-sub' });
+			wdSub.appendChild(zm.swRow(fxOn, 'Пересоздавать, если не работает',
 				'Раз в 2 минуты проверяет связь через MASQUE. Если связи нет две проверки подряд (вторая — через 15 секунд) — сразу пересоздаёт ключи, как кнопкой «Пересоздать MASQUE».',
 				function() { fxSet(fxOn ? 'off' : 'on'); }, busy || !mq.have));
+			wdCard.appendChild(wdSub);
 			if (fxOn) {
 				var fxKids = [], fxFixing = !!fx.fixing;
 				if (fxFixing) {
@@ -64959,21 +64979,20 @@ return view.extend({
 					fxKids.push(badge('zm-ok', 'связь есть'));
 					fxKids.push(E('span', { 'style': 'opacity:.7' }, 'проверено в ' + fxClock(fxLast)));
 				}
-				mqCard.appendChild(E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label', 'style': 'min-width:60px' }, 'Сторож'),
+				wdCard.appendChild(E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label', 'style': 'min-width:60px' }, 'Сторож'),
 					E('span', { 'style': 'display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap' }, fxKids) ]));
-				if (fxTries >= fxMax) mqCard.appendChild(E('div', { 'class': 'zm-actions', 'style': 'margin:4px 0 0' }, [
+				if (fxTries >= fxMax) wdCard.appendChild(E('div', { 'class': 'zm-actions', 'style': 'margin:4px 0 0' }, [
 					E('button', { 'class': 'cbi-button', 'click': function() {
 						zm.steerAction('mqfix_reset', '').then(function() { zm.toast('Попытки сброшены', 'info'); refresh(); });
 					} }, 'Попробовать снова')
 				]));
 				var fxLog = (fx.log || []).slice(-3).reverse();
-				if (fxLog.length) mqCard.appendChild(E('div', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' }, fxLog.map(function(l) {
+				if (fxLog.length) wdCard.appendChild(E('div', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' }, fxLog.map(function(l) {
 					var lt = parseInt(l.t, 10) || 0, ld = new Date(lt * 1000);
 					return E('div', {}, [ ('0' + ld.getDate()).slice(-2) + '.' + ('0' + (ld.getMonth() + 1)).slice(-2) + ' ' + fxClock(lt) + ' — ' + l.text ]);
 				})));
 			}
-			if (!mq.have) mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' }, 'Ключи MASQUE ещё не получены — настройки сохранятся и применятся, когда ключи появятся.'));
-			else if (!mq.on) mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' }, 'MASQUE сейчас выключен — настройки применятся, когда вы его включите.'));
+			mqCard.appendChild(wdCard);
 			sync();
 		}
 
@@ -74110,6 +74129,15 @@ html.zm-theme-dark .zm-wn-list li { background: rgba(255,255,255,.05); }
 .zm-mq-i { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 9px 12px; border-radius: 10px; border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.06); }
 .zm-mq-k { font-size: 11px; letter-spacing: .04em; text-transform: uppercase; opacity: .6; }
 .zm-mq-v { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.zm-mq-wrap { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+#zmw-view .zm-mq-wrap > .zm-card { margin: 0 !important; }
+html[data-zm-dens="c"] #zmw-view .zm-mq-wrap > .zm-card + .zm-card { margin-top: 0 !important; }
+html[data-zm-dens="c"] #zmw-view .zm-mq-wrap { gap: 10px; }
+.zm-mq-sub { margin: 16px 0 0; padding: 14px 0 0; border-top: 1px solid rgba(127,127,127,.22); }
+.zm-mq-sub > h4 { margin: 0 0 4px !important; }
+.zm-mq-info.zm-mq-info-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 900px) { .zm-mq-info.zm-mq-info-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 600px) { .zm-mq-info.zm-mq-info-3 { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 600px) { .zm-mq-info { grid-template-columns: minmax(0, 1fr); } }
 .zm-st-secdel { margin-top: 16px; }
 .zm-st-ext-link { font-size: 13px; color: inherit; opacity: .75; text-decoration: underline; text-underline-offset: 2px; }
