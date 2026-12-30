@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.170
+# Version: 5.175
 ZM_VERSION_EOF
 set -e
 
@@ -1606,7 +1606,6 @@ _st_sub_curl() { _zmL steer2 && _st_sub_curl "$@"; }
 _st_sub_via_clear() { _zmL steer2 && _st_sub_via_clear "$@"; }
 _st_sub_auto_set() { _zmL steer2 && _st_sub_auto_set "$@"; }
 do_steer_engine() { _zmL steer2 && do_steer_engine "$@"; }
-do_steer_engine_ver() { _zmL steer2 && do_steer_engine_ver "$@"; }
 steer_sub_status() { _zmL steer2 && steer_sub_status "$@"; }
 steer_sub_tcp() { _zmL steer2 && steer_sub_tcp "$@"; }
 _st_bind() { _zmL steer2 && _st_bind "$@"; }
@@ -7072,8 +7071,6 @@ STL_PLUG="${STL_PLUG:-/usr/lib/steer/plugins}"
 STL_PLUG_RETRY="$ST_DIR/plug.retry"
 STL_SEED_SPEC='{"version":2,"outputs":{"direct":{"kind":"direct"}}}'
 STL_MIN="2.0.0"
-STL_LEGACY="2.0.5"
-STL_PIN="$ST_DIR/engine.pin"
 # Версия net1, которую требует ядро. В релизном version.json таких полей нет
 # (ни net1_min, ни net1_core — проверено на 2.7.8), поэтому нижняя граница берётся
 # по ядру из CHANGELOG steer:
@@ -7372,13 +7369,7 @@ _stl_net1_min() {
 
 _stl_net1_core() { printf '%s' "$STL_NET1_CORE"; }
 
-_stl_pin() { local v; v="$(head -n1 "$STL_PIN" 2>/dev/null)"; _stl_ver_ok "$v" && echo "$v"; }
-
-stl_latest() {
-	local p
-	p="$(_stl_pin)" && { echo "$p"; return 0; }
-	stl_latest_real
-}
+stl_latest() { stl_latest_real; }
 
 stl_latest_real() {
 	local v="" f u
@@ -9675,9 +9666,9 @@ steer_action() {
 			esac
 			( _st_bind "$w"; steer_action "$action" "$mode" ); return $? ;;
 	esac
-	case "$action" in diag|wfix_tick|explain|lists_bg|lists_cron|engine_latest) ;; *) rm -f "$ST_VPN_PROBE" ;; esac
+	case "$action" in diag|wfix_tick|explain|lists_bg|lists_cron) ;; *) rm -f "$ST_VPN_PROBE" ;; esac
 	case "$action" in
-		install|engine_ver|apply|start|stop|remove|warp_restart|warp_endpoint|warp_recreate|lists|engine|warp_setup|warp_fix|warp_fixkeys|warp_own|warp_mode|warp_iface|ext_pick|warp_pick|warp_remove|onfail|dnsmode|realip|cttl|torrent|quic|lan_set)
+		install|apply|start|stop|remove|warp_restart|warp_endpoint|warp_recreate|lists|engine|warp_setup|warp_fix|warp_fixkeys|warp_own|warp_mode|warp_iface|ext_pick|warp_pick|warp_remove|onfail|dnsmode|realip|cttl|torrent|quic|lan_set)
 			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
 			case "$action" in warp_iface|ext_pick|warp_restart|warp_mode|warp_own) _job_alive awg && { echo '{"error":"на вкладке AmneziaWG идёт операция — дождитесь её окончания"}'; return 1; } ;; esac
 			[ "$action" = remove ] || [ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
@@ -9773,13 +9764,7 @@ steer_action() {
 							job_start steer do_steer_warp_pick order "$mode" ;;
 						*) echo '{"error":"неизвестный режим"}'; return 1 ;;
 					esac ;;
-				install)
-					case "$mode" in ''|latest|legacy) ;; *) echo '{"error":"неизвестная версия ядра"}'; return 1 ;; esac
-					job_start steer do_steer_install "$mode" ;;
-				engine_ver)
-					case "$mode" in latest|legacy) ;; *) echo '{"error":"неизвестная версия ядра"}'; return 1 ;; esac
-					_st_installed || { echo '{"error":"Steer ещё не установлен"}'; return 1; }
-					job_start steer do_steer_engine_ver "$mode" ;;
+				install)       job_start steer do_steer_install ;;
 				apply|start)   job_start steer do_steer_apply ;;
 				stop)          job_start steer do_steer_stop ;;
 				remove)        job_start steer do_steer_remove ;;
@@ -10062,12 +10047,6 @@ steer_action() {
 			rm -f "$ST_MQFIX_STATE"; printf '{"ok":true}\n' ;;
 		wfix_reset)
 			rm -f "$ST_WFIX_STATE"; printf '{"ok":true}\n' ;;
-		engine_latest)
-			w=""
-			if [ -s "$STL_CACHE" ]; then w="$(head -n1 "$STL_CACHE")"
-			else w="$(_zm_tmo 10 stl_latest_real 2>/dev/null | head -n1)"; fi
-			_stl_ver_ok "$w" || w=""
-			printf '{"latest":"%s","legacy":"%s"}\n' "$w" "$STL_LEGACY" ;;
 		warp_own_get)
 			local of="$ST_WARP_OWN"
 			[ -s "$of" ] || of="$ST_WARP_OWN_KEEP"
@@ -11747,7 +11726,7 @@ _tg_fresh_tag() {
 _zm_pkg_reg_drop() {
 	local p="$1"
 	if [ "$PKG" = apk ]; then
-		[ -f /etc/apk/world ] && sed -i "/^$p\$/d; /^$p[<>=~]/d" /etc/apk/world 2>/dev/null
+		[ -f /etc/apk/world ] && sed -i "/^$p\$/d; /^${p}[<>=~]/d" /etc/apk/world 2>/dev/null
 	else
 		rm -f "/usr/lib/opkg/info/$p".* 2>/dev/null
 		if [ -f /usr/lib/opkg/status ]; then
@@ -14196,6 +14175,22 @@ _bk_ids() { ls "$BK_DIR" 2>/dev/null | sed -n 's/^\([0-9]\{8\}-[0-9]\{6\}[0-9a-z
 
 _bk_id_ok() { case "$1" in ''|*[!0-9a-z-]*) return 1 ;; esac; [ -f "$BK_DIR/$1.zmb" ]; }
 
+# Имя копии: не длиннее 60 байт и без обрыва многобайтного символа
+# (busybox cut -c режет по байтам, поэтому границу считаем сами).
+_bk_tname() {
+	awk 'BEGIN { for (k = 128; k < 256; k++) o[sprintf("%c", k)] = k }
+		{
+			s = $0; n = length(s); i = 1
+			while (i <= n) {
+				c = substr(s, i, 1); v = (c in o) ? o[c] : 0
+				w = (v < 128) ? 1 : (v < 224) ? 2 : (v < 240) ? 3 : 4
+				if (i + w - 1 > n || i + w - 1 > 60) break
+				i += w
+			}
+			print substr(s, 1, i - 1)
+		}'
+}
+
 _bk_make() {
 	local kind="$1" name="$2" reason="$3" id w comps c n raw free sz st tmp dst t
 	mkdir -p "$BK_DIR" "$JOBS_DIR"
@@ -14228,7 +14223,7 @@ _bk_make() {
 		echo "id=$id"
 		echo "at=$(date +%s)"
 		echo "kind=$kind"
-		printf 'name=%s\n' "$(printf '%s' "$name" | tr -d '\000-\037' | cut -c 1-60)"
+		printf 'name=%s\n' "$(printf '%s' "$name" | tr -d '\000-\037' | _bk_tname)"
 		printf 'reason=%s\n' "$reason"
 		echo "panel=$ZM_VERSION"
 		echo "owrt=$(. /etc/openwrt_release 2>/dev/null; echo "$DISTRIB_RELEASE")"
@@ -14594,7 +14589,6 @@ do_backup_restore() {
 	_bk_samehw || hw=""
 	BK_PROTECT="$id"
 	_rb_say "Сохраняем текущее состояние — на случай, если передумаете"
-	cp -f "$BK_W/manifest" "$BK_RUN.restore.manifest" 2>/dev/null
 	if _bk_make safety "" "перед восстановлением"; then
 		echo "   ✓ Копия «перед восстановлением» сохранена ($(_bk_kb $(( (BK_SIZE + 1023) / 1024 ))))"
 	else
@@ -14778,7 +14772,7 @@ _bk_b64dec() {
 }
 
 _bk_put() {
-	local f="$BK_UP.zmb" m id k ow m2
+	local f="$BK_UP.zmb" m id k m2
 	[ -s "$BK_UP" ] || { echo '{"error":"файл не загрузился — попробуйте ещё раз"}'; return 1; }
 	_bk_b64_ok || { rm -f "$BK_UP"; echo '{"error":"на роутере нет ucode и base64 — загрузить файл не получится"}'; return 1; }
 	_bk_b64dec "$BK_UP" "$f"
@@ -14809,7 +14803,7 @@ _bk_put() {
 }
 
 backup_action() {
-	local a="$1" v="$2" j id
+	local a="$1" v="$2" j
 	case "$a" in create) ;; *) v="$(printf '%s' "$v" | tr -d ' \t\r\n')" ;; esac
 	case "$a" in
 		list) backup_list ;;
@@ -14833,7 +14827,9 @@ backup_action() {
 			rm -f "$BK_DIR/$v.zmb" "$BK_DIR/$v.meta"
 			_bk_keepd
 			printf '{"ok":true}\n' ;;
-		put) _bk_put ;;
+		put)
+			_job_running backup && { echo '{"error":"идёт работа с копиями — дождитесь её окончания"}'; return 1; }
+			_bk_put ;;
 		*) echo '{"error":"неизвестное действие"}'; return 1 ;;
 	esac
 }
@@ -20227,7 +20223,7 @@ _zm_cancel_one() {
 		install_zapret) _nochange_restore zapret >> "$log" 2>&1 ;;
 		install_zapret2) _nochange_restore zapret2 >> "$log" 2>&1 ;;
 		awg|mixomo_warp) ip link del "$AWG_TEST_IF" >/dev/null 2>&1; rm -f "$AWG_RUN/try.conf" ;;
-		backup) rm -rf "$BK_RUN".op.* "$BK_RUN".mk.* "$BK_DIR"/.*.part "$BK_DIR"/.mk.*; rmdir "$BK_RUN.lock" 2>/dev/null; /etc/init.d/cron start >/dev/null 2>&1 ;;
+		backup) rm -rf "$BK_RUN".op.* "$BK_RUN".mk.* "$BK_RUN".col.* "$BK_RUN".sum.* "$BK_RUN".inf.* "$BK_RUN".ua.* "$BK_RUN".ub.* "$BK_RUN".net "$BK_UP" "$BK_UP".* "$BK_DIR"/.*.part "$BK_DIR"/.mk.*; rmdir "$BK_RUN.lock" 2>/dev/null; /etc/init.d/cron start >/dev/null 2>&1 ;;
 	esac
 }
 
@@ -31838,7 +31834,7 @@ do_versions_refresh() {
 		j="$(tgws_status)"
 		add "$(_ver_item sTGWS "$(_jf "$j" '@.version')" "$(_jf "$j" '@.latest')")"
 	fi
-	stl_present && add "$(_ver_item 'Ядро steer' "$(stl_version)" "$(_stl_pin || _vl stl_latest)")"
+	stl_present && add "$(_ver_item 'Ядро steer' "$(stl_version)" "$(_vl stl_latest)")"
 	_fk_ours && add "$(_ver_item Forkozz "$(_fk_version)" "$(_vl _fk_latest)")"
 	local v
 	[ -n "$ZM_VER_LOCAL" ] || [ -n "$(_ver_feed_latest busybox)" ] || [ -n "$(_zm_busy_job)" ] || { $UPDATE >/dev/null 2>&1; }
@@ -37370,8 +37366,7 @@ _stl_upd_hint() {
 	local cur new need="$1"
 	cur="$(stl_version)"
 	new="$([ -s "$STL_CACHE" ] && head -n 1 "$STL_CACHE")"
-	if [ -n "$(_stl_pin)" ]; then echo "В закреплённом ядре steer ${cur:-$STL_LEGACY} этого нет — есть в последней версии (Steer → «Сменить версию»)"
-	elif _stl_ver_ok "$new" && _stl_ver_ok "$cur" && _st_ver_lt "$cur" "$new" && { [ -z "$need" ] || ! _st_ver_lt "$new" "$need"; }; then
+	if _stl_ver_ok "$new" && _stl_ver_ok "$cur" && _st_ver_lt "$cur" "$new" && { [ -z "$need" ] || ! _st_ver_lt "$new" "$need"; }; then
 		echo "Обновите ядро steer до $new"
 	elif [ -n "$need" ] && _stl_ver_ok "$cur" && ! _st_ver_lt "$cur" "$need"; then echo "Подробности — в журнале Steer"
 	elif [ -n "$need" ]; then echo "Заработает само с ядром steer ${need%.0} — сейчас стоит ${cur:-старое}"
@@ -37942,18 +37937,17 @@ _st_spec_foreign() {
 }
 
 _st_install_steer() {
-	local want cur feat="$*" p pin STL_PURGE=""
-	cur="$(stl_version)"; pin="$(_stl_pin)"
-	if [ -n "$STL_MODS_ONLY" ] && stl_v2 && { [ -z "$pin" ] || [ "$cur" = "$pin" ]; }; then want="$cur"; else want="$(stl_latest)"; fi
-	[ -z "$pin" ] && stl_v2 && _st_ver_lt "$want" "$cur" && want="$cur"
-	stl_present && [ "$cur" != "$want" ] && { [ -n "$pin" ] || { [ -n "$STL_SWITCH" ] && stl_v2 && { _st_ver_lt "$cur" 2.1.0 || _st_ver_lt "$want" "$cur"; }; }; } && STL_PURGE=1
+	local want cur feat="$*" p STL_PURGE=""
+	cur="$(stl_version)"
+	if [ -n "$STL_MODS_ONLY" ] && stl_v2; then want="$cur"; else want="$(stl_latest)"; fi
+	stl_v2 && _st_ver_lt "$want" "$cur" && want="$cur"
+	stl_present && [ "$cur" != "$want" ] && [ -n "$STL_SWITCH" ] && stl_v2 && { _st_ver_lt "$cur" 2.1.0 || _st_ver_lt "$want" "$cur"; } && STL_PURGE=1
 	[ -z "$feat" ] && [ -s "$ST_SUB" ] && feat="$(_st_sub_feats)"
 	if stl_v2 && [ "$cur" = "$want" ] && _st_feats_ok $feat; then
-		if [ -n "$pin" ]; then _rb_say "Ядро steer $cur уже стоит — версия закреплена, обновлений не ищем"
-		else _rb_say "Ядро steer уже последней версии: $cur"; fi
+		_rb_say "Ядро steer уже последней версии: $cur"
 		return 0
 	fi
-	if [ -n "$STL_PURGE" ]; then _rb_say "Ядро steer $cur — меняем на $want$([ -n "$pin" ] && echo ' (закреплённая версия, без обновлений)')"
+	if [ -n "$STL_PURGE" ]; then _rb_say "Ядро steer $cur — меняем на $want"
 	elif stl_present && ! stl_v2; then _rb_say "Ядро steer $cur — переводим на $want"
 	elif stl_present && [ "$cur" != "$want" ]; then _rb_say "Ядро steer $cur — обновляем до $want"
 	elif stl_v2; then _rb_say "Ставим модули ядра steer $cur для протоколов подписки — само ядро не трогаем"; fi
@@ -41538,14 +41532,6 @@ _st_selfcheck0() {
 	return $bad
 }
 
-_st_pin_set() {
-	case "$1" in
-		legacy) mkdir -p "$ST_DIR"; echo "$STL_LEGACY" > "$STL_PIN" ;;
-		latest) rm -f "$STL_PIN" ;;
-	esac
-	return 0
-}
-
 do_steer_install() {
 	local blk rc
 	_st_phase install
@@ -41562,8 +41548,7 @@ do_steer_install() {
 	esac
 	_ensure_deps
 	mkdir -p "$ST_DIR"
-	_st_pin_set "$1"
-	[ "$1" = legacy ] && _rb_say "Ставим ядро steer $STL_LEGACY — версия закрепляется, обновлений панель искать не будет"
+	rm -f "$ST_DIR/engine.pin"
 	_st_phase pkgs
 	STL_SWITCH=1; _st_install_steer; rc=$?; STL_SWITCH=""
 	[ "$rc" = 0 ] || return 1
@@ -42491,7 +42476,7 @@ steer_status() {
 	_st_heal_list
 	ZM_STL_CACHE=1; STL_ST_J=""
 	stl_present && STL_ST_J="$(_stl_ctl_json 10 status)"
-	local running=false phase="" blk colo="" warp_up=false installed=false ver="" run=false chans=0 dns=false pin="" newest=""
+	local running=false phase="" blk colo="" warp_up=false installed=false ver="" run=false chans=0 dns=false
 	local host="" port="" hs="" age="" rx=0 tx=0 off=false svc="" id sel=" " skip w k r
 	_st_running && running=true
 	[ -f "$ST_PHASE_FILE" ] && phase=$(cat "$ST_PHASE_FILE")
@@ -42571,8 +42556,6 @@ steer_status() {
 		: > "$JOBS_DIR/steer.latest.try"
 		( stl_latest_real >/dev/null 2>&1 & )
 	fi
-	pin="$(_stl_pin)"; newest="$latest"
-	[ -n "$pin" ] && latest="$pin"
 	if [ "$run" = true ] && _st_owns "steer-spec" && stl_state "$vexit"; then
 		failed="$STL_FAILED"
 		[ "$vexit" = vpn ] || [ "$vexit" = iface ] || [ "$failed" = true ] || active="$STL_DEV"
@@ -42594,13 +42577,13 @@ steer_status() {
 		_st_vpn_live; case $? in 0) vlive=true ;; 1) vlive=false ;; esac
 	fi
 	local svwhy="" svage=null
-	printf '{"running":%s,"phase":"%s","blocker":"%s","installed":%s,"stopped":%s,"version":"%s","steer_running":%s,"channels":%s,"warp_up":%s,"warp_colo":"%s","warp_host":"%s","warp_port":"%s","warp_hs_age":"%s","warp_rx":%s,"warp_tx":%s,"autorestart":"%s","dns_conflict":%s,"doh":"%s","doh_mode":"%s","exit":"%s","vpn_up":%s,"vpn_live":%s,"has_sub":%s,"sub_label":"%s","latest":"%s","ext":%s,"warp_on":%s,"warp_mode":"%s","warp_iface":"%s","warp_pick":"%s","onfail":"%s","warp_own_saved":%s,"tunnels":%s,"warp_active":"%s","catalog":%s,"wfix":%s,"lists_via":%s,"sub_via":%s,"sub_via_why":"%s","sub_via_age":%s,"lists":%s,"failopen":%s,"warp_failed":%s,"hosts_extra":%s,"dnsmode":"%s","realip":"%s","cttl":%s,"torrent":"%s","quic":"%s","devices":[%s],"services":[%s],"main_name":"%s","main_off":%s,"exit_want":"%s","main_tun":%s,"main_over":"%s","order":[%s],"sec_max":%s,"sec_vpn_max":%s,"sections":[%s],"awg_by_steer":%s,"awg_other":%s,"xsets":[%s],"pin":"%s","newest":"%s","legacy":"%s","main_vpn":%s,"nopq":{"mode":"%s","auto":"%s","on":%s},"masque":%s,"iface_probes":%s}\n' \
+	printf '{"running":%s,"phase":"%s","blocker":"%s","installed":%s,"stopped":%s,"version":"%s","steer_running":%s,"channels":%s,"warp_up":%s,"warp_colo":"%s","warp_host":"%s","warp_port":"%s","warp_hs_age":"%s","warp_rx":%s,"warp_tx":%s,"autorestart":"%s","dns_conflict":%s,"doh":"%s","doh_mode":"%s","exit":"%s","vpn_up":%s,"vpn_live":%s,"has_sub":%s,"sub_label":"%s","latest":"%s","ext":%s,"warp_on":%s,"warp_mode":"%s","warp_iface":"%s","warp_pick":"%s","onfail":"%s","warp_own_saved":%s,"tunnels":%s,"warp_active":"%s","catalog":%s,"wfix":%s,"lists_via":%s,"sub_via":%s,"sub_via_why":"%s","sub_via_age":%s,"lists":%s,"failopen":%s,"warp_failed":%s,"hosts_extra":%s,"dnsmode":"%s","realip":"%s","cttl":%s,"torrent":"%s","quic":"%s","devices":[%s],"services":[%s],"main_name":"%s","main_off":%s,"exit_want":"%s","main_tun":%s,"main_over":"%s","order":[%s],"sec_max":%s,"sec_vpn_max":%s,"sections":[%s],"awg_by_steer":%s,"awg_other":%s,"xsets":[%s],"main_vpn":%s,"nopq":{"mode":"%s","auto":"%s","on":%s},"masque":%s,"iface_probes":%s}\n' \
 		"$running" "$(esc "$phase")" "$(esc "$blk")" "$installed" "$off" "$(esc "$ver")" "$run" "${chans:-0}" "$warp_up" "$(esc "$colo")" \
 		"$(esc "$host")" "$(esc "$port")" "$age" "${rx:-0}" "${tx:-0}" "$(_st_cron_get)" "$dns" "$doh" "$(_doh_force_mode)" \
 		"$vexit" "$vup" "$vlive" "$vsub" "$(esc "$(_st_sub_label)")" "$(esc "$latest")" "$ext" "$won" "$(_st_warp_modename)" "$(esc "$(_st_ext_if)")" "$(_st_warp_pick)" "$(_st_onfail)" "$(_st_own_saved && echo true || echo false)" "$(_st_tunnels_json)" "$active" "$(_st_cat_json)" "$(_st_wfix_json)" "$([ -f "$ST_DIR/lists.via" ] && echo true || echo false)" false "$(esc "$svwhy")" "$svage" "$(_st_lists_json)" "$failed" "$wfail" "$(_hosts_extra)" "$(_st_dnsmode)" "$(_st_realip)" "$(_st_cttl)" "$(_st_torrent)" "$(_st_quic)" "$(_st_devs_json)" "$svc" "$(esc "$(_st_sec_name main)")" "$(_st_sec_off main && echo true || echo false)" "$(esc "$(cat "$ST_DIR/exit" 2>/dev/null)")" "$mtun" "$(_st_sec_over main)" "$(_st_order_json)" "$ST_SEC_MAX" "$ST_SEC_VPN_MAX" "$(_st_secs_json)" \
 		"$(_st_owns "pkg kmod-amneziawg" || _st_owns "pkg amneziawg-tools" && echo true || echo false)" \
 		"$(uci -q -X show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.proto='amneziawg'\$/\1/p" | grep -cvE '^zmwarp[0-9]*$')" \
-		"$(_st_xsets_json)" "$(esc "$pin")" "$(esc "$newest")" "$STL_LEGACY" \
+		"$(_st_xsets_json)" \
 		"$([ "$vexit" = vpn ] && [ "$vsub" = true ] && _st_sec_with main _st_sec_vpn_json || echo null)" \
 		"$(_st_nopq_mode)" "$(esc "$(head -n1 "$ST_NOPQ_AUTO" 2>/dev/null)")" "$(_st_nopq_have && echo true || echo false)" "$(_st_masque_status_json)" "$iface_probes"
 }
@@ -44599,35 +44582,6 @@ _st_sub_auto_set() {
 	printf '{"ok":true}\n'
 }
 
-do_steer_engine_ver() {
-	local was rc
-	_st_phase pkgs
-	rm -f "$ST_STOP_FLAG"
-	_st_installed || { echo "ОШИБКА: Steer ещё не установлен"; return 1; }
-	[ -n "$(_st_blocker)" ] && { echo "ОШИБКА: настройку ядра steer сейчас ведёт не Zapret Manager"; return 1; }
-	was="$(_stl_pin)"
-	_st_pin_set "$1"
-	[ "$1" = latest ] && rm -f "$STL_CACHE" "$JOBS_DIR/steer.latest.try"
-	_ensure_deps
-	STL_SWITCH=1; _st_install_steer; rc=$?
-	if [ "$rc" != 0 ]; then
-		if [ -n "$was" ]; then _st_pin_set legacy; else _st_pin_set latest; fi
-		if ! stl_present; then
-			_rb_warn "Новое ядро steer не встало — возвращаем прежнее"
-			_st_install_steer || echo "!! Ядро steer не встало — переустановите Steer, когда появится интернет"
-		fi
-		STL_SWITCH=""
-		stl_present && [ ! -f "$ST_OFF" ] && _st_work && _st_apply >/dev/null 2>&1
-		return 1
-	fi
-	STL_SWITCH=""
-	if [ ! -f "$ST_OFF" ] && _st_work; then
-		_st_phase rules
-		_st_apply || return 1
-	fi
-	if [ "$1" = legacy ]; then _rb_say "Готово: ядро steer $(stl_version), версия закреплена — обновлений не будет"
-	else _rb_say "Готово: ядро steer $(stl_version) — обновления панель найдёт сама"; fi
-}
 
 do_steer_engine() {
 	_st_phase pkgs
@@ -56042,7 +55996,7 @@ function riNote(items, sel) {
 function svcCard(o) {
 	var ic = svcIco(o.name, o.key);
 	var on = o.on || o.inc;
-	return E('div', { 'class': 'zm-svc' + (on ? ' zm-svc-on' : '') + (o.inc && !o.on ? ' zm-svc-inc' : '') + (o.cls ? ' ' + o.cls : ''), 'title': o.title || (o.inc && !o.on ? 'Входит в «Всё сразу» (Russia inside)' : (typeof o.name === 'string' ? o.name : '')), 'click': o.right ? o.click : null }, [
+	return E('div', { 'class': 'zm-svc' + (on ? ' zm-svc-on' : '') + (o.inc && !o.on ? ' zm-svc-inc' : '') + (o.cls ? ' ' + o.cls : '') + (o.click ? ' zm-svc-clk' : ''), 'title': o.title || (o.inc && !o.on ? 'Входит в «Всё сразу» (Russia inside)' : (typeof o.name === 'string' ? o.name : '')), 'click': o.click || null }, [
 		E('div', { 'class': 'zm-svc-ico', 'style': 'background:' + (o.color || ic.color) }, o.ico || ic.ico),
 		E('div', { 'class': 'zm-svc-text' }, [ E('div', { 'class': 'zm-svc-name' }, svcTx(o.name)), o.inc && !o.on ? E('div', { 'class': 'zm-svc-sub' }, 'входит в «Всё сразу»') : o.sub ? E('div', { 'class': 'zm-svc-sub' }, svcTx(o.sub)) : E([]) ]),
 		o.extra || E([]),
@@ -61796,7 +61750,6 @@ return view.extend({
 			else if (/^sub_/.test(lastAction)) msg = 'Готово';
 			else if (lastAction === 'devs_set') msg = 'Готово, выбор устройств применён';
 			else if (lastAction === 'engine') msg = 'Движок Steer обновлён';
-			else if (lastAction === 'engine_ver') msg = 'Версия ядра steer сменена';
 			else if (lastAction === 'masque_set') msg = 'Настройки MASQUE сохранены и применены';
 			else if (lastAction === 'masque_autoport') msg = 'Порт MASQUE подобран';
 			else if (lastAction === 'masque_import') msg = 'Ключи MASQUE взяты из конфига';
@@ -61871,40 +61824,9 @@ return view.extend({
 				lastAction = action;
 				data.running = true;
 				setTimeout(function() { try { logEl.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {} }, 50);
-				data.phase = action === 'install' ? 'pkgs' : action === 'remove' ? 'remove' : /^(warp_|ext_)/.test(action) ? 'warp' : /^sub_/.test(action) ? 'sub' : action === 'engine' || action === 'engine_ver' ? 'pkgs' : 'rules';
+				data.phase = action === 'install' ? 'pkgs' : action === 'remove' ? 'remove' : /^(warp_|ext_)/.test(action) ? 'warp' : /^sub_/.test(action) ? 'sub' : action === 'engine' ? 'pkgs' : 'rules';
 				follow();
 			}).catch(function() { if (done) done(false); zm.toast('Роутер не ответил', 'error'); });
-		}
-
-		function engineDlg(sw) {
-			var leg = String(data.legacy || '2.0.5'), cur = String(data.version || ''), pinned = !!data.pin;
-			var nv = data.newest && data.newest !== leg ? String(data.newest) : '';
-			var isLeg = sw && pinned, isNew = sw && !pinned;
-			if (isNew && !nv) nv = cur;
-			if (!nv && !engineDlg.tried) {
-				engineDlg.tried = true;
-				return zm.steerAction('engine_latest', '').then(function(r) {
-					if (r && r.latest && r.latest !== leg) data.newest = r.latest;
-				}, function() {}).then(function() {
-					engineDlg.tried = false;
-					return engineDlg(sw);
-				});
-			}
-			return zm.dialog({
-				wide: true,
-				title: sw ? 'Сменить версию ядра steer' : 'Какое ядро steer поставить?',
-				intro: sw ? 'Сейчас стоит ' + (cur || '—') + (pinned ? ', версия закреплена.' : '.') : 'Выбор можно поменять потом — кнопкой «Сменить версию» в карточке Steer.',
-				blocks: [
-					{ type: 'cards', id: 'v', value: sw ? (pinned ? 'latest' : 'legacy') : 'latest', options: [
-						{ id: 'latest', label: nv ? 'Steer ' + nv : 'Последняя', sub: isNew ? 'стоит сейчас' + (cur && cur !== nv ? ' · ' + cur : '') : nv ? 'последняя версия' : 'новая версия', badge: isNew ? 'Стоит сейчас' : 'Рекомендуем', disabled: isNew,
-							points: [ 'Все возможности панели и свежие исправления', 'Протоколы ставятся плагинами — меньше места', 'Панель сама находит обновления' ] },
-						{ id: 'legacy', label: 'Steer ' + leg, sub: isLeg ? 'стоит сейчас' : 'прежняя версия', badge: isLeg ? 'Стоит сейчас' : 'Без обновлений', tone: 'warn', disabled: isLeg,
-							points: [ 'Версия до перехода на плагины', 'Закрепляется — обновлений не будет', 'Нет «Торренты», «QUIC» и исправлений\u00a02.1' ] }
-					] },
-					sw ? { type: 'note', text: 'Ядро снимется и встанет начисто — минута-две без туннеля. Подписка, сервисы и настройки Steer сохранятся.' } : null
-				],
-				okText: sw ? 'Сменить' : 'Установить'
-			}).then(function(v) { return v && v.v ? v.v : null; });
 		}
 
 		function warpUsers() { return secIds().filter(function(id) { return id === 'main' ? data.exit !== 'vpn' && data.exit !== 'iface' && data.exit !== 'masque' : (secObj(id) || {}).kind === 'warp'; }); }
@@ -62351,7 +62273,7 @@ return view.extend({
 			setCard.appendChild(E('p', { 'class': 'zm-hint' }, ct
 				? 'Адрес сервиса остаётся в туннеле не меньше ' + (ct >= 3600 ? 'часа' : ct / 60 + ' минут') + ' после DNS-ответа. Помогает, если приложение (Instagram, YouTube) подвисает раз в минуту: оно держит адрес дольше, чем живёт DNS-ответ, и уходило мимо туннеля.'
 				: 'Адрес сервиса живёт в туннеле столько, сколько разрешает DNS-ответ (часто минуту). Если приложение подвисает — поставьте 5 или 15 минут.'));
-			var v21 = !data.version || !verLt(String(data.version), '2.1.0'), need = v21 ? '' : data.pin ? ' В закреплённом ядре steer ' + data.version + ' этого нет — есть в последней версии («Сменить версию» в карточке Steer).' : ' Нужно ядро steer 2.1 — обновите его в карточке ядра.';
+			var v21 = !data.version || !verLt(String(data.version), '2.1.0'), need = v21 ? '' : ' Нужно ядро steer 2.1 — обновите его в карточке ядра.';
 			var tor = data.torrent || 'allow';
 			if (tor !== 'allow') zm.torrentWarnAuto();
 			var srsTor = !!data.version && !verLt(String(data.version), '2.8.3');
@@ -62436,7 +62358,7 @@ return view.extend({
 					info('Исключения', nd ? nd + ' ' + plural(nd, 'адрес', 'адреса', 'адресов') : 'нет'),
 					info('Мимо Steer', nb ? nb + ' ' + plural(nb, 'устройство', 'устройства', 'устройств') : 'нет устройств'),
 					data.doh ? info('Шифрованный DNS', DOHN[data.doh] || data.doh) : E([]),
-					info('Ядро steer', (data.version || '—') + (data.pin ? ' · закреплена' : '') + (!data.ext && data.version ? ' · ' + (data.pin ? 'нужны модули' : 'нужно обновить') : ''))
+					info('Ядро steer', (data.version || '—') + (!data.ext && data.version ? ' · нужно обновить' : ''))
 				])
 			]);
 		}
@@ -62501,8 +62423,7 @@ return view.extend({
 				}
 				var newer = data.latest && data.version && verLt(data.version, data.latest);
 				mainCard.appendChild(row('Версия Steer', E('span', { 'style': 'display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap' }, [
-					E('span', {}, (data.version || '—') + (newer ? ' · доступна ' + data.latest : (!data.ext && data.version ? ' · ' + (data.pin ? 'нужны модули' : 'ядро нужно обновить') : ''))),
-					data.pin ? badge('zm-warn', 'закреплена · без обновлений') : E([])
+					E('span', {}, (data.version || '—') + (newer ? ' · доступна ' + data.latest : (!data.ext && data.version ? ' · ядро нужно обновить' : '')))
 				])));
 			}
 
@@ -62521,9 +62442,7 @@ return view.extend({
 			if (!data.installed) {
 				mainCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': function() {
-						engineDlg(false).then(function(v) {
-							if (v) act('install', v, v === 'legacy' ? 'Устанавливаем Steer ' + (data.legacy || '2.0.5') + ' — это займёт пару минут' : 'Устанавливаем Steer — это займёт пару минут');
-						});
+						act('install', 'latest', 'Устанавливаем Steer — это займёт пару минут');
 					} }, 'Установить')
 				]));
 				mainCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Ставится ядро steer — около минуты. Потом во вкладке «Подключение» выберите, через что пускать сервисы: VPN или WARP.'));
@@ -62540,12 +62459,7 @@ return view.extend({
 				});
 			}
 			if ((data.latest && data.version && verLt(data.version, data.latest)) || (data.version && !data.ext))
-				actions.push(E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { act('engine', '', data.pin ? 'Ставим модули ядра steer' : 'Обновляем движок Steer'); } }, data.pin ? 'Поставить модули' : 'Обновить движок'));
-			actions.push(E('button', { 'class': 'cbi-button', 'title': 'Последняя версия с обновлениями или ' + (data.legacy || '2.0.5') + ' без обновлений', 'click': function() {
-				engineDlg(true).then(function(v) {
-					if (v) act('engine_ver', v, v === 'legacy' ? 'Меняем ядро на steer ' + (data.legacy || '2.0.5') : 'Ставим последнюю версию ядра steer');
-				});
-			} }, 'Сменить версию'));
+				actions.push(E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { act('engine', '', 'Обновляем движок Steer'); } }, 'Обновить движок'));
 			actions.push(E('button', { 'class': 'cbi-button cbi-button-remove', 'click': function() {
 				zm.dialog({ title: 'Удалить Steer?', danger: true, okText: 'Удалить Steer',
 					blocks: [ { type: 'list', title: 'Что произойдёт', items: [
@@ -73607,6 +73521,8 @@ html.zm-theme-dark .zm-st-stat { background: #22272e; border-color: rgba(255,255
 .zm-svc { display: flex; align-items: center; gap: 11px; min-width: 0; padding: 10px 12px; border-radius: 12px; cursor: default; user-select: none;
 	border: 1px solid rgba(0,0,0,.1); background: var(--background-color-low, #fafafa); transition: border-color .15s, background .15s, transform .1s; }
 html.zm-theme-dark .zm-svc { background: #22272e; border-color: rgba(255,255,255,.1); }
+.zm-svc.zm-svc-clk:not(.zm-svc-taken) { cursor: pointer; }
+.zm-svc.zm-svc-clk:not(.zm-svc-taken):active { transform: translateY(0); }
 .zm-svc:hover { transform: translateY(-1px); border-color: #1aa3ff; }
 .zm-svc.zm-svc-on { border-color: rgba(26,163,255,.6); background: rgba(26,163,255,.08); }
 .zm-svc-ico { width: 34px; height: 34px; border-radius: 10px; flex-shrink: 0; display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 12.5px; letter-spacing: -.02em; }
