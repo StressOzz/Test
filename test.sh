@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.168
+# Version: 5.170
 ZM_VERSION_EOF
 set -e
 
@@ -1689,6 +1689,7 @@ _fk_sb_pkg_switch() { _zmL forkozz && _fk_sb_pkg_switch "$@"; }
 _fk_sb_init_write() { _zmL forkozz && _fk_sb_init_write "$@"; }
 _fk_dnsmasq_clean() { _zmL forkozz && _fk_dnsmasq_clean "$@"; }
 _fk_fast_patch() { _zmL forkozz && _fk_fast_patch "$@"; }
+_fk_patches_apply() { _zmL forkozz && _fk_patches_apply "$@"; }
 _fk_b4_watch() { _zmL forkozz && _fk_b4_watch "$@"; }
 _fk_ghdl_patch() { _zmL forkozz && _fk_ghdl_patch "$@"; }
 _fk_subck_patch() { _zmL forkozz && _fk_subck_patch "$@"; }
@@ -10934,23 +10935,7 @@ _fk_service0() {
 	fi
 	local lx; lx="$(_fk_log_ext)"
 	/etc/init.d/netshift enable >/dev/null 2>&1
-	_fk_fast_patch
-	_fk_mlkem_patch
-	_fk_serial_patch
-	_fk_listsvia_patch
-	_fk_plainlist_patch
-	_fk_subvia_patch
-	_fk_reality_patch
-	_fk_rsinit_patch
-	_fk_desync_patch
-	_fk_ksgap_patch
-	_fk_naivesni_patch
-	_fk_fakeip_patch
-	_fk_ghdl_patch
-	_fk_subck_patch
-	_fk_hdr_patch
-	_fk_dnslan_patch noreload
-	_fk_dnsloop_patch noreload
+	_fk_patches_apply
 	_fk_autogrp_sync quiet cached
 	mkdir -p /etc/sing-box
 	_fk_log_mark
@@ -16278,6 +16263,32 @@ _fk_ip_clean() {
 	return 0
 }
 
+# _fk_patches_apply [reload] — все патчи Forkozz одним вызовом.
+# Файлы /usr/lib/netshift/*, /usr/bin/netshift, /etc/init.d/* принадлежат пакету Forkozz:
+# при его обновлении они перезаписываются, поэтому патчи накатываются заново после установки/обновления.
+_fk_patches_apply() {
+	local m=noreload
+	[ "$1" = reload ] && m=reload
+	_fk_fast_patch
+	_fk_mlkem_patch
+	_fk_serial_patch
+	_fk_listsvia_patch
+	_fk_plainlist_patch
+	_fk_subvia_patch
+	_fk_reality_patch
+	_fk_rsinit_patch
+	_fk_desync_patch
+	_fk_ksgap_patch
+	_fk_naivesni_patch
+	_fk_fakeip_patch
+	_fk_ghdl_patch
+	_fk_updl_patch
+	_fk_subck_patch
+	_fk_hdr_patch
+	_fk_dnslan_patch "$m"
+	_fk_dnsloop_patch "$m"
+}
+
 _fk_fast_patch() {
 	local f=/usr/lib/netshift/rulesets.sh
 	# 5.211: движок 0.9.17+ сам грузит пачки через `nft -f -` (_nft_load_chunks_stdin) и достаёт ip_cidr
@@ -18374,24 +18385,7 @@ do_fk_install() {
 	[ -f /etc/init.d/netshift-naive ] && chmod 0755 /etc/init.d/netshift-naive
 	chmod -R a+rX /usr/lib/netshift
 	_fk_sync
-	_fk_fast_patch
-	_fk_mlkem_patch
-	_fk_serial_patch
-	_fk_listsvia_patch
-	_fk_plainlist_patch
-	_fk_subvia_patch
-	_fk_reality_patch
-	_fk_rsinit_patch
-	_fk_desync_patch
-	_fk_ksgap_patch
-	_fk_naivesni_patch
-	_fk_fakeip_patch
-	_fk_ghdl_patch
-	_fk_updl_patch
-	_fk_subck_patch
-	_fk_hdr_patch
-	_fk_dnslan_patch noreload
-	_fk_dnsloop_patch noreload
+	_fk_patches_apply
 	_fk_sync
 	rm -rf "$tmp"
 
@@ -18754,24 +18748,7 @@ do_fk_lists() {
 	_fk_up || { echo "ОШИБКА: Forkozz выключен — включите его, и списки скачаются сами"; return 1; }
 	local lp
 	rm -f /tmp/zm-fk-dlcache.on
-	_fk_fast_patch
-	_fk_mlkem_patch
-	_fk_serial_patch
-	_fk_listsvia_patch
-	_fk_plainlist_patch
-	_fk_subvia_patch
-	_fk_reality_patch
-	_fk_rsinit_patch
-	_fk_desync_patch
-	_fk_ksgap_patch
-	_fk_naivesni_patch
-	_fk_fakeip_patch
-	_fk_ghdl_patch
-	_fk_updl_patch
-	_fk_subck_patch
-	_fk_hdr_patch
-	_fk_dnslan_patch noreload
-	_fk_dnsloop_patch noreload
+	_fk_patches_apply
 	_fk_log_mark
 	/usr/bin/netshift list_update > "$out" 2>&1 &
 	lp=$!
@@ -18971,23 +18948,7 @@ do_fk_subs() {
 	_fk_say "Обновляем подписки"
 	_fk_sub_fmt_auto
 	local lx; lx="$(_fk_log_ext)"
-	_fk_mlkem_patch
-	_fk_serial_patch
-	_fk_listsvia_patch
-	_fk_plainlist_patch
-	_fk_subvia_patch
-	_fk_reality_patch
-	_fk_rsinit_patch
-	_fk_desync_patch
-	_fk_ksgap_patch
-	_fk_naivesni_patch
-	_fk_fakeip_patch
-	_fk_ghdl_patch
-	_fk_updl_patch
-	_fk_subck_patch
-	_fk_hdr_patch
-	_fk_dnslan_patch noreload
-	_fk_dnsloop_patch noreload
+	_fk_patches_apply
 	_fk_sub_update || { echo "ОШИБКА: подписка не обновилась — проверьте ссылку"; return 1; }
 	_fk_say "Ищем в подписке группы АВТО"
 	_fk_autogrp_sync
@@ -20219,24 +20180,7 @@ zm_watch() {
 	if ! _fk_installed || ! _fk_foreign; then
 		_fk_installed && [ ! -d /etc/sing-box ] && mkdir -p /etc/sing-box
 		_fk_watch
-		_fk_fast_patch
-		_fk_mlkem_patch
-		_fk_serial_patch
-		_fk_listsvia_patch
-	_fk_plainlist_patch
-		_fk_subvia_patch
-		_fk_reality_patch
-		_fk_rsinit_patch
-		_fk_desync_patch
-		_fk_ksgap_patch
-		_fk_naivesni_patch
-		_fk_dnslan_patch
-		_fk_dnsloop_patch
-		_fk_fakeip_patch
-		_fk_ghdl_patch
-		_fk_subck_patch
-		_fk_hdr_patch
-		_fk_updl_patch
+		_fk_patches_apply reload
 		_fk_b4_watch
 		_fk_ru_watch
 		_fk_rs_watch
@@ -72642,8 +72586,8 @@ html.zm-theme-dark .zm-card {
 .zm-zc-row + .zm-zc-row { margin-top: 12px; }
 .zm-zc-head + .zm-zc-row { margin-top: 14px; }
 .zm-zc-label { opacity: .65; padding-top: 4px; }
-.zm-zc-boot { display: inline-flex; align-items: center; gap: 9px; padding: 0; margin: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.zm-zc-boot[disabled] { cursor: default; opacity: .7; }
+.zm-zc-boot { display: inline-flex; align-items: center; gap: 9px; color: inherit; font: inherit; text-align: left; cursor: default; }
+.zm-zc-boot.zm-zc-boot-off { opacity: .7; }
 .zm-zc-boot .zm-find-spin { margin: 4px 12px; }
 .zm-zr-set { margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(128,128,128,.18); }
 .zm-zr-set .zm-row { align-items: center; flex-wrap: wrap; gap: 6px 10px; }
@@ -73104,7 +73048,7 @@ html.zm-theme-dark .zm-rm-danger .zm-rm-title { color: #ff7b72; }
 .zm-pg-head > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .zm-pg-group { margin-top: 14px; }
 .zm-pg-group-title { font-size: 12px; font-weight: 600; opacity: .7; margin-bottom: 4px; }
-.zm-pg-row { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px; border: 1px solid transparent; cursor: pointer; }
+.zm-pg-row { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px; border: 1px solid transparent; cursor: default; }
 .zm-pg-row + .zm-pg-row { border-top-color: rgba(127,127,127,.15); }
 .zm-pg-row:hover { background: rgba(127,127,127,.06); }
 .zm-pg-row.zm-pg-on { background: rgba(207,34,46,.06); }
@@ -73527,7 +73471,7 @@ html.zm-theme-dark .zm-toast-warning .zm-toast-icon { color: #9a6700; }
 .zm-tg-args-pre { font-family: ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 12.5px; opacity: .65; white-space: nowrap; }
 .zm-tg-args-in { flex: 1 1 260px; min-width: 0; width: auto !important; }
 .zm-tg-args-hint { margin: 2px 0 0 !important; }
-.zm-tg-tx { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(110,118,129,.28); background: rgba(110,118,129,.05); cursor: pointer; outline: none; transition: border-color .15s, background .15s, box-shadow .15s; }
+.zm-tg-tx { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(110,118,129,.28); background: rgba(110,118,129,.05); cursor: default; outline: none; transition: border-color .15s, background .15s, box-shadow .15s; }
 .zm-tg-tx:hover { border-color: rgba(26,163,255,.5); }
 .zm-tg-tx:focus-visible { box-shadow: 0 0 0 3px rgba(26,163,255,.35); }
 .zm-tg-tx .zm-switch { margin-top: 1px; }
@@ -73660,7 +73604,7 @@ html.zm-theme-dark .zm-st-stat { background: #22272e; border-color: rgba(255,255
 .zm-st-stat-label { font-size: 11.5px; opacity: .65; text-transform: uppercase; letter-spacing: .04em; }
 .zm-st-stat-value { font-size: 14px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .zm-svc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; margin-top: 12px; }
-.zm-svc { display: flex; align-items: center; gap: 11px; min-width: 0; padding: 10px 12px; border-radius: 12px; cursor: pointer; user-select: none;
+.zm-svc { display: flex; align-items: center; gap: 11px; min-width: 0; padding: 10px 12px; border-radius: 12px; cursor: default; user-select: none;
 	border: 1px solid rgba(0,0,0,.1); background: var(--background-color-low, #fafafa); transition: border-color .15s, background .15s, transform .1s; }
 html.zm-theme-dark .zm-svc { background: #22272e; border-color: rgba(255,255,255,.1); }
 .zm-svc:hover { transform: translateY(-1px); border-color: #1aa3ff; }
@@ -73669,7 +73613,7 @@ html.zm-theme-dark .zm-svc { background: #22272e; border-color: rgba(255,255,255
 .zm-svc-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .zm-svc-name { font-weight: 700; font-size: 13.5px; }
 .zm-svc-sub { font-size: 11.5px; opacity: .6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.zm-switch { width: 38px; height: 22px; border-radius: 999px; background: rgba(110,118,129,.35); position: relative; flex-shrink: 0; transition: background .15s; }
+.zm-switch { width: 38px; height: 22px; border-radius: 999px; background: rgba(110,118,129,.35); position: relative; flex-shrink: 0; cursor: pointer; transition: background .15s; }
 .zm-switch > span { position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: left .15s; }
 .zm-switch.zm-switch-on { background: #1aa3ff; } .zm-switch.zm-switch-on > span { left: 19px; }
 @media (max-width: 600px) {
@@ -73839,7 +73783,7 @@ html.zm-theme-dark .zm-find { background: #1c2128; color: #e6edf3; }
 .zm-find-body { overflow: auto; padding: 14px 14px 16px; }
 .zm-find-title { font-size: 11.5px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; opacity: .6; padding: 2px 10px 8px; }
 .zm-find-list { display: flex; flex-direction: column; gap: 4px; }
-.zm-find-row { display: flex; align-items: center; gap: 13px; padding: 11px 12px; border-radius: 14px; cursor: pointer; border: 1px solid transparent; transition: background .12s, border-color .12s; }
+.zm-find-row { display: flex; align-items: center; gap: 13px; padding: 11px 12px; border-radius: 14px; cursor: default; border: 1px solid transparent; transition: background .12s, border-color .12s; }
 .zm-find-row:hover, .zm-find-row:focus-visible { background: rgba(124,92,255,.07); border-color: rgba(124,92,255,.25); outline: none; }
 .zm-find-row.zm-on { background: rgba(26,163,255,.08); border-color: rgba(26,163,255,.35); }
 .zm-find-row.zm-find-taken { opacity: .6; }
@@ -74162,7 +74106,7 @@ html.zm-theme-dark .zm-stopbar { background: #2a1416; color: #fecaca; border-col
 .zm-ur { margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(110,118,129,.18); }
 .zm-ur .zm-log { margin-top: 10px; }
 .zm-ri-note { margin-top: 12px; padding: 10px 14px; border-radius: 12px; background: rgba(26,163,255,.08); border: 1px solid rgba(26,163,255,.3); font-size: 13px; line-height: 1.45; }
-.zm-swrow { display: flex; align-items: flex-start; gap: 12px; margin: 12px 0; cursor: pointer; }
+.zm-swrow { display: flex; align-items: flex-start; gap: 12px; margin: 12px 0; cursor: default; }
 .zm-swrow .zm-switch { margin-top: 1px; }
 .zm-swrow-label { font-weight: 600; }
 .zm-swrow .zm-hint { margin: 2px 0 0; }
@@ -74662,7 +74606,8 @@ html.zm-theme-dark .zm-wn-list li { background: rgba(255,255,255,.05); }
 .zm-ts-cmd code { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; background: none; color: inherit; padding: 0; user-select: all; -webkit-user-select: all; }
 .zm-ts-cmd .cbi-button { flex-shrink: 0; margin: 0 !important; }
 .zm-afix-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
-.zm-swrow.zm-afix-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; margin: 0; padding: 10px 12px; border-radius: 12px; border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.05); cursor: pointer; }
+.zm-swrow.zm-afix-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; margin: 0; padding: 10px 12px; border-radius: 12px; border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.05); cursor: default; }
+.zm-swrow.zm-afix-row[role="radio"] { cursor: pointer; }
 .zm-afix-row .zm-swrow-text { min-width: 0; }
 .zm-afix-row .zm-hint { margin: 2px 0 0; overflow-wrap: anywhere; }
 .zm-afix-st { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; text-align: right; }
@@ -74825,7 +74770,7 @@ html.zm-theme-dark .zm-dlg-note-bad { color: #ff7b72; }
 .zm-pg-total { margin-left: auto; opacity: .7; font-variant-numeric: tabular-nums; }
 .zm-pg-group { margin: 16px 0 6px; font-size: 12.5px; font-weight: 600; opacity: .7; }
 .zm-pg-list { border: 1px solid rgba(127,127,127,.2); border-radius: 10px; overflow: hidden; }
-.zm-pg-row { display: grid; grid-template-columns: auto minmax(0, 1fr) 170px; gap: 12px; align-items: center; padding: 9px 12px; border-top: 1px solid rgba(127,127,127,.13); cursor: pointer; transition: background .15s; }
+.zm-pg-row { display: grid; grid-template-columns: auto minmax(0, 1fr) 170px; gap: 12px; align-items: center; padding: 9px 12px; border-top: 1px solid rgba(127,127,127,.13); cursor: default; transition: background .15s; }
 .zm-pg-row:first-child { border-top: 0; }
 .zm-pg-row:hover { background: rgba(26,163,255,.05); }
 .zm-pg-row:focus-visible { outline: 2px solid #1aa3ff; outline-offset: -2px; }
@@ -75397,20 +75342,16 @@ html.zm-theme-dark .zm-wgr-warn { background: rgba(245,158,11,.14); }
 	.zm-wgr-ep { justify-content: flex-start; }
 }
 
-/* --- Переключатели: кликабелен только сам тумблер, а не строка и не край справа --- */
-.zm-switch { cursor: pointer; outline: 0 solid transparent; transition: background .15s, outline-color .15s, box-shadow .15s; }
+/* --- Тумблер: кликабелен только сам переключатель, а не строка вокруг --- */
+.zm-switch { outline: 0 solid transparent; transition: background .15s, outline-color .15s; }
 .zm-switch:hover { outline: 3px solid rgba(26,163,255,.22); outline-offset: 2px; }
 .zm-switch:focus-visible { outline: 3px solid rgba(26,163,255,.55); outline-offset: 2px; }
 .zm-switch.zm-switch-btn { padding: 0; margin: 0; border: 0; -webkit-appearance: none; appearance: none; font: inherit; color: inherit; }
 .zm-switch.zm-switch-btn[disabled] { cursor: default; opacity: .6; }
 .zm-switch.zm-switch-btn[disabled]:hover { outline-color: transparent; }
-.zm-swrow, .zm-svc, .zm-find-row, .zm-pg-row { cursor: default; }
 .zm-svc.zm-svc-group { cursor: pointer; }
 .zm-swrow.zm-swrow-off .zm-switch, .zm-pg-row.zm-pg-row-lock .zm-switch { cursor: not-allowed; }
 .zm-swrow.zm-swrow-off .zm-switch:hover, .zm-pg-row.zm-pg-row-lock .zm-switch:hover { outline-color: transparent; }
-.zm-zc-boot { display: inline-flex; align-items: center; gap: 9px; cursor: default; }
-.zm-zc-boot.zm-zc-boot-off { opacity: .7; }
-.zm-zc-boot .zm-find-spin { margin: 4px 12px; }
 .zm-zc-boot-tx { line-height: 1.4; }
 .zm-fo-sw > div:last-child { min-width: 0; }
 ZM_INSTALLER_EOF
@@ -95086,13 +95027,9 @@ html[data-zm-motion="0"] #zmw-view .zm-node.zm-active, html[data-zm-motion="0"] 
 .zmw-snow { position: fixed; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; z-index: 250; }
 html[data-zm-motion="0"] .zmw-snow { display: none !important; }
 @media print { .zmw-snow { display: none !important; } }
-/* --- Переключатели: кликабелен только сам тумблер --- */
-#zmw-view .zm-switch { cursor: pointer; outline: 0 solid transparent; }
-#zmw-view .zm-switch:hover { outline: 3px solid rgba(124,92,255,.25); outline-offset: 2px; }
-#zmw-view .zm-switch:focus-visible { outline: 3px solid rgba(124,92,255,.6); outline-offset: 2px; }
-#zmw-view .zm-swrow, #zmw-view .zm-svc, #zmw-view .zm-find-row, #zmw-view .zm-pg-row { cursor: default; }
-#zmw-view .zm-svc.zm-svc-group { cursor: pointer; }
-#zmw-view .zm-swrow.zm-swrow-off .zm-switch, #zmw-view .zm-pg-row.zm-pg-row-lock .zm-switch, #zmw-view .zm-switch[disabled] { cursor: not-allowed; }
+/* --- Тумблер в Web UI: подсветка по акценту темы --- */
+#zmw-view .zm-switch:hover { outline-color: var(--a1, rgba(124,92,255,.3)); }
+#zmw-view .zm-switch:focus-visible { outline-color: var(--a1, rgba(124,92,255,.65)); }
 #zmw-view .zm-swrow.zm-swrow-off .zm-switch:hover, #zmw-view .zm-pg-row.zm-pg-row-lock .zm-switch:hover, #zmw-view .zm-switch[disabled]:hover { outline-color: transparent; }
 ZM_INSTALLER_EOF
 cat > '/www/zm-webui.html' << 'ZM_INSTALLER_EOF'
