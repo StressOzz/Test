@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.183
+# Version: 5.182
 ZM_VERSION_EOF
 set -e
 
@@ -62324,7 +62324,7 @@ return view.extend({
 				if (res.error) { zm.toast(res.error, 'error'); return; }
 				if (res.saved) {
 					zm.toast(!data.installed ? 'Выбор сохранён — применится после установки Steer' : data.stopped ? 'Выбор сохранён — применится, когда включите Steer' : 'Выбор сохранён — заработает, как только выберете сервисы или устройства', 'info');
-					if (action === 'lists' || action === 'remove' || (action !== 'onfail' && action !== 'devs_set')) pick = null;
+					if (action !== 'onfail' && action !== 'devs_set') pick = null;
 					if (action === 'sub_set' || action === 'sub_exit' || action === 'sec_kind' || action === 'iface_forget') { connPick = null; ifChoose = false; ifSel = null; }
 					refresh().then(function() { if (subShow()) loadSub(); }); return;
 				}
@@ -62332,7 +62332,7 @@ return view.extend({
 				if (toastText) zm.toast(toastText, 'warning');
 				lastAction = action;
 				data.running = true;
-				if (action !== 'sub_fm') setTimeout(function() { try { logEl.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {} }, 50);
+				setTimeout(function() { try { logEl.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {} }, 50);
 				data.phase = action === 'install' ? 'pkgs' : action === 'remove' ? 'remove' : /^(warp_|ext_)/.test(action) ? 'warp' : /^sub_/.test(action) ? 'sub' : action === 'engine' ? 'pkgs' : 'rules';
 				follow();
 			}).catch(function() { if (done) done(false); zm.toast('Роутер не ответил', 'error'); });
@@ -62577,7 +62577,7 @@ return view.extend({
 				return data.steer_running ? badge('zm-ok', 'работает') : badge('zm-bad', 'не работает');
 			}
 			if (!n && !devAllCount()) return badge('zm-off', 'сервисы не выбраны');
-			if (data.exit === 'none') return badge('zm-warn', 'нет подключения');
+			if (data.exit === 'none') return badge('zm-warn', 'подключите WARP или VPN');
 			if (data.exit === 'iface') {
 				var mts = tunState(data.main_tun);
 				if (!data.steer_running) return badge('zm-bad', 'не работает');
@@ -62907,7 +62907,7 @@ return view.extend({
 				if (data.exit === 'iface' || data.exit_want === 'iface') {
 					var mt = data.main_tun || {}, mst = tunState(mt);
 					mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'Туннель ' + (mt.name || '—') + (mt.label ? ' · ' + mt.label : '') + ' ', badge(mst[1], data.exit === 'iface' ? mst[0] : 'не найден — сервисы идут ' + (data.exit === 'vpn' ? 'через VPN' : data.exit === 'warp' ? 'через ' + warpName() : 'напрямую')) ])));
-				} else if ((data.exit === 'vpn' || data.exit === 'warp') && data.warp_on && data.has_sub && data.ext) {
+				} else if (data.warp_on && data.has_sub && data.ext) {
 					var isVpn = data.exit === 'vpn';
 					mainCard.appendChild(E('div', { 'class': 'zm-row' }, [
 						E('span', { 'class': 'zm-label' }, 'Сервисы идут через'),
@@ -62915,7 +62915,7 @@ return view.extend({
 							E('div', { 'class': 'zm-seg-item' + (!isVpn ? ' zm-active' : ''), 'click': function() { if (isVpn && !busy) act('sub_exit', 'warp', 'Переключаем на ' + warpName()); } }, warpName()),
 							E('div', { 'class': 'zm-seg-item' + (isVpn ? ' zm-active' : ''), 'click': function() { if (!isVpn && !busy) act('sub_exit', 'vpn', 'Переключаем на VPN'); } }, [ String(data.sub_label || 'VPN') ])
 						]),
-						isVpn ? (data.stopped || data.failopen || !data.steer_running ? '' : vpnBadge()) : badge(ts[1], ts[0])
+						isVpn ? vpnBadge() : badge(ts[1], ts[0])
 					]));
 				} else if (data.exit === 'vpn') { var mvNode = (data.main_vpn && data.main_vpn.state && data.main_vpn.state.up && data.main_vpn.state.node) || (data.main_vpn && data.main_vpn.pinned) || ''; mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'VPN' + (data.sub_label ? ' · ' + data.sub_label : '') + (mvNode ? ' · ' + mvNode : '') + ' ', vpnBadge() ]))); }
 				else if (data.exit === 'masque') { var mqs = data.steer_running ? (data.failopen ? ['zm-bad', 'MASQUE не принят'] : ['zm-ok', 'работает']) : ['zm-bad', 'не работает']; mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'MASQUE · WARP через HTTP/3 ', badge(mqs[0], mqs[1]) ]))); }
@@ -62962,7 +62962,7 @@ return view.extend({
 			if (data.stopped) actions.push(E('button', { 'class': 'cbi-button cbi-button-positive', 'click': function() { act('start', '', 'Включаем Steer'); } }, 'Включить'));
 			else {
 				actions.push(E('button', { 'class': 'cbi-button cbi-button-positive', 'click': function() { act('apply', '', 'Перезапускаем туннели и правила'); } }, 'Перезапустить'));
-				actions.push(E('button', { 'class': 'cbi-button', 'click': function() { if (withSecs) offDialog(); else zm.ask('Выключить Steer? Сервисы пойдут напрямую. Настройки сохранятся.', { okText: 'Выключить' }).then(function(ok) { if (ok) act('stop', '', 'Выключаем Steer'); }); } }, withSecs ? 'Выключить…' : 'Выключить'));
+				actions.push(E('button', { 'class': 'cbi-button', 'click': function() { if (withSecs) offDialog(); else act('stop', '', 'Выключаем Steer'); } }, withSecs ? 'Выключить…' : 'Выключить'));
 				offIds.forEach(function(id) {
 					actions.push(E('button', { 'class': 'cbi-button cbi-button-action', 'title': 'Сервисы секции снова пойдут через её подключение', 'click': function() { secOffSet(id, false); } }, 'Включить «' + secName(id) + '»'));
 				});
@@ -64994,9 +64994,7 @@ return view.extend({
 			var vpn = isMain() ? (data.exit || subData.exit) === 'vpn' : subData.exit === 'vpn';
 			if (vpn) {
 				var v = subData.vpn || {}, pr = v.probe || {}, st;
-				if (data.stopped) st = badge('zm-off', 'Steer выключен');
-				else if (isMain() && data.vpn_live === false && v.up) st = badge('zm-bad', 'нет связи');
-				else if (v.up) st = badge('zm-ok', 'подключено' + (v.node ? ' · ' + v.node : ''));
+				if (v.up) st = badge('zm-ok', 'подключено' + (v.node ? ' · ' + v.node : ''));
 				else if (pr.state === 'probing') st = badge('zm-warn', 'ищем рабочий узел · ' + pr.node + ' из ' + pr.total);
 				else if (pr.state === 'failed') st = badge('zm-bad', 'ни один узел не ответил');
 				else if (pr.state === 'no_such_node') st = badge('zm-bad', 'выбранного узла больше нет');
@@ -65579,7 +65577,7 @@ return view.extend({
 		function renderSecs() {
 			if (dragActive) { secDirty = true; return; }
 			secCard.innerHTML = '';
-			var show = !!data.installed && !data.blocker && hasSecs();
+			var show = !!data.installed && !data.blocker;
 			secCard.style.display = show ? '' : 'none';
 			if (!show) return;
 			var common = isCommon(tab), ids = secIds(), n = ids.length;
@@ -66217,7 +66215,7 @@ return view.extend({
 			if (!data.blocker) {
 				steps.push(loadCustom);
 				steps.push(loadExcl);
-				if (subShow()) steps.push(function() { if (!subLoading && (!subData || subErr)) return loadSub(); return null; });
+				if (subShow()) steps.push(loadSub);
 			}
 			var i = 0;
 			(function next() {
