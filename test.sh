@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.193
+# Version: 5.196
 ZM_VERSION_EOF
 set -e
 
@@ -7784,6 +7784,31 @@ stl_sub_mods() {
 
 _stl_insec() { [ -f "${1%/*}/sub.insecure" ]; }
 _stl_insec_arg() { _stl_insec "$1" && echo --insecure; }
+
+# Есть ли в подписке узлы, которые просят не проверять сертификат.
+# Смотрим сам текст: ссылки (insecure=1), JSON (Xray/sing-box), Clash YAML и
+# vmess:// — у него JSON запакован в base64, в тексте его не видно.
+_st_sub_insec_have() {
+	local f="$1"
+	[ -s "$f" ] || return 1
+	grep -qiE '(^|[?&])(insecure|allowInsecure|allow_insecure)=(1|true)(&|#|$)' "$f" && return 0
+	grep -qiE '"(allowInsecure|allow_insecure|insecure|skip-cert-verify)"[[:space:]]*:[[:space:]]*true' "$f" && return 0
+	grep -qiE '^[[:space:]-]*skip-cert-verify[[:space:]]*:[[:space:]]*true' "$f" && return 0
+	grep -q '^vmess://' "$f" || return 1
+	LC_ALL=C awk '
+		BEGIN { A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; for (i = 1; i <= 64; i++) B[substr(A, i, 1)] = i - 1 }
+		/^vmess:\/\// {
+			s = $0; sub(/^vmess:\/\//, "", s); sub(/#.*/, "", s)
+			gsub(/[ \t\r\n=]/, "", s); gsub(/-/, "+", s); gsub(/_/, "/", s)
+			o = ""; n = length(s)
+			for (i = 1; i + 3 <= n; i += 4) {
+				v = B[substr(s, i, 1)] * 262144 + B[substr(s, i + 1, 1)] * 4096 + B[substr(s, i + 2, 1)] * 64 + B[substr(s, i + 3, 1)]
+				o = o sprintf("%c%c%c", int(v / 65536), int(v / 256) % 256, v % 256)
+			}
+			if (tolower(o) ~ /"(allowinsecure|allow_insecure|insecure|skip-cert-verify)"[ \t]*:[ \t]*true/) { print "1"; exit }
+		}' "$f" | grep -q . && return 0
+	return 1
+}
 
 # Версии ядра и плагина могут различаться. Проверяем схему установленного VLESS.
 _stl_fm_supported() {
@@ -45079,9 +45104,15 @@ steer_sub_scan() (
 )
 
 steer_sub_status() {
-	local has=false kind="" url="" title="" ext=false vexit=warp node="" up="" down="" total="" expire="" list=null vpn=null mt=0 hidden="" t stubs="" grps="[]" grp="" nojq=false miss="" oh fh hid_sp st_sp
+	local has=false kind="" url="" title="" ext=false vexit=warp node="" up="" down="" total="" expire="" list=null vpn=null mt=0 hidden="" t stubs="" grps="[]" grp="" nojq=false miss="" oh fh hid_sp st_sp insec_avail=false insec=false
 	_st_vpn_ok && ext=true
 	vexit="$(_st_exit)"
+	# Флаг — настройка секции (как скрытые узлы и автообновление): живёт сам по себе.
+	# Наружу отдаём эффективное состояние: включён, только если в подписке реально есть такие узлы.
+	if _st_sub_insec_have "$ST_SUB"; then
+		insec_avail=true
+		[ -f "$ST_VDIR/sub.insecure" ] && insec=true
+	fi
 	if [ -s "$ST_SUB" ]; then
 		has=true
 		if [ -s "$ST_SUB_URL" ]; then kind=url; url="$(head -n1 "$ST_SUB_URL")"; else kind=links; fi
@@ -45122,8 +45153,8 @@ steer_sub_status() {
 		"$(_st_lat_mode)" "$([ -s "$ST_SUB_PING" ] && awk -F'\t' -v q='"' 'function j(s,    o, i, c, n) { o = ""; n = length(s); for (i = 1; i <= n; i++) { c = substr(s, i, 1); if (c == "\\") o = o "\\\\"; else if (c == "\"") o = o "\\\""; else if (c < " ") o = o " "; else o = o c } return o } $3 == "b" { n = j($1); printf "%s%s%s%s", (c++ ? "," : ""), q, n, q }' "$ST_SUB_PING")" \
 		"$([ -s "$ST_SUB_PING" ] && awk -F'\t' -v q='"' 'function j(s,    o, i, c, n) { o = ""; n = length(s); for (i = 1; i <= n; i++) { c = substr(s, i, 1); if (c == "\\") o = o "\\\\"; else if (c == "\"") o = o "\\\""; else if (c < " ") o = o " "; else o = o c } return o } $3 == "t" { n = j($1); printf "%s%s%s%s", (c++ ? "," : ""), q, n, q }' "$ST_SUB_PING")" \
 		"$(esc "$(head -n1 "$ST_SUB_HOME" 2>/dev/null)")" "$(_st_node_pol)" | sed '$ s/}$//'
-	printf ',"group":"%s","groups":%s,"stubs":[%s],"miss":[%s],"grp_nojq":%s,"insecure":%s,"happ":%s,"happ_chain":%s,"happ_old":%s,"nopq":{"mode":"%s","auto":"%s","on":%s},"wd":{"check":%s,"fails":%s,"back":%s}}\n' "$(esc "$grp")" "$grps" "$stubs" "$miss" "$nojq" "$(_stl_insec "$ST_SUB" && echo true || echo false)" "$([ -f "$ST_SUB_URL.happ" ] && echo true || echo false)" "$(sed -n 's/^chain=\([0-9][0-9]*\)$/\1/p' "$ST_SUB_URL.happ" 2>/dev/null | head -n1 | grep . || echo 0)" "$([ -f "$ST_SUB_URL.happ" ] && ! grep -q '^chain=' "$ST_SUB_URL.happ" 2>/dev/null && echo true || echo false)" \
-		"$(_st_nopq_mode)" "$(esc "$(head -n1 "$ST_NOPQ_AUTO" 2>/dev/null)")" "$(_st_nopq_have && echo true || echo false)" "$(_st_wd_check)" "$(_st_wd_fails)" "$(_st_wd_back)"
+	printf ',"group":"%s","groups":%s,"stubs":[%s],"miss":[%s],"grp_nojq":%s,"insecure":%s,"happ":%s,"happ_chain":%s,"happ_old":%s,"nopq":{"mode":"%s","auto":"%s","on":%s},"wd":{"check":%s,"fails":%s,"back":%s},"insec_avail":%s}\n' "$(esc "$grp")" "$grps" "$stubs" "$miss" "$nojq" "$insec" "$([ -f "$ST_SUB_URL.happ" ] && echo true || echo false)" "$(sed -n 's/^chain=\([0-9][0-9]*\)$/\1/p' "$ST_SUB_URL.happ" 2>/dev/null | head -n1 | grep . || echo 0)" "$([ -f "$ST_SUB_URL.happ" ] && ! grep -q '^chain=' "$ST_SUB_URL.happ" 2>/dev/null && echo true || echo false)" \
+		"$(_st_nopq_mode)" "$(esc "$(head -n1 "$ST_NOPQ_AUTO" 2>/dev/null)")" "$(_st_nopq_have && echo true || echo false)" "$(_st_wd_check)" "$(_st_wd_fails)" "$(_st_wd_back)" "$insec_avail"
 }
 
 _st_hp_build() {
@@ -64721,7 +64752,7 @@ return view.extend({
 					(subData.happ_chain > 0 ? ' Цепочек через другой сервер: ' + subData.happ_chain + ' — Steer их не умеет.' : '')),
 				E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { act('sub_happ', 'off', 'Возвращаем обычную подписку'); } }, 'Как обычно') ]));
 			if (L.skipped > 0) {
-				var why = function(t) { return String(t || 'без причины').replace(/не поддержан[аоы]?(?![а-яё])/g, 'не поддерживается'); };
+				var why = function(t) { return String(t || 'без причины').replace(/не поддержан[аоы]?(?![а-яё])/g, 'не поддерживается').replace(/^allowInsecure\b.*$/i, 'сервер просит не проверять сертификат — включите переключатель «Узлы без проверки сертификата»'); };
 				var ex = function(r) { return r.example ? '«' + r.example + '»' + (r.count > 1 ? ' и ещё ' + (r.count - 1) : '') : ''; };
 				var one = sk.length === 1 && sk[0].example;
 				out.push(E('div', { 'class': 'zm-hint' }, [ 'Пропущено узлов: ' + L.skipped + (one ? ': ' + ex(sk[0]) : ''),
@@ -65312,6 +65343,7 @@ return view.extend({
 			var gmode = subData.node || (manualView && grps.length) ? 'manual' : curGrp ? 'group' : 'auto';
 			var liveName = vpn && subData.vpn && subData.vpn.up ? String(subData.vpn.node || '') : '';
 			var listNodes = gmode === 'group' ? curGrp.nodes : nodes;
+			if (!hideMode && subData.grp_nojq) subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'В подписке есть группы АВТО — нажмите «Обновить», панель поставит jq и покажет их.'));
 			if (grps.length) {
 				if (!hideMode) {
 					subCard.appendChild(seg('Режим', [
@@ -65377,14 +65409,7 @@ return view.extend({
 					}
 				}));
 			});
-			var inGrp = {}; grps.forEach(function(g) { g.nodes.forEach(function(n) { inGrp[n.index] = true; }); });
-			var outN = nodes.filter(function(n) { return !inGrp[n.index]; });
 			if (!hideMode) subCard.appendChild(grid);
-			if (!hideMode && gmode === 'group') subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Группа как в Happ: ' + curGrp.nodes.length + ' ' + plural(curGrp.nodes.length, 'узел', 'узла', 'узлов') + ', работает ' + (isPing ? 'самый быстрый' : 'первый отвечающий') + '. Нажмите на узел, чтобы закрепить его.' +
-				(outN.length ? ' Ещё ' + outN.length + ' ' + plural(outN.length, 'узел', 'узла', 'узлов') + ' — в «Вручную».' : '')));
-			else if (!hideMode && grps.length && gmode === 'auto') subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Steer выбирает узел сам. Нажмите на узел, чтобы закрепить его.'));
-			else if (!hideMode && grps.length && gmode === 'manual') subCard.appendChild(E('p', { 'class': 'zm-hint' }, subData.node ? 'Закреплён «' + subData.node + '». Вернуть автовыбор — «Авто» или «Группа АВТО».' : 'Нажмите на узел, чтобы закрепить его.'));
-			if (!hideMode && subData.grp_nojq) subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'В подписке есть группы АВТО — нажмите «Обновить», панель поставит jq и покажет их.'));
 			var hn = subData.hide_names || [];
 			hidePick.update(allNodes.filter(function(n) { return !!n.name; }).map(function(n, ni) {
 				var byName = hn.indexOf(n.name || '') >= 0;
@@ -65411,9 +65436,10 @@ return view.extend({
 			var sk = subData.list && subData.list.skipped_reasons || [];
 			var skIns = sk.some(function(r) { return /allowInsecure|insecure/i.test(r.reason || ''); });
 			if (!hideMode) subNotInList(sk).forEach(function(x) { subCard.appendChild(x); });
-			if (subData.insecure || skIns) subCard.appendChild(zm.swRow(!!subData.insecure, 'Узлы без проверки сертификата',
-				subData.insecure ? 'Включено: узлы, у которых в подписке стоит allowInsecure, работают. Сертификат таких серверов не проверяется — подменить сервер проще, поэтому включайте, только если доверяете своему VPN.'
-					: 'В подписке есть узлы с allowInsecure — сервер просит не проверять его сертификат. Steer их пропускает. Включите, если доверяете своему VPN: такие узлы появятся в списке.',
+			var insecShow = subData.insec_avail || skIns;
+			if (insecShow) subCard.appendChild(zm.swRow(!!subData.insecure, 'Узлы без проверки сертификата',
+				subData.insecure ? 'Включено: узлы, у которых в подписке стоит allowInsecure, работают. Сертификат таких серверов не проверяется.'
+					: 'В подписке есть серверы, которые просят не проверять сертификат. Пока переключатель выключен, их нет в списке. Включите — серверы появятся.',
 				function() {
 					if (busy) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return; }
 					act('sub_insecure', subData.insecure ? 'off' : 'on', subData.insecure ? 'Узлы без проверки сертификата убраны' : 'Узлы без проверки сертификата включены');
