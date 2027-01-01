@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.197
+# Version: 5.198
 ZM_VERSION_EOF
 set -e
 
@@ -27426,7 +27426,7 @@ zapret_list_op() {
 	case "$op" in
 		add)
 			tmp="$f.zmadd"
-			awk 'FNR == NR { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "") have[l] = 1; next } !($0 in have) { print }' "$f" "$q" > "$tmp"
+			awk 'FILENAME == ARGV[1] { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "") have[l] = 1; next } !($0 in have) { print }' "$f" "$q" > "$tmp"
 			add="$(wc -l < "$tmp" | tr -d ' ')"
 			dup=$((asked - add))
 			if [ "$add" -gt 0 ]; then
@@ -27438,7 +27438,7 @@ zapret_list_op() {
 			printf '{"ok":true,"added":%s,"dup":%s,"bad":%s,"info":%s}\n' "$add" "$dup" "$bad" "$(_zl_info "$id")" ;;
 		del)
 			tmp="$f.zmdel"
-			awk 'FNR == NR { d[$0] = 1; next } { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l in d) next; print }' "$q" "$f" > "$tmp"
+			awk 'FILENAME == ARGV[1] { d[$0] = 1; next } { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l in d) next; print }' "$q" "$f" > "$tmp"
 			rmn=$(( $(wc -l < "$f") - $(wc -l < "$tmp") ))
 			if [ "$rmn" -gt 0 ]; then cat "$tmp" > "$f"; chmod 644 "$f"; fi
 			rm -f "$tmp" "$q"
@@ -27446,7 +27446,7 @@ zapret_list_op() {
 			printf '{"ok":true,"removed":%s,"asked":%s,"bad":%s,"info":%s}\n' "$rmn" "$asked" "$bad" "$(_zl_info "$id")" ;;
 		find)
 			printf '{"ok":true,"found":['
-			head -n 200 "$q" | awk 'FNR == NR { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "" && l !~ /^#/) have[l] = 1; next }
+			head -n 200 "$q" | awk 'FILENAME == ARGV[1] { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "" && l !~ /^#/) have[l] = 1; next }
 				{ q = $0; via = ""; s = q
 				  while (s != "") { if (s in have) { via = s; break } i = index(s, "."); if (!i) break; s = substr(s, i + 1) }
 				  printf "%s{\"q\":\"%s\",\"via\":\"%s\"}", (k++ ? "," : ""), q, via }' "$f" -
@@ -27650,7 +27650,7 @@ z2_list_op() {
 	case "$op" in
 		add)
 			tmp="$f.zmadd"
-			awk 'FNR == NR { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "") have[l] = 1; next } !($0 in have) { print }' "$f" "$q" > "$tmp"
+			awk 'FILENAME == ARGV[1] { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "") have[l] = 1; next } !($0 in have) { print }' "$f" "$q" > "$tmp"
 			add="$(wc -l < "$tmp" | tr -d ' ')"
 			dup=$((asked - add))
 			if [ "$add" -gt 0 ]; then
@@ -27662,7 +27662,7 @@ z2_list_op() {
 			printf '{"ok":true,"added":%s,"dup":%s,"bad":%s,"info":%s}\n' "$add" "$dup" "$bad" "$(_z2l_info "$id")" ;;
 		del)
 			tmp="$f.zmdel"
-			awk 'FNR == NR { d[$0] = 1; next } { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l in d) next; print }' "$q" "$f" > "$tmp"
+			awk 'FILENAME == ARGV[1] { d[$0] = 1; next } { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l in d) next; print }' "$q" "$f" > "$tmp"
 			rmn=$(( $(wc -l < "$f") - $(wc -l < "$tmp") ))
 			if [ "$rmn" -gt 0 ]; then cat "$tmp" > "$f"; chmod 644 "$f"; fi
 			rm -f "$tmp" "$q"
@@ -27670,7 +27670,7 @@ z2_list_op() {
 			printf '{"ok":true,"removed":%s,"asked":%s,"bad":%s,"info":%s}\n' "$rmn" "$asked" "$bad" "$(_z2l_info "$id")" ;;
 		find)
 			printf '{"ok":true,"found":['
-			head -n 200 "$q" | awk 'FNR == NR { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "" && l !~ /^#/) have[l] = 1; next }
+			head -n 200 "$q" | awk 'FILENAME == ARGV[1] { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "" && l !~ /^#/) have[l] = 1; next }
 				{ q = $0; via = ""; s = q
 				  while (s != "") { if (s in have) { via = s; break } i = index(s, "."); if (!i) break; s = substr(s, i + 1) }
 				  printf "%s{\"q\":\"%s\",\"via\":\"%s\"}", (k++ ? "," : ""), q, via }' "$f" -
@@ -27718,20 +27718,26 @@ z2_list_restore() {
 	f="$(_z2l_path "$role")" || { echo '{"error":"неизвестный список"}'; return 1; }
 	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
 	_nochange_in "$f" && { echo '{"error":"включено «Не изменять список» (#nochange) — панель его не меняет. Выключите этот переключатель, чтобы восстановить исходный"}'; return 1; }
+	local url=""
 	case "$role" in
 		user)         src=list-general.txt ;;
 		user_exclude) src=list-exclude.txt ;;
 		youtube)      src=list-google.txt ;;
-		discord)      src=list-discord.txt ;;
-		*) echo '{"error":"для этого списка исходного файла в репозитории Flowseal нет"}'; return 1 ;;
+		# В Flowseal нет lists/list-discord.txt (404): берём готовый список Discord
+		# из нашего репозитория — тем же файлом, что ставит установщик Zapret2.
+		discord)      url="${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/zapret_hosts_discord.txt" ;;
+		*) echo '{"error":"для этого списка исходного файла нет"}'; return 1 ;;
 	esac
-	[ -n "$FS2_ALISTS" ] || { echo '{"error":"список исходных файлов недоступен — переустановите панель"}'; return 1; }
+	if [ -z "$url" ]; then
+		[ -n "$FS2_ALISTS" ] || { echo '{"error":"список исходных файлов недоступен — переустановите панель"}'; return 1; }
+		url="$FS2_ALISTS/$src"
+	fi
 	mkdir -p "$(dirname "$f")"
 	tmp="$f.zmdl"
 	rm -f "$tmp"
-	if ! _zm_fetch "$FS2_ALISTS/$src" "$tmp" 45 || ! _zm_dl_sane "$tmp"; then
+	if ! _zm_fetch "$url" "$tmp" 45 || ! _zm_dl_sane "$tmp"; then
 		rm -f "$tmp"
-		echo '{"error":"не удалось скачать список из репозитория Flowseal — текущий файл не тронут"}'
+		echo '{"error":"не удалось скачать исходный список — текущий файл не тронут"}'
 		return 1
 	fi
 	mv -f "$tmp" "$f"; chmod 644 "$f"
@@ -73189,6 +73195,8 @@ function z2StratCard(view) {
 				var st = { open: false, loaded: false, saved: '', info: null, big: false };
 				var ta = E('textarea', { 'class': 'zm-config-editor zm-list-editor', 'spellcheck': 'false', 'wrap': 'off', 'placeholder': 'example.com' });
 				var countEl = E('span', { 'class': 'zm-badge zm-off zm-list-count' }, '…');
+				var unusedEl = E('span', { 'class': 'zm-badge zm-off zm-list-unused', 'style': 'display:none', 'title': 'Ни одна стратегия Zapret2 сейчас этот список не подключает' }, [ E('span', { 'class': 'zm-dot' }), 'не используется' ]);
+				var unusedHint = E('p', { 'class': 'zm-hint zm-ab-warn zm-list-unused-hint', 'style': 'display:none' }, 'Сейчас ни одна стратегия Zapret2 этот список не подключает — записи в нём ни на что не влияют. Включите его в блоке стратегии на вкладке «Стратегии» (поле «Списки хостов»).');
 				var dirtyEl = E('span', { 'class': 'zm-list-dirty', 'style': 'display:none', 'title': 'Есть несохранённые изменения' }, 'не сохранено');
 				var chev = E('span', { 'class': 'zm-list-chev', 'aria-hidden': 'true' }, '›');
 				var body = E('div', { 'class': 'zm-list-body', 'style': 'display:none' });
@@ -73206,11 +73214,14 @@ function z2StratCard(view) {
 					var inf = st.info || {};
 					countEl.textContent = inf.exists === false && !dirty() ? 'нет файла' : countText(n);
 					countEl.className = 'zm-badge zm-list-count ' + (n ? 'zm-ok' : 'zm-off');
+					var unused = inf.used === false && n > 0;
+					unusedEl.style.display = unused ? '' : 'none';
+					unusedHint.style.display = unused ? '' : 'none';
 					if (pathEl && inf.path) pathEl.textContent = inf.path;
 					dirtyEl.style.display = dirty() ? '' : 'none';
 					btnSave.disabled = !st.loaded;
 					lbar.set(dirty() || (busy && st.open && lbar.isDirty()), busy && lbar.isDirty());
-					if (typeof renderNc === 'function') renderNc();
+					if (typeof renderNc === 'function' && ncBox) renderNc();
 				}
 				function setBig(on) {
 					st.big = !!on;
@@ -73358,6 +73369,7 @@ function z2StratCard(view) {
 				}
 				var hintEl = E('p', { 'class': 'zm-hint zm-list-hint' }, L.hint);
 				body.appendChild(hintEl);
+				body.appendChild(unusedHint);
 				body.appendChild(ta);
 				body.appendChild(bigBox);
 				body.appendChild(E('div', { 'class': 'zm-actions zm-list-actions' }, [ btnReload, btnRestore ]));
@@ -73369,6 +73381,7 @@ function z2StratCard(view) {
 					chev,
 					E('div', { 'class': 'zm-list-titles' }, [ E('div', { 'class': 'zm-list-title' }, L.title), pathEl ]),
 					dirtyEl,
+					unusedEl,
 					countEl
 				]);
 				var card = E('div', { 'class': 'zm-card zm-list-card' }, [ head, body ]);
