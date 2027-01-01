@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.184
+# Version: 5.187
 ZM_VERSION_EOF
 set -e
 
@@ -62923,8 +62923,8 @@ return view.extend({
 					mainCard.appendChild(E('div', { 'class': 'zm-row' }, [
 						E('span', { 'class': 'zm-label' }, 'Сервисы идут через'),
 						E('div', { 'class': 'zm-seg' }, [
-							E('div', { 'class': 'zm-seg-item' + (!isVpn ? ' zm-active' : ''), 'click': function() { if (isVpn && !busy) act('sub_exit', 'warp', 'Переключаем на ' + warpName()); } }, warpName()),
-							E('div', { 'class': 'zm-seg-item' + (isVpn ? ' zm-active' : ''), 'click': function() { if (!isVpn && !busy) act('sub_exit', 'vpn', 'Переключаем на VPN'); } }, [ String(data.sub_label || 'VPN') ])
+							E('div', { 'class': 'zm-seg-item' + (!isVpn ? ' zm-active' : ''), 'click': function() { if (isVpn && !busy) exitAsk('warp', function() { act('sub_exit', 'warp', 'Переключаем на ' + warpName()); }); } }, warpName()),
+							E('div', { 'class': 'zm-seg-item' + (isVpn ? ' zm-active' : ''), 'click': function() { if (!isVpn && !busy) exitAsk('vpn', function() { act('sub_exit', 'vpn', 'Переключаем на VPN'); }); } }, [ String(data.sub_label || 'VPN') ])
 						]),
 						isVpn ? vpnBadge() : badge(ts[1], ts[0])
 					]));
@@ -63974,6 +63974,34 @@ return view.extend({
 			return connPick || mainCur();
 		}
 		function mainBack() { connPick = null; ifChoose = false; ifSel = null; wayOpen = false; renderAll(); }
+		// Название подключения основой секции — для вопросов о переключении.
+		function exitTitle(id) {
+			if (id === 'vpn') return 'VPN' + (data.sub_label ? ' \u00b7 ' + data.sub_label : '');
+			if (id === 'warp') return warpName();
+			if (id === 'masque') return 'MASQUE';
+			if (id === 'iface') { var t = data.main_tun || {}; return '\u0422\u0443\u043d\u043d\u0435\u043b\u044c' + (t.name ? ' ' + t.name : ''); }
+			return '\u043d\u0430\u043f\u0440\u044f\u043c\u0443\u044e';
+		}
+		// Спрашивает перед переключением основы секции: сервисы сейчас работают через одно
+		// подключение, а нажатие переведёт их на другое. Если переключаться не с чего
+		// (Steer выключен или ещё ничего не выбрано) — сразу запускает действие.
+		function exitAsk(target, run, o) {
+			o = o || {};
+			var cur = data.exit || 'none';
+			if (!data.installed || data.stopped || cur === 'none' || cur === target) { run(); return; }
+			var from = exitTitle(cur), to = o.title || exitTitle(target);
+			zm.dialog({
+				title: '\u041f\u0435\u0440\u0435\u043a\u043b\u044e\u0447\u0438\u0442\u044c \u0441\u0435\u0440\u0432\u0438\u0441\u044b \u043d\u0430 ' + to + '?',
+				intro: '\u0421\u0435\u0439\u0447\u0430\u0441 \u0441\u0435\u0440\u0432\u0438\u0441\u044b \u0438\u0434\u0443\u0442 \u0447\u0435\u0440\u0435\u0437 ' + from + '. \u041f\u043e\u0441\u043b\u0435 \u043f\u0435\u0440\u0435\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u044f \u043e\u043d\u0438 \u043f\u043e\u0439\u0434\u0443\u0442 \u0447\u0435\u0440\u0435\u0437 ' + to + '.',
+				blocks: [ { type: 'list', title: '\u0427\u0442\u043e \u0438\u0437\u043c\u0435\u043d\u0438\u0442\u0441\u044f', items: [
+					from + ' \u043e\u0441\u0442\u0430\u043d\u0435\u0442\u0441\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u044b\u043c \u2014 \u0432\u0435\u0440\u043d\u0443\u0442\u044c\u0441\u044f \u043c\u043e\u0436\u043d\u043e \u0442\u043e\u0439 \u0436\u0435 \u043a\u043d\u043e\u043f\u043a\u043e\u0439.',
+					'\u041f\u043e\u0434\u043f\u0438\u0441\u043a\u0430, \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u044b\u0439 \u0441\u0435\u0440\u0432\u0435\u0440, \u0441\u043f\u0438\u0441\u043a\u0438 \u0438 \u0443\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432\u0430 \u043d\u0435 \u0438\u0437\u043c\u0435\u043d\u044f\u0442\u0441\u044f.',
+					'\u0421\u043e\u0435\u0434\u0438\u043d\u0435\u043d\u0438\u0435 \u043f\u0440\u0435\u0440\u0432\u0451\u0442\u0441\u044f \u043d\u0430 \u043f\u0430\u0440\u0443 \u0441\u0435\u043a\u0443\u043d\u0434.'
+				] } ],
+				okText: '\u041f\u0435\u0440\u0435\u043a\u043b\u044e\u0447\u0438\u0442\u044c',
+				cancelText: '\u041e\u0441\u0442\u0430\u0442\u044c\u0441\u044f \u043d\u0430 ' + from
+			}).then(function(v) { if (v) run(); else if (o.cancel) o.cancel(); });
+		}
 		function warpView() {
 			if (!data.installed || data.blocker) return false;
 			if (isMain()) return mainKind() === 'warp';
@@ -64567,13 +64595,13 @@ return view.extend({
 			});
 			if (!names.length) return null;
 			var box = E('div', { 'class': 'zm-fm' });
-			var grid = E('div', { 'class': 'zm-fm-list' });
+			var grid = E('div', { 'class': 'zm-rl-list' });
 			var MODES = [ [ 'auto', 'Из подписки' ], [ 'on', 'Вкл' ], [ 'off', 'Выкл' ] ];
 			names.forEach(function(k) {
 				var n = defs[k], cur = saved[k] || 'auto', dis = locked;
-				grid.appendChild(E('div', { 'class': 'zm-fm-row' + (n ? '' : ' zm-fm-na') }, [
-					E('div', { 'class': 'zm-fm-name', 'title': k }, [
-						E('span', { 'class': 'zm-fm-nm' }, k),
+				grid.appendChild(E('div', { 'class': 'zm-rl-row zm-fm-row' + (n ? '' : ' zm-fm-na') }, [
+					E('div', { 'class': 'zm-rl-name zm-fm-name', 'title': k }, [
+						E('span', { 'class': 'zm-rl-nm zm-fm-nm' }, k),
 						E('span', { 'class': 'zm-fm-st' }, n ? (n.fm_default ? 'в подписке включён' : 'в подписке выключен') : 'нет TLS или REALITY')
 					]),
 					E('div', { 'class': 'zm-seg zm-fm-seg' }, MODES.map(function(m) {
@@ -64939,22 +64967,48 @@ return view.extend({
 			return M[String(v || 'off')] || 'не обновляется';
 		}
 		function fmSummary(list) {
-			var a = (list && list.fm && list.fm.fm_on) || [], b = (list && list.fm && list.fm.fm_off) || [], n = a.length + b.length;
-			return n ? ('своя настройка: ' + n) : 'как в подписке';
+			var fm = (list && list.fm) || {}, p = [];
+			var on = (fm.fm_on || []).length, off = (fm.fm_off || []).length;
+			if (on) p.push('вкл ' + on);
+			if (off) p.push('выкл ' + off);
+			return p.length ? ('своё: ' + p.join(' · ')) : 'как в подписке';
 		}
-		var fmOpen = false, subFoldOpen = {};
+		var subFoldOpen = null, subFoldKey = '';
+		function subFoldLoad() {
+			var k = 'zm.st.fold.' + (isMain() ? 'main' : secCur) + '.' + ((subData && subData.kind) || '');
+			if (k === subFoldKey && subFoldOpen) return;
+			subFoldKey = k;
+			try { subFoldOpen = JSON.parse(localStorage.getItem(k) || '{}') || {}; } catch (e) { subFoldOpen = {}; }
+		}
+		function subFoldSave() {
+			try { localStorage.setItem(subFoldKey, JSON.stringify(subFoldOpen)); } catch (e) {}
+		}
+		// Раздел сворачивается на месте: карточка целиком не перерисовывается,
+		// поэтому не прыгает прокрутка и не теряется фокус с заголовка.
 		function foldBox(id, title, summary, build) {
+			subFoldLoad();
 			var open = !!subFoldOpen[id];
-			var box = E('div', { 'class': 'zm-fold zm-sub-fold' + (open ? ' zm-fold-open' : ''), 'role': 'region' });
-			var head = E('div', { 'class': 'zm-fold-head', 'role': 'button', 'tabindex': '0', 'aria-expanded': open ? 'true' : 'false' });
-			head.appendChild(E('span', { 'class': 'zm-svc-chev' }, '\u203a'));
+			var box = E('div', { 'class': 'zm-fold zm-sub-fold' + (open ? ' zm-fold-open' : '') });
+			var head = E('div', { 'class': 'zm-fold-head', 'role': 'button', 'tabindex': '0',
+				'aria-expanded': open ? 'true' : 'false', 'aria-controls': 'zmf-' + id });
+			head.appendChild(E('span', { 'class': 'zm-svc-chev', 'aria-hidden': 'true' }, '\u203a'));
 			head.appendChild(E('span', {}, title));
 			if (summary) head.appendChild(E('span', { 'class': 'zm-fold-sum' }, summary));
-			function toggle() { subFoldOpen[id] = !subFoldOpen[id]; renderSub(); }
+			var body = E('div', { 'class': 'zm-fold-body', 'id': 'zmf-' + id });
+			var made = false;
+			function fill() { if (made) return; made = true; build(body); }
+			if (open) fill(); else body.setAttribute('hidden', '');
+			function toggle() {
+				open = !open;
+				subFoldOpen[id] = open; subFoldSave();
+				box.className = 'zm-fold zm-sub-fold' + (open ? ' zm-fold-open' : '');
+				head.setAttribute('aria-expanded', open ? 'true' : 'false');
+				if (open) { fill(); body.removeAttribute('hidden'); } else body.setAttribute('hidden', '');
+			}
 			head.addEventListener('click', toggle);
 			head.addEventListener('keydown', function(ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggle(); } });
 			box.appendChild(head);
-			if (open) { var body = E('div', { 'class': 'zm-fold-body' }); build(body); box.appendChild(body); }
+			box.appendChild(body);
 			return box;
 		}
 
@@ -65331,7 +65385,6 @@ return view.extend({
 					act('sub_insecure', subData.insecure ? 'off' : 'on', subData.insecure ? 'Узлы без проверки сертификата убраны' : 'Узлы без проверки сертификата включены');
 				}, busy));
 			if (!vpn && isMain() && data.exit === 'warp') subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Сейчас сервисы идут через ' + warpName() + ' — переключить можно выше, в «Куда идут сервисы». Выбор узла сохранится.'));
-			if (!hideMode) subCard.appendChild(fSet);
 			if (subData.kind === 'url') {
 				var AUTO = [ { id: 'off', name: 'Не обновлять' }, { id: '3', name: 'Каждые 3 часа' }, { id: '6', name: 'Каждые 6 часов' }, { id: '12', name: 'Каждые 12 часов' }, { id: '24', name: 'Раз в сутки' } ];
 				var curAuto = subData.auto || 'off';
@@ -65350,6 +65403,7 @@ return view.extend({
 					while (fUpd.firstChild) body.appendChild(fUpd.firstChild);
 				}));
 			}
+			if (!hideMode && fSet.firstChild) subCard.appendChild(fSet);
 		}
 
 		function routeVerdict(r) {
@@ -65804,13 +65858,13 @@ return view.extend({
 				opt('vpn', 'VPN', function() {
 					ifChoose = false;
 					if (data.has_sub && mainCur() === 'vpn') { mainBack(); return; }
-					if (data.has_sub && data.ext) { act('sub_exit', 'vpn', 'Переключаем на VPN'); return; }
+					if (data.has_sub && data.ext) { exitAsk('vpn', function() { act('sub_exit', 'vpn', 'Переключаем на VPN'); }); return; }
 					if (!data.has_sub && secVpnCount() >= (data.sec_vpn_max || 3)) { zm.toast('VPN уже в ' + secVpnCount() + ' секциях — больше нельзя', 'warning'); return; }
 					connPick = 'vpn'; renderAll(); loadSub();
 				}),
 				opt('warp', 'WARP', function() {
 					ifChoose = false;
-					if (data.warp_on) { if (mainCur() === 'warp') { mainBack(); return; } connPick = null; act('sub_exit', 'warp', 'Переключаем на ' + warpName()); return; }
+					if (data.warp_on) { if (mainCur() === 'warp') { mainBack(); return; } connPick = null; exitAsk('warp', function() { act('sub_exit', 'warp', 'Переключаем на ' + warpName()); }); return; }
 					connPick = 'warp'; wayOpen = false; warpPick = null; renderAll();
 				}),
 				opt('iface', 'Туннель', function() {
@@ -65820,7 +65874,7 @@ return view.extend({
 				opt('masque', 'MASQUE', function() {
 					ifChoose = false;
 					if (mainCur() === 'masque') { mainBack(); return; }
-					if (data.masque && data.masque.on) { act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE'); return; }
+					if (data.masque && data.masque.on) { exitAsk('masque', function() { act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE'); }); return; }
 					connPick = 'masque'; renderAll();
 				})
 			];
@@ -65861,8 +65915,10 @@ return view.extend({
 				connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Сервисы ' + (main && !multi ? '' : 'секции ') + 'пойдут в готовый туннель роутера: AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN, TrustTunnel или GRE. Сам туннель Steer не меняет — он настраивается там, где создан.'));
 				var to0 = tunOf(secCur);
 				ifPicker(connCard, to0 ? to0.iface : '', function(name) {
-					if (main) act('sub_exit', 'iface:' + name, 'Пускаем сервисы через ' + name);
-					else secAct('sec_kind', secCur + '|iface|' + name, 'Секция «' + secName(secCur) + '» теперь идёт через ' + name);
+					if (!main) { secAct('sec_kind', secCur + '|iface|' + name, 'Секция «' + secName(secCur) + '» теперь идёт через ' + name); return; }
+					exitAsk('iface', function() {
+						ifChoose = false; ifSel = null; act('sub_exit', 'iface:' + name, 'Пускаем сервисы через ' + name);
+					}, { title: name, cancel: function() { ifChoose = true; ifSel = name; renderConn(); } });
 				}, function() { ifChoose = false; ifSel = null; if (main) connPick = null; renderAll(); });
 				if (to0 && to0.iface) {
 					var ip0 = ((data.iface_probes || {})['main']) || 'icmp';
@@ -65915,7 +65971,7 @@ return view.extend({
 					} }, 'Подключить MASQUE');
 					else if (!mq.on || data.exit !== 'masque') mqBtn = E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
 						if (busy) return;
-						act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE');
+						exitAsk('masque', function() { act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE'); });
 					} }, mq.on ? 'Применить MASQUE' : 'Включить MASQUE');
 					connCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 						mqBtn,
@@ -76077,11 +76133,10 @@ html.zm-theme-dark .zm-wgr-warn { background: rgba(245,158,11,.14); }
 .zm-fo-sw > div:last-child { min-width: 0; }
 .zm-sub-set { margin-top: 18px; }
 .zm-sub-set > .zm-fold:first-child { margin-top: 12px; }
-.zm-fm-list { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
-.zm-fm-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; padding: 8px 0; border-top: 1px solid rgba(127,127,127,.16); }
-.zm-fm-row:first-child { border-top: 0; }
-.zm-fm-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 200px; }
-.zm-fm-nm { display: block; min-width: 0; font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zm-fold-body[hidden] { display: none; }
+.zm-fold-body > .zm-grid { margin-top: 7px; }
+.zm-fold-body > .zm-hint + .zm-grid { margin-top: 0; }
+.zm-fold-head:focus-visible { outline: 2px solid #1aa3ff; outline-offset: 2px; border-radius: 6px; }
 .zm-fm-st { font-size: 11px; opacity: .6; }
 .zm-fm-seg { flex: 0 0 auto; }
 .zm-fm-seg .zm-seg-item { padding: 4px 10px; font-size: 12px; }
@@ -76089,7 +76144,6 @@ html.zm-theme-dark .zm-wgr-warn { background: rgba(245,158,11,.14); }
 .zm-fm-na .zm-fm-st { opacity: .45; }
 .zm-fm > .zm-hint { margin: 8px 0 0; }
 @media (max-width: 600px) {
-	.zm-fm-row { align-items: flex-start; }
 	.zm-fm-name { flex: 1 1 100%; }
 	.zm-fm-seg { width: 100%; }
 	.zm-fm-seg .zm-seg-item { flex: 1 1 auto; text-align: center; }
