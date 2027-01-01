@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.196
+# Version: 5.197
 ZM_VERSION_EOF
 set -e
 
@@ -1297,6 +1297,10 @@ zapret2_action() { _zmL zapret && zapret2_action "$@"; }
 z2_conf_get() { _zmL zapret && z2_conf_get "$@"; }
 z2_conf_set() { _zmL zapret && z2_conf_set "$@"; }
 z2_conf_restore() { _zmL zapret && z2_conf_restore "$@"; }
+z2_lists_status() { _zmL zapret && z2_lists_status "$@"; }
+z2_list_get() { _zmL zapret && z2_list_get "$@"; }
+z2_list_set() { _zmL zapret && z2_list_set "$@"; }
+z2_list_restore() { _zmE zapret fs2 && z2_list_restore "$@"; }
 z2_strat_get() { _zmL zapret && z2_strat_get "$@"; }
 z2_blob_get() { _zmL zapret && z2_blob_get "$@"; }
 z2_blob_check() { _zmL zapret && z2_blob_check "$@"; }
@@ -11456,6 +11460,10 @@ case "$cmd" in
 	z2_conf_get)                                    z2_conf_get ;;
 	z2_conf_set)                                    z2_conf_set "$1" ;;
 	z2_conf_restore)                                z2_conf_restore ;;
+	z2_lists_status)                                z2_lists_status ;;
+	z2_list_get)                                    z2_list_get "$1" ;;
+	z2_list_set)                                    z2_list_set "$1" "$2" ;;
+	z2_list_restore)                                z2_list_restore "$1" ;;
 	z2_strat_get)                                    z2_strat_get ;;
 	z2_blob_get)                                    z2_blob_get ;;
 	z2_blob_check)                                    z2_blob_check ;;
@@ -27527,6 +27535,208 @@ zapret_list_restore() {
 	_zx_hdr_sync "$f"
 	zapret_restart
 	zapret_list_get exclude
+}
+
+# --- списки Zapret2 (hostlist) ----------------------------------------------
+# Списки подключаются стратегиями как config list '<секция>' с option path.
+# Панель правит файл и перезапускает Zapret2. Пометка #nochange в файле
+# запрещает панели его менять.
+
+Z2L_EDIT_MAX=262144
+
+_z2l_sec() {
+	case "$1" in
+		user)         echo list_hosts_user ;;
+		user_exclude) echo list_hosts_user_exclude ;;
+		youtube)      echo list_hosts_youtube ;;
+		discord)      echo list_hosts_discord ;;
+		google)       echo list_hosts_google ;;
+		*) return 1 ;;
+	esac
+}
+
+_z2l_def() {
+	case "$1" in
+		user)         echo zapret_hosts_user.txt ;;
+		user_exclude) echo zapret_hosts_user_exclude.txt ;;
+		youtube)      echo zapret_hosts_youtube.txt ;;
+		discord)      echo zapret_hosts_discord.txt ;;
+		google)       echo zapret-hosts-google.txt ;;
+	esac
+}
+
+_z2l_path() {
+	local sec p
+	sec="$(_z2l_sec "$1")" || return 1
+	p="$(awk -v S="$sec" '
+		/^config list[ \t]/ { n = $0; sub(/^config list[ \t]+/, "", n); gsub(/["\047]/, "", n); sub(/[ \t\r]+$/, "", n); inl = (n == S); next }
+		/^config / { inl = 0 }
+		inl && /^[ \t]*option[ \t]+path[ \t]/ { v = $0; sub(/^[ \t]*option[ \t]+path[ \t]+/, "", v); gsub(/["\047]/, "", v); sub(/[ \t\r]+$/, "", v); print v; exit }
+	' "$Z2_CONF" 2>/dev/null)"
+	[ -n "$p" ] || p="/opt/zapret2/ipset/$(_z2l_def "$1")"
+	printf '%s\n' "$p"
+}
+
+_z2l_used() {
+	local sec="$1"
+	awk -v S="$sec" '
+		/^[ \t]*list[ \t]+hostlist(_exclude)?[ \t]/ {
+			v = $0; sub(/^[ \t]*list[ \t]+hostlist(_exclude)?[ \t]+/, "", v)
+			gsub(/["\047]/, "", v); sub(/[ \t\r]+$/, "", v)
+			if (v == S) { f = 1; exit }
+		}
+		END { exit(f ? 0 : 1) }' "$Z2_CONF" 2>/dev/null
+}
+
+_z2l_info() {
+	local f sec
+	sec="$(_z2l_sec "$1")" || return 1
+	f="$(_z2l_path "$1")"
+	printf '{"id":"%s","sec":"%s","path":"%s","used":%s,"exists":%s,"count":%s,"size":%s,"mtime":%s,"nochange":%s}' \
+		"$1" "$sec" "$f" \
+		"$([ -f "$Z2_CONF" ] && _z2l_used "$sec" && echo true || echo false)" \
+		"$([ -f "$f" ] && echo true || echo false)" "$(_zl_count "$f")" \
+		"$([ -f "$f" ] && wc -c < "$f" | tr -d ' ' || echo 0)" \
+		"$([ -f "$f" ] && date -r "$f" +%s 2>/dev/null || echo 0)" \
+		"$(_nochange_in "$f" && echo true || echo false)"
+}
+
+# Перезапуск Zapret2 после правки списка — только если он был запущен.
+_z2l_apply() {
+	[ -x /etc/init.d/zapret2 ] || return 0
+	if pidof nfqws2 >/dev/null 2>&1 || [ -n "$(_z2_pids)" ]; then _z2c_apply >/dev/null 2>&1; fi
+	return 0
+}
+
+z2_lists_status() {
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	printf '{"lists":[%s,%s,%s,%s,%s]}\n' \
+		"$(_z2l_info user)" "$(_z2l_info user_exclude)" "$(_z2l_info youtube)" \
+		"$(_z2l_info discord)" "$(_z2l_info google)"
+}
+
+z2_list_get() {
+	local f
+	f="$(_z2l_path "$1")" || { echo '{"error":"неизвестный список"}'; return 1; }
+	if [ -f "$f" ] && [ "$(wc -c < "$f" | tr -d ' ')" -gt "$Z2L_EDIT_MAX" ]; then
+		printf '{"id":"%s","big":true,"content":"","info":%s}\n' "$1" "$(_z2l_info "$1")"
+		return 0
+	fi
+	printf '{"id":"%s","content":"%s","info":%s}\n' "$1" "$(_zl_json_text "$f")" "$(_z2l_info "$1")"
+}
+
+z2_list_op() {
+	local id="$1" op="$2" f q bad add dup rmn asked tmp
+	f="$(_z2l_path "$id")" || { echo '{"error":"неизвестный список"}'; return 1; }
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	if [ "$op" = clear ]; then
+		[ -f "$f" ] || { printf '{"ok":true,"removed":0,"info":%s}\n' "$(_z2l_info "$id")"; return 0; }
+		rmn="$(_zl_count "$f")"
+		grep -E '^[[:space:]]*#' "$f" > "$f.zmclr"; cat "$f.zmclr" > "$f"; rm -f "$f.zmclr"; chmod 644 "$f"
+		[ "$rmn" -gt 0 ] && _z2l_apply
+		printf '{"ok":true,"removed":%s,"info":%s}\n' "$rmn" "$(_z2l_info "$id")"
+		return 0
+	fi
+	q="$JOBS_DIR/zlop.$$"
+	printf '%s\n' "$3" | _zl_tokens > "$q.all"
+	_zl_dom_ok good < "$q.all" > "$q"
+	bad="$(_zl_dom_ok bad < "$q.all")"
+	rm -f "$q.all"
+	[ -s "$q" ] || { rm -f "$q"; echo '{"error":"не нашлось ни одного домена — пишите по одному в строке, например example.com"}'; return 1; }
+	asked="$(wc -l < "$q" | tr -d ' ')"
+	[ "$asked" -le 5000 ] || { rm -f "$q"; echo '{"error":"за один раз — не больше 5000 доменов"}'; return 1; }
+	mkdir -p "$(dirname "$f")"
+	[ -f "$f" ] || : > "$f"
+	case "$op" in
+		add)
+			tmp="$f.zmadd"
+			awk 'FNR == NR { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "") have[l] = 1; next } !($0 in have) { print }' "$f" "$q" > "$tmp"
+			add="$(wc -l < "$tmp" | tr -d ' ')"
+			dup=$((asked - add))
+			if [ "$add" -gt 0 ]; then
+				[ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ] && echo >> "$f"
+				cat "$tmp" >> "$f"; chmod 644 "$f"
+			fi
+			rm -f "$tmp" "$q"
+			[ "$add" -gt 0 ] && _z2l_apply
+			printf '{"ok":true,"added":%s,"dup":%s,"bad":%s,"info":%s}\n' "$add" "$dup" "$bad" "$(_z2l_info "$id")" ;;
+		del)
+			tmp="$f.zmdel"
+			awk 'FNR == NR { d[$0] = 1; next } { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l in d) next; print }' "$q" "$f" > "$tmp"
+			rmn=$(( $(wc -l < "$f") - $(wc -l < "$tmp") ))
+			if [ "$rmn" -gt 0 ]; then cat "$tmp" > "$f"; chmod 644 "$f"; fi
+			rm -f "$tmp" "$q"
+			[ "$rmn" -gt 0 ] && _z2l_apply
+			printf '{"ok":true,"removed":%s,"asked":%s,"bad":%s,"info":%s}\n' "$rmn" "$asked" "$bad" "$(_z2l_info "$id")" ;;
+		find)
+			printf '{"ok":true,"found":['
+			head -n 200 "$q" | awk 'FNR == NR { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "" && l !~ /^#/) have[l] = 1; next }
+				{ q = $0; via = ""; s = q
+				  while (s != "") { if (s in have) { via = s; break } i = index(s, "."); if (!i) break; s = substr(s, i + 1) }
+				  printf "%s{\"q\":\"%s\",\"via\":\"%s\"}", (k++ ? "," : ""), q, via }' "$f" -
+			rm -f "$q"
+			printf '],"info":%s}\n' "$(_z2l_info "$id")" ;;
+		*) rm -f "$q"; echo '{"error":"неизвестное действие"}'; return 1 ;;
+	esac
+}
+
+z2_list_set() {
+	local f tmp
+	case "$1" in *:add|*:del|*:find|*:clear) z2_list_op "${1%%:*}" "${1#*:}" "$2"; return ;; esac
+	f="$(_z2l_path "$1")" || { echo '{"error":"неизвестный список"}'; return 1; }
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	mkdir -p "$(dirname "$f")"
+	tmp="$f.zmtmp"
+	printf '%s\n' "$2" | tr -d '\r' | sed "1s/^$(printf '\357\273\277')//" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | awk 'NF { for (i = 0; i < e; i++) print ""; e = 0; print; next } { e++ }' > "$tmp" || { rm -f "$tmp"; echo '{"error":"не удалось записать файл"}'; return 1; }
+	mv -f "$tmp" "$f"
+	chmod 644 "$f"
+	_z2l_apply
+	printf '{"ok":true,"info":%s}\n' "$(_z2l_info "$1")"
+}
+
+z2_list_nochange_set() {
+	local t="${1%%:*}" st="${1#*:}" f tmp
+	case "$st" in on|off) ;; *) echo '{"error":"неизвестное значение"}'; return 1 ;; esac
+	f="$(_z2l_path "$t")" || { echo '{"error":"неизвестный список"}'; return 1; }
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	tmp="$f.zmnc"
+	mkdir -p "$(dirname "$f")"
+	if [ "$st" = on ]; then
+		_nochange_in "$f" || { { echo "#nochange"; [ -f "$f" ] && cat "$f"; :; } > "$tmp" && mv -f "$tmp" "$f"; chmod 644 "$f"; }
+	elif [ -f "$f" ]; then
+		_nochange_strip < "$f" > "$tmp" && mv -f "$tmp" "$f"; chmod 644 "$f"
+	fi
+	rm -f "$tmp"
+	printf '{"ok":true,"info":%s}\n' "$(_z2l_info "$t")"
+}
+
+z2_list_restore() {
+	case "$1" in
+		nochange=*) z2_list_nochange_set "${1#nochange=}"; return ;;
+	esac
+	local role="$1" f src tmp
+	f="$(_z2l_path "$role")" || { echo '{"error":"неизвестный список"}'; return 1; }
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	_nochange_in "$f" && { echo '{"error":"включено «Не изменять список» (#nochange) — панель его не меняет. Выключите этот переключатель, чтобы восстановить исходный"}'; return 1; }
+	case "$role" in
+		user)         src=list-general.txt ;;
+		user_exclude) src=list-exclude.txt ;;
+		youtube)      src=list-google.txt ;;
+		discord)      src=list-discord.txt ;;
+		*) echo '{"error":"для этого списка исходного файла в репозитории Flowseal нет"}'; return 1 ;;
+	esac
+	[ -n "$FS2_ALISTS" ] || { echo '{"error":"список исходных файлов недоступен — переустановите панель"}'; return 1; }
+	mkdir -p "$(dirname "$f")"
+	tmp="$f.zmdl"
+	rm -f "$tmp"
+	if ! _zm_fetch "$FS2_ALISTS/$src" "$tmp" 45 || ! _zm_dl_sane "$tmp"; then
+		rm -f "$tmp"
+		echo '{"error":"не удалось скачать список из репозитория Flowseal — текущий файл не тронут"}'
+		return 1
+	fi
+	mv -f "$tmp" "$f"; chmod 644 "$f"
+	_z2l_apply
+	printf '{"ok":true,"content":"%s","info":%s}\n' "$(_zl_json_text "$f")" "$(_z2l_info "$role")"
 }
 
 nfqws_opt_get() {
@@ -54521,6 +54731,10 @@ list_methods() {
 	json_add_object "z2_conf_get";                   json_close_object
 	json_add_object "z2_conf_set";                   json_add_string "content" "string"; json_close_object
 	json_add_object "z2_conf_restore";               json_close_object
+	json_add_object "z2_lists_status";              json_close_object
+	json_add_object "z2_list_get";                  json_add_string "id" "string"; json_close_object
+	json_add_object "z2_list_set";                  json_add_string "id" "string"; json_add_string "content" "string"; json_close_object
+	json_add_object "z2_list_restore";              json_add_string "id" "string"; json_close_object
 	json_add_object "z2_strat_get";                   json_close_object
 	json_add_object "z2_blob_get";                   json_close_object
 	json_add_object "z2_blob_check";                 json_close_object
@@ -54741,6 +54955,10 @@ call_method() {
 		# задачу: иначе на слабом роутере вызов не успевает ответить (см. _zmj_spawn).
 		z2_conf_set)                   json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2conf z2_conf_set ;;
 		z2_conf_restore)               "$BACKEND" _zmj_spawn z2confdef z2_conf_restore ;;
+		z2_lists_status)                "$BACKEND" z2_lists_status ;;
+		z2_list_get)                  json_get_var id id; "$BACKEND" z2_list_get "$id" ;;
+		z2_list_set)                  json_get_var id id; json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2list z2_list_set "$id" ;;
+		z2_list_restore)              json_get_var id id; "$BACKEND" _zmj_spawn z2listdef z2_list_restore "$id" ;;
 		z2_strat_get)                  "$BACKEND" z2_strat_get ;;
 		z2_blob_get)                  "$BACKEND" z2_blob_get ;;
 		z2_blob_check)                  "$BACKEND" z2_blob_check ;;
@@ -54935,6 +55153,8 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"zapret_ports_get",
 					"zapret_lists_status",
 					"zapret_list_get",
+					"z2_lists_status",
+					"z2_list_get",
 					"tg_status",
 					"tgws_status",
 					"test_status",
@@ -55060,6 +55280,8 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"z2_blob_check",
 					"zapret_list_set",
 					"zapret_list_restore",
+					"z2_list_set",
+					"z2_list_restore",
 					"tg_action",
 					"tg_restart_all",
 					"tgws_action",
@@ -55258,6 +55480,7 @@ var MULTI_ARG = /^[A-Za-z0-9_.:@-]{1,64}$/;
 // поэтому зовём их поодиночке — панель сама дождётся задачи опросом.
 var MULTI_NO = { system_info: 1, job_status: 1, log_tail: 1,
 	z2_conf_set: 1, z2_conf_restore: 1, z2_strat_set: 1, z2_strat_block_set: 1, z2_blob_set: 1,
+	z2_list_set: 1, z2_list_restore: 1,
 	fs2_list: 1, fs2_preview: 1, fs2_check: 1, fs2_ulist: 1, fs2_default: 1, ws_toggle: 1 };
 var _mq = null, _multiOff = false, _multiFails = 0, _callMulti = null, _inflight = {};
 // Методы, которые на роутере работают дольше, чем rpcd ждёт ответ (см. _zmj_spawn
@@ -55467,6 +55690,10 @@ var callNfqwsOptSet = zmDeclare({ object: 'zapret-manager', method: 'nfqws_opt_s
 var callZ2ConfGet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_get', expect: {} });
 var callZ2ConfSet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_set', params: ['content'], expect: {} });
 var callZ2ConfRestore = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_restore', expect: {} });
+var callZ2ListsStatus = zmDeclare({ object: 'zapret-manager', method: 'z2_lists_status', expect: {} });
+var callZ2ListGet = zmDeclare({ object: 'zapret-manager', method: 'z2_list_get', params: ['id'], expect: {} });
+var callZ2ListSet = zmDeclare({ object: 'zapret-manager', method: 'z2_list_set', params: ['id', 'content'], expect: {} });
+var callZ2ListRestore = zmDeclare({ object: 'zapret-manager', method: 'z2_list_restore', params: ['id'], expect: {} });
 var callZ2StratGet = zmDeclare({ object: 'zapret-manager', method: 'z2_strat_get', expect: {} });
 var callFs2List = zmDeclare({ object: 'zapret-manager', method: 'fs2_list', expect: {} });
 var callFs2ListRefresh = zmDeclare({ object: 'zapret-manager', method: 'fs2_list_refresh', expect: {} });
@@ -58479,6 +58706,10 @@ return baseclass.extend({
 	z2ConfGet: callZ2ConfGet,
 	z2ConfSet: bigText(callZ2ConfSet),
 	z2ConfRestore: callZ2ConfRestore,
+	z2ListsStatus: callZ2ListsStatus,
+	z2ListGet: callZ2ListGet,
+	z2ListSet: bigArg2(callZ2ListSet),
+	z2ListRestore: callZ2ListRestore,
 	z2StratGet: callZ2StratGet,
 	fs2List: callFs2List,
 	fs2ListRefresh: callFs2ListRefresh,
@@ -72935,6 +73166,229 @@ function z2StratCard(view) {
 			return node;
 		}
 
+		function z2ListsCard(view) {
+			var LISTS = [
+				{ id: 'user', title: 'Список пользовательских хостов', hint: 'Сайты, к которым Zapret2 применяет стратегию. По одному домену в строке, поддомены входят сами.', restore: true },
+				{ id: 'user_exclude', title: 'Список исключений', hint: 'Сайты, которые Zapret2 не трогает никогда. По одному домену в строке, поддомены входят сами. Панель может перезаписать этот список при смене стратегии — включите «Не изменять список», чтобы правки сохранились.', restore: true },
+				{ id: 'youtube', title: 'Список YouTube', hint: 'Домены YouTube и Google для YouTube-стратегии. Панель сама дописывает сюда нужные домены при выборе стратегии.', restore: true },
+				{ id: 'discord', title: 'Список Discord', hint: 'Домены Discord для стратегии Discord. По одному домену в строке.', restore: true },
+				{ id: 'google', title: 'Список Google', hint: 'Домены Google для стратегий, где выбран этот список.', restore: false }
+			];
+			var busy = false, items = [];
+			var box = E('div', { 'class': 'zm-z2-lists' }, [
+				E('div', { 'class': 'zm-card' }, [
+					E('h3', {}, 'Списки'),
+					E('p', { 'class': 'zm-hint zm-lists-intro' }, 'Списки доменов из /etc/config/zapret2. Нажмите на список, чтобы развернуть его. «Сохранить и применить» записывает файл и перезапускает Zapret2. Строка #nochange в списке запрещает панели менять его при обновлениях и восстановлении.')
+				])
+			]);
+			function plural(n, a, b, c) { var m = n % 10, h = n % 100; return m === 1 && h !== 11 ? a : (m >= 2 && m <= 4 && (h < 12 || h > 14) ? b : c); }
+			function countText(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, '\u00a0') + ' ' + plural(n, 'запись', 'записи', 'записей'); }
+			function countOf(text) { return String(text || '').split('\n').filter(function(l) { l = l.trim(); return l && l.charAt(0) !== '#'; }).length; }
+
+			LISTS.forEach(function(L) {
+				var st = { open: false, loaded: false, saved: '', info: null, big: false };
+				var ta = E('textarea', { 'class': 'zm-config-editor zm-list-editor', 'spellcheck': 'false', 'wrap': 'off', 'placeholder': 'example.com' });
+				var countEl = E('span', { 'class': 'zm-badge zm-off zm-list-count' }, '…');
+				var dirtyEl = E('span', { 'class': 'zm-list-dirty', 'style': 'display:none', 'title': 'Есть несохранённые изменения' }, 'не сохранено');
+				var chev = E('span', { 'class': 'zm-list-chev', 'aria-hidden': 'true' }, '›');
+				var body = E('div', { 'class': 'zm-list-body', 'style': 'display:none' });
+				var btnSave = E('button', { 'class': 'cbi-button cbi-button-positive' }, 'Сохранить и применить');
+				var btnReload = E('button', { 'class': 'cbi-button' }, 'Перечитать файл');
+				var lbar = zm.saveBar({
+					onCancel: function() { ta.value = st.saved; syncCount(); },
+					onSave: function() { btnSave.click(); }
+				});
+				var btnRestore = L.restore ? E('button', { 'class': 'cbi-button' }, 'Восстановить исходный') : null;
+
+				function dirty() { return st.loaded && ta.value !== st.saved; }
+				function syncCount() {
+					var n = st.loaded ? countOf(ta.value) : (st.info ? st.info.count : 0);
+					var inf = st.info || {};
+					countEl.textContent = inf.exists === false && !dirty() ? 'нет файла' : countText(n);
+					countEl.className = 'zm-badge zm-list-count ' + (n ? 'zm-ok' : 'zm-off');
+					if (pathEl && inf.path) pathEl.textContent = inf.path;
+					dirtyEl.style.display = dirty() ? '' : 'none';
+					btnSave.disabled = !st.loaded;
+					lbar.set(dirty() || (busy && st.open && lbar.isDirty()), busy && lbar.isDirty());
+					if (typeof renderNc === 'function') renderNc();
+				}
+				function setBig(on) {
+					st.big = !!on;
+					ta.style.display = on ? 'none' : '';
+					bigBox.style.display = on ? '' : 'none';
+					hintEl.style.display = on ? 'none' : '';
+					if (on) renderBig();
+				}
+				function load(quiet) {
+					return zm.z2ListGet(L.id).then(function(r) {
+						if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); syncCount(); return; }
+						st.info = r.info || st.info;
+						if (r.big) {
+							st.saved = ''; ta.value = ''; st.loaded = false;
+							setBig(true); syncCount();
+							if (!quiet) zm.toast(L.title + ': перечитан из файла', 'info');
+							return;
+						}
+						setBig(false);
+						st.saved = r.content || ''; if (st.saved && st.saved.slice(-1) !== '\n') st.saved += '\n';
+						ta.value = st.saved; st.loaded = true; syncCount();
+						if (!quiet) zm.toast(L.title + ': перечитан из файла', 'info');
+					}, function() { zm.toast('Роутер не ответил', 'error'); });
+				}
+				var bigBox = E('div', { 'class': 'zm-list-big', 'style': 'display:none' }), bigIn = null, bigRes = null, bigBusy = false;
+				function fmtBytes(b) { b = +b || 0; return b >= 1048576 ? (b / 1048576).toFixed(1).replace('.', ',') + ' МБ' : Math.max(1, Math.round(b / 1024)) + ' КБ'; }
+				function renderBig() {
+					var inf = st.info || {}, keep = bigIn ? bigIn.value : '';
+					bigBox.innerHTML = '';
+					bigBox.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:0' }, 'Список большой — ' + countText(+inf.count || 0) + ', ' + fmtBytes(inf.size) + '. Целиком в редакторе он не откроется, но домены можно добавить, удалить или проверить, есть ли они в списке. Можно сразу несколько — по одному в строке или через пробел.'));
+					bigIn = E('textarea', { 'class': 'zm-config-editor zm-list-big-in', 'spellcheck': 'false', 'wrap': 'off', 'rows': '4', 'placeholder': 'example.com\nsite.org', 'aria-label': 'Домены' });
+					bigIn.value = keep;
+					bigBox.appendChild(bigIn);
+					function run(op) {
+						var txt = bigIn.value.trim();
+						if (!txt) { zm.toast('Впишите хотя бы один домен', 'warning'); bigIn.focus(); return; }
+						if (busy || bigBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+						bigBusy = true; busy = op !== 'find'; renderBig();
+						if (op !== 'find') zm.toast(op === 'add' ? 'Добавляем в «' + L.title + '»' : 'Удаляем из «' + L.title + '»', 'warning');
+						zm.z2ListSet(L.id + ':' + op, txt).then(function(r) {
+							bigBusy = false; busy = false;
+							if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); renderBig(); return; }
+							st.info = r.info || st.info;
+							var bad = r.bad ? ' Не похоже на домен: ' + r.bad + '.' : '';
+							if (op === 'add') {
+								bigRes = r.added ? 'Добавлено: ' + r.added + (r.dup ? ', уже были в списке: ' + r.dup : '') + '. Zapret2 перезапущен.' + bad : 'Все домены уже есть в списке — ничего не изменилось.' + bad;
+								zm.toast(r.added ? L.title + ': добавлено ' + r.added : 'Эти домены уже есть в списке', r.added ? 'info' : 'warning');
+								if (r.added) bigIn.value = '';
+							} else if (op === 'del') {
+								bigRes = r.removed ? 'Удалено: ' + r.removed + (r.asked > r.removed ? ', не было в списке: ' + (r.asked - r.removed) : '') + '. Zapret2 перезапущен.' + bad : 'Этих доменов в списке нет — ничего не изменилось.' + bad;
+								zm.toast(r.removed ? L.title + ': удалено ' + r.removed : 'Этих доменов в списке нет', r.removed ? 'info' : 'warning');
+								if (r.removed) bigIn.value = '';
+							} else {
+								bigRes = (r.found || []).map(function(f) { return f.via ? '✓ ' + f.q + (f.via !== f.q ? ' — входит через ' + f.via : ' — есть в списке') : '✗ ' + f.q + ' — нет в списке'; }).join('\n') + (bad ? '\n' + bad.trim() : '');
+							}
+							syncCount(); renderBig();
+						}, function() { bigBusy = false; busy = false; zm.toast('Роутер не ответил', 'error'); renderBig(); });
+					}
+					bigBox.appendChild(E('div', { 'class': 'zm-actions zm-list-actions' }, [
+						E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': bigBusy ? '' : null, 'click': function() { run('add'); } }, 'Добавить'),
+						E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': bigBusy ? '' : null, 'click': function() { run('del'); } }, 'Удалить'),
+						E('button', { 'class': 'cbi-button', 'disabled': bigBusy ? '' : null, 'click': function() { run('find'); } }, 'Проверить'),
+						E('button', { 'class': 'cbi-button zm-list-clear', 'disabled': bigBusy ? '' : null, 'click': function() {
+							if (busy || bigBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+							zm.ask('Очистить «' + L.title + '» целиком? Будут удалены все ' + countText(+(st.info && st.info.count) || 0) + ' — вернуть их панель не сможет.').then(function(ok) {
+								if (!ok) return;
+								bigBusy = true; busy = true; renderBig();
+								zm.toast('Очищаем «' + L.title + '»', 'warning');
+								zm.z2ListSet(L.id + ':clear', '-').then(function(r) {
+									bigBusy = false; busy = false;
+									if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); renderBig(); return; }
+									st.info = r.info || st.info; bigRes = '';
+									zm.toast(L.title + ' очищен' + (r.removed ? ', Zapret2 перезапущен' : ''), 'info');
+									return load(true);
+								}, function() { bigBusy = false; busy = false; zm.toast('Роутер не ответил', 'error'); renderBig(); });
+							});
+						} }, 'Очистить список')
+					]));
+					if (bigRes) bigBox.appendChild(E('pre', { 'class': 'zm-list-big-res' }, bigRes));
+				}
+				function toggle() {
+					var zmGo = function() {
+						st.open = !st.open;
+						if (!st.open && st.loaded) { ta.value = st.saved; syncCount(); }
+						card.classList.toggle('zm-list-open', st.open);
+						body.style.display = st.open ? '' : 'none';
+						head.setAttribute('aria-expanded', st.open ? 'true' : 'false');
+						if (st.open) (st.loaded ? Promise.resolve() : load(true)).then(function() { ta.focus(); });
+					};
+					if (st.open && dirty()) return zm.ask('В «' + L.title + '» есть несохранённые изменения. Свернуть и отменить их?').then(function(ok) { return ok ? zmGo() : undefined; });
+					return zmGo();
+				}
+
+				ta.addEventListener('input', syncCount);
+				btnSave.addEventListener('click', function() {
+					if (busy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+					busy = true; btnSave.disabled = true; syncCount();
+					zm.toast('Сохраняем «' + L.title + '» и перезапускаем Zapret2', 'warning');
+					zm.z2ListSet(L.id, ta.value).then(function(r) {
+						busy = false;
+						if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); syncCount(); return; }
+						st.info = r.info || st.info;
+						return load(true).then(function() { syncCount(); zm.toast(L.title + ' сохранён, Zapret2 перезапущен', 'info'); });
+					}, function() { busy = false; syncCount(); zm.toast('Роутер не ответил', 'error'); });
+				});
+				btnReload.addEventListener('click', function() {
+					var zmGo = function() { load(false); };
+					if (dirty()) return zm.ask('Отменить несохранённые изменения и перечитать «' + L.title + '» из файла?').then(function(ok) { return ok ? zmGo() : undefined; });
+					return zmGo();
+				});
+				if (btnRestore) btnRestore.addEventListener('click', function() {
+					if (busy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+					return zm.ask('Заменить «' + L.title + '» исходным из репозитория Flowseal? Ваши правки в нём пропадут.').then(function(ok) {
+						if (!ok) return;
+						busy = true;
+						zm.toast('Скачиваем исходный список', 'warning');
+						zm.z2ListRestore(L.id).then(function(r) {
+							busy = false;
+							if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); syncCount(); return; }
+							st.saved = r.content || ''; if (st.saved && st.saved.slice(-1) !== '\n') st.saved += '\n';
+							setBig(false);
+							ta.value = st.saved; st.loaded = true; st.info = r.info || st.info; syncCount();
+							zm.toast(L.title + ' восстановлен, Zapret2 перезапущен', 'info');
+						}, function() { busy = false; syncCount(); zm.toast('Роутер не ответил', 'error'); });
+					});
+				});
+
+				var ncBox = E('div', { 'class': 'zm-list-nc' }), ncBusy = false;
+				function ncOn() { return st.loaded && !st.big ? /#\s*nochange/i.test(st.saved) : !!(st.info && st.info.nochange); }
+				function renderNc() {
+					var on = ncOn();
+					ncBox.innerHTML = '';
+					ncBox.appendChild(zm.swRow(on, 'Не изменять список', 'Панель не будет трогать этот список при установке, обновлении, смене стратегии и восстановлении. В файл добавляется строка #nochange.', function() {
+						if (ncBusy || busy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+						if (dirty()) { zm.toast('Сначала сохраните или отмените изменения в списке', 'warning'); return; }
+						ncBusy = true; renderNc();
+						zm.z2ListRestore('nochange=' + L.id + ':' + (on ? 'off' : 'on')).then(function(r) {
+							ncBusy = false;
+							if (r && r.info) st.info = r.info;
+							if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); renderNc(); return; }
+							zm.toast(on ? L.title + ': панель снова может его обновлять' : L.title + ': панель больше не будет его менять', 'info');
+							return load(true);
+						}, function() { ncBusy = false; zm.toast('Роутер не ответил', 'error'); renderNc(); });
+					}, ncBusy));
+				}
+				var hintEl = E('p', { 'class': 'zm-hint zm-list-hint' }, L.hint);
+				body.appendChild(hintEl);
+				body.appendChild(ta);
+				body.appendChild(bigBox);
+				body.appendChild(E('div', { 'class': 'zm-actions zm-list-actions' }, [ btnReload, btnRestore ]));
+				body.appendChild(ncBox);
+				body.appendChild(lbar);
+				var pathEl = E('div', { 'class': 'zm-list-path' }, '');
+				var head = E('div', { 'class': 'zm-list-head', 'role': 'button', 'tabindex': '0', 'aria-expanded': 'false', 'click': toggle,
+					'keydown': function(ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggle(); } } }, [
+					chev,
+					E('div', { 'class': 'zm-list-titles' }, [ E('div', { 'class': 'zm-list-title' }, L.title), pathEl ]),
+					dirtyEl,
+					countEl
+				]);
+				var card = E('div', { 'class': 'zm-card zm-list-card' }, [ head, body ]);
+				box.appendChild(card);
+				items.push({ id: L.id, setInfo: function(i) { st.info = i; if (!st.loaded) syncCount(); } });
+				syncCount();
+			});
+
+			view.z2ListsLoad = function() {
+				zm.z2ListsStatus().then(function(r) {
+					if (!r || r.error) return;
+					(r.lists || []).forEach(function(i) {
+						items.forEach(function(it) { if (it.id === i.id) it.setInfo(i); });
+					});
+				}, function() {});
+			};
+			view.z2ListsLoad();
+			return box;
+		}
+
 		function z2ConfCard(view) {
 			var busy = false, btn = {};
 			var loadedText = '';   // что лежит в textarea по последнему чтению с диска
@@ -72985,6 +73439,7 @@ function z2StratCard(view) {
           if (view.z2BlobLoad) view.z2BlobLoad();
           if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
           if (view.z2Fs2Load) view.z2Fs2Load(true);
+          if (view.z2ListsLoad) view.z2ListsLoad();
           return true;
         }, function() { fail(); return false; });
       }
@@ -73294,10 +73749,12 @@ function z2StratCard(view) {
 				if (!view.z2StratNode) view.z2StratNode = z2StratCard(view);
 				if (!view.z2Fs2Node) view.z2Fs2Node = z2FlowsealCard(view);
 				if (!view.z2BlobNode) view.z2BlobNode = z2BlobCard(view);
+				if (!view.z2ListsNode) view.z2ListsNode = z2ListsCard(view);
 				if (!view.z2ConfCard) view.z2ConfCard = z2ConfCard(view);
 				z2PanelBox.appendChild(view.z2StratNode);
 				z2PanelBox.appendChild(view.z2Fs2Node);
 				z2PanelBox.appendChild(view.z2BlobNode);
+				z2PanelBox.appendChild(view.z2ListsNode);
 				z2PanelBox.appendChild(view.z2ConfCard);
 				z2PanelBox.style.display = '';
 				view.z2Shown = true;
@@ -73306,6 +73763,7 @@ function z2StratCard(view) {
 					if (view.z2Fs2Load) view.z2Fs2Load();
 					if (view.z2BlobLoad) view.z2BlobLoad();
 					if (view.z2EditorLoad) view.z2EditorLoad();
+					if (view.z2ListsLoad) view.z2ListsLoad();
 				}
 			} else {
 				view.z2Shown = false;
