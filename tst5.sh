@@ -36,6 +36,7 @@ D='\033[38;5;245m'
 NC='\033[0m'
 
 LOGO='/usr/share/fastfetch/logo.txt'
+INFO_COL=66
 
 . /etc/openwrt_release 2>/dev/null
 
@@ -72,54 +73,70 @@ ip="$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@["ipv
 
 pkgs="$(apk info 2>/dev/null | wc -l | tr -d ' ')"
 
-# Calculate visible logo width (UTF-8 block characters occupy one cell)
-width="$(LC_ALL=C awk '{
-s=$0
-n=gsub(/[░▒▓█]/,"",s)
-w=length(s)+n
-if(w>max)max=w
-} END {print max+0}' "$LOGO")"
-
-lines="$(wc -l < "$LOGO" | tr -d ' ')"
-
 printf '\n'
 
 i=1
-while [ "$i" -le "$lines" ]; do
+while [ "$i" -le 22 ]; do
     line="$(sed -n "${i}p" "$LOGO")"
 
-    # Calculate current line's visible width
-    line_width="$(printf '%s\n' "$line" | LC_ALL=C awk '{
-s=$0
-n=gsub(/[░▒▓█]/,"",s)
-print length(s)+n
-}')"
-
-    padding=$((width - line_width))
-    [ "$padding" -lt 0 ] && padding=0
-
-    printf '%s' "$line"
-    printf '%*s   ' "$padding" ''
+    printf "${C}%s${NC}" "$line"
+    printf '\033[%dG' "$INFO_COL"
 
     case "$i" in
-        1)  printf "${P}root@%s${NC} ${D}// CYBER TERMINAL${NC}" "$host" ;;
-        2)  printf "${D}============================================================${NC}" ;;
-        3)  printf "${B}OS          ${NC}${W}%s${NC}" "$DISTRIB_DESCRIPTION" ;;
-        4)  printf "${B}Host        ${NC}${W}%s${NC}" "$board" ;;
-        5)  printf "${B}Kernel      ${NC}${W}%s${NC}" "$kernel" ;;
-        6)  printf "${B}Uptime      ${NC}${W}%s${NC}" "$up" ;;
-        7)  printf "${B}Packages    ${NC}${W}%s (apk)${NC}" "$pkgs" ;;
-        8)  printf "${B}Shell       ${NC}${W}BusyBox ash${NC}" ;;
-        9)  printf "${B}Terminal    ${NC}${W}Dropbear SSH${NC}" ;;
-        10) printf "${B}CPU         ${NC}${W}%s${NC}" "$cpu" ;;
-        11) printf "${B}Cores       ${NC}${W}%s${NC}" "$cores" ;;
-        12) printf "${B}Memory      ${NC}${W}%s${NC}" "$mem" ;;
-        13) printf "${B}Disk        ${NC}${W}%s${NC}" "$disk" ;;
-        14) printf "${B}Local IP    ${NC}${W}%s${NC}" "$ip" ;;
-        15) printf "${B}Architecture${NC}${W}%s${NC}" "$(uname -m)" ;;
-        16) printf "${B}Timezone    ${NC}${W}%s${NC}" "$(date +%Z)" ;;
-        17) printf "${B}Status      ${NC}${G}ONLINE${NC}" ;;
-        18) printf "${B}System      ${NC}${W}OPENWRT${NC}" ;;
+        1)
+            printf "${P}root@%s${NC} ${D}// CYBER TERMINAL${NC}" "$host"
+            ;;
+        2)
+            printf "${D}============================================================${NC}"
+            ;;
+        3)
+            printf "${B}OS          ${NC}${W}%s${NC}" "$DISTRIB_DESCRIPTION"
+            ;;
+        4)
+            printf "${B}Host        ${NC}${W}%s${NC}" "$board"
+            ;;
+        5)
+            printf "${B}Kernel      ${NC}${W}%s${NC}" "$kernel"
+            ;;
+        6)
+            printf "${B}Uptime      ${NC}${W}%s${NC}" "$up"
+            ;;
+        7)
+            printf "${B}Packages    ${NC}${W}%s (apk)${NC}" "$pkgs"
+            ;;
+        8)
+            printf "${B}Shell       ${NC}${W}BusyBox ash${NC}"
+            ;;
+        9)
+            printf "${B}Terminal    ${NC}${W}Dropbear SSH${NC}"
+            ;;
+        10)
+            printf "${B}CPU         ${NC}${W}%s${NC}" "$cpu"
+            ;;
+        11)
+            printf "${B}Cores       ${NC}${W}%s${NC}" "$cores"
+            ;;
+        12)
+            printf "${B}Memory      ${NC}${W}%s${NC}" "$mem"
+            ;;
+        13)
+            printf "${B}Disk        ${NC}${W}%s${NC}" "$disk"
+            ;;
+        14)
+            printf "${B}Local IP    ${NC}${W}%s${NC}" "$ip"
+            ;;
+        15)
+            printf "${B}Architecture${NC}${W}%s${NC}" "$(uname -m)"
+            ;;
+        16)
+            printf "${B}Timezone    ${NC}${W}%s${NC}" "$(date +%Z)"
+            ;;
+        17)
+            printf "${B}Status      ${NC}${G}ONLINE${NC}"
+            ;;
+        18)
+            printf "${B}System      ${NC}${W}OPENWRT${NC}"
+            ;;
     esac
 
     printf '\n'
