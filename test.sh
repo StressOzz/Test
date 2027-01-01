@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.187
+# Version: 5.193
 ZM_VERSION_EOF
 set -e
 
@@ -57505,7 +57505,7 @@ function hidePicker(o) {
 	var wDesc = W.desc || ('Эти ' + noun + ' не показываются в списке и не используются.');
 	var wHint = W.hint || ('Отметьте ' + noun + ', которые нужно скрыть, и нажмите «Сохранить». Скрытые не показываются и не используются — ни вручную, ни в автовыборе.');
 	var el = E('div', { 'class': 'zm-hide' });
-	var items = [], info = {}, selecting = false, pick = {}, phr = [], phr0 = '', phrI = [], saving = false, lastSig = '';
+	var items = [], info = {}, selecting = false, pick = {}, phr = [], phr0 = '', phrI = [], saving = false, lastSig = '', plain = false;
 	var bar = saveBar({ saveLabel: 'Сохранить', busyText: 'Сохраняем…', onCancel: function() { stop(); }, onSave: save });
 	function real() { return items.filter(function(it) { return !it.gone; }); }
 	function hiddenCount() { return items.filter(function(it) { return !it.gone && (it.hidden || it.locked || it.withName); }).length; }
@@ -57614,6 +57614,7 @@ function hidePicker(o) {
 	}
 	function render() {
 		el.innerHTML = '';
+		plain = false;
 		if (info.error && !items.length && !hiddenCount()) { el.appendChild(E('p', { 'class': 'zm-hint' }, [ info.error ])); return; }
 		var hc = hiddenCount(), gn = goneNames();
 		if (!selecting) {
@@ -57639,7 +57640,10 @@ function hidePicker(o) {
 					E('div', { 'class': 'zm-actions', 'style': 'margin:0' }, acts)
 				]);
 				el.appendChild(box);
-			} else el.appendChild(E('div', { 'class': 'zm-hide-bar' }, [ E('div', { 'class': 'zm-actions', 'style': 'margin:0' }, acts) ]));
+			} else {
+				plain = true;
+				el.appendChild(E('div', { 'class': 'zm-hide-bar' }, [ E('div', { 'class': 'zm-actions', 'style': 'margin:0' }, acts) ]));
+			}
 			bar.set(false);
 			return;
 		}
@@ -57678,6 +57682,8 @@ function hidePicker(o) {
 		render();
 	};
 	el.selecting = function() { return selecting; };
+	// виджет сейчас — одна кнопка без списка и без блока скрытых
+	el.isPlain = function() { return plain; };
 	el.startButton = function() {
 		var hc = hiddenCount();
 		if (info.noEdit || !(items.length > 1 || hc)) return null;
@@ -62923,8 +62929,8 @@ return view.extend({
 					mainCard.appendChild(E('div', { 'class': 'zm-row' }, [
 						E('span', { 'class': 'zm-label' }, 'Сервисы идут через'),
 						E('div', { 'class': 'zm-seg' }, [
-							E('div', { 'class': 'zm-seg-item' + (!isVpn ? ' zm-active' : ''), 'click': function() { if (isVpn && !busy) exitAsk('warp', function() { act('sub_exit', 'warp', 'Переключаем на ' + warpName()); }); } }, warpName()),
-							E('div', { 'class': 'zm-seg-item' + (isVpn ? ' zm-active' : ''), 'click': function() { if (!isVpn && !busy) exitAsk('vpn', function() { act('sub_exit', 'vpn', 'Переключаем на VPN'); }); } }, [ String(data.sub_label || 'VPN') ])
+							E('div', { 'class': 'zm-seg-item' + (!isVpn ? ' zm-active' : ''), 'click': function() { if (isVpn && !busy) exitGo('warp'); } }, warpName()),
+							E('div', { 'class': 'zm-seg-item' + (isVpn ? ' zm-active' : ''), 'click': function() { if (!isVpn && !busy) exitGo('vpn'); } }, [ String(data.sub_label || 'VPN') ])
 						]),
 						isVpn ? vpnBadge() : badge(ts[1], ts[0])
 					]));
@@ -63975,12 +63981,17 @@ return view.extend({
 		}
 		function mainBack() { connPick = null; ifChoose = false; ifSel = null; wayOpen = false; renderAll(); }
 		// Название подключения основой секции — для вопросов о переключении.
-		function exitTitle(id) {
+		function exitTitle(id, o) {
 			if (id === 'vpn') return 'VPN' + (data.sub_label ? ' \u00b7 ' + data.sub_label : '');
 			if (id === 'warp') return warpName();
 			if (id === 'masque') return 'MASQUE';
-			if (id === 'iface') { var t = data.main_tun || {}; return '\u0422\u0443\u043d\u043d\u0435\u043b\u044c' + (t.name ? ' ' + t.name : ''); }
+			if (id === 'iface') { var nm = (o && o.tun) || (data.main_tun || {}).name || ''; return '\u0422\u0443\u043d\u043d\u0435\u043b\u044c' + (nm ? ' ' + nm : ''); }
 			return '\u043d\u0430\u043f\u0440\u044f\u043c\u0443\u044e';
+		}
+		// Ключ подключения: для туннеля важно имя, иначе смена туннеля на другой
+		// выглядела бы как переключение на то же самое.
+		function exitKey(id, o) {
+			return id === 'iface' ? 'iface:' + ((o && o.tun) || (data.main_tun || {}).name || '') : id;
 		}
 		// Спрашивает перед переключением основы секции: сервисы сейчас работают через одно
 		// подключение, а нажатие переведёт их на другое. Если переключаться не с чего
@@ -63988,8 +63999,8 @@ return view.extend({
 		function exitAsk(target, run, o) {
 			o = o || {};
 			var cur = data.exit || 'none';
-			if (!data.installed || data.stopped || cur === 'none' || cur === target) { run(); return; }
-			var from = exitTitle(cur), to = o.title || exitTitle(target);
+			if (!data.installed || data.stopped || cur === 'none' || exitKey(cur) === exitKey(target, o)) { run(); return; }
+			var from = exitTitle(cur), to = exitTitle(target, o);
 			zm.dialog({
 				title: '\u041f\u0435\u0440\u0435\u043a\u043b\u044e\u0447\u0438\u0442\u044c \u0441\u0435\u0440\u0432\u0438\u0441\u044b \u043d\u0430 ' + to + '?',
 				intro: '\u0421\u0435\u0439\u0447\u0430\u0441 \u0441\u0435\u0440\u0432\u0438\u0441\u044b \u0438\u0434\u0443\u0442 \u0447\u0435\u0440\u0435\u0437 ' + from + '. \u041f\u043e\u0441\u043b\u0435 \u043f\u0435\u0440\u0435\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u044f \u043e\u043d\u0438 \u043f\u043e\u0439\u0434\u0443\u0442 \u0447\u0435\u0440\u0435\u0437 ' + to + '.',
@@ -64001,6 +64012,19 @@ return view.extend({
 				okText: '\u041f\u0435\u0440\u0435\u043a\u043b\u044e\u0447\u0438\u0442\u044c',
 				cancelText: '\u041e\u0441\u0442\u0430\u0442\u044c\u0441\u044f \u043d\u0430 ' + from
 			}).then(function(v) { if (v) run(); else if (o.cancel) o.cancel(); });
+		}
+		// Готовые действия переключения основы секции: тост, аргумент sub_exit и, если нужно,
+		// закрытие выбора туннеля. Один вход вместо одинаковых замыканий в разных местах.
+		function exitGo(target, o) {
+			o = o || {};
+			var msg = o.toast || (target === 'warp' ? 'Переключаем на ' + warpName()
+				: target === 'masque' ? 'Переключаем сервисы на MASQUE'
+					: target === 'vpn' ? 'Переключаем на VPN'
+						: 'Пускаем сервисы через ' + (o.tun || ''));
+			exitAsk(target, function() {
+				if (o.closeIf) { ifChoose = false; ifSel = null; }
+				act('sub_exit', target === 'iface' ? 'iface:' + (o.tun || '') : target, msg);
+			}, o);
 		}
 		function warpView() {
 			if (!data.installed || data.blocker) return false;
@@ -65079,15 +65103,23 @@ return view.extend({
 			]));
 			var vpn = isMain() ? (data.exit || subData.exit) === 'vpn' : subData.exit === 'vpn';
 			if (vpn) {
+				// Статус — отдельным бейджем, имя сервера — рядом на фоне карточки: цвет плашки не
+				// заливает название сервера ни в одном из состояний.
 				var v = subData.vpn || {}, pr = v.probe || {}, st;
-				if (v.up) st = badge('zm-ok', 'подключено' + (v.node ? ' · ' + v.node : ''));
-				else if (pr.state === 'probing') st = badge('zm-warn', 'ищем рабочий узел · ' + pr.node + ' из ' + pr.total);
-				else if (pr.state === 'failed') st = badge('zm-bad', 'ни один узел не ответил');
-				else if (pr.state === 'no_such_node') st = badge('zm-bad', 'выбранного узла больше нет');
-				else if (pr.state === 'excluded') st = badge('zm-bad', 'все узлы скрыты или не в «Авто»');
-				else if (v.failed) st = badge('zm-bad', (subData.node ? 'узел «' + subData.node + '» не отвечает' : 'узел не отвечает') + (v.why ? ' — ' + v.why : '') + ' · ' + failText());
-				else st = badge(data.stopped ? 'zm-off' : 'zm-warn', data.stopped ? 'Steer выключен' : 'подключаемся');
-				subCard.appendChild(row('Туннель', st));
+				// При активном VPN имя берём у самого соединения: закреплённый узел может
+				// не отвечать, и Steer временно сидит на другом — показываем тот, что реально работает.
+				var srvName = v.up ? (v.node || subData.node || '') : (subData.node || v.node || '');
+				if (v.up) st = badge('zm-ok', 'подключен');
+				else if (pr.state === 'probing') st = badge('zm-warn', 'подбираем сервер · ' + pr.node + ' из ' + pr.total);
+				else if (pr.state === 'failed') st = badge('zm-bad', 'ни один сервер не ответил');
+				else if (pr.state === 'no_such_node') st = badge('zm-bad', 'выбранного сервера больше нет');
+				else if (pr.state === 'excluded') st = badge('zm-bad', 'все серверы скрыты или не в «Авто»');
+				else if (v.failed) st = badge('zm-bad', 'не отвечает' + (v.why ? ' — ' + v.why : '') + ' · ' + failText());
+				else st = badge(data.stopped ? 'zm-off' : 'zm-warn', data.stopped ? 'Steer выключен' : 'подключается');
+				subCard.appendChild(row('Сервер', E('span', { 'class': 'zm-st-line' }, [
+					st,
+					srvName ? E('b', { 'class': 'zm-st-srv' }, srvName) : E([])
+				])));
 			}
 
 			var acts = [];
@@ -65190,9 +65222,9 @@ return view.extend({
 
 			var isPing = subData.pick === 'ping';
 			function latOf(n) { return nodeLat(n); }
-			function pingHeadNote(full) {
+			function pingHeadNote() {
 				var h = subData.order_head, f = subData.fast_head, pm = subData.ping || {}, hm = +pm[h] || 0, fm = +pm[f] || 0;
-				if (f && h && f !== h && fm > 0 && hm > fm) return 'держим по порогу: самый быстрый — ' + f + ' (' + fm + ' мс), он быстрее всего на ' + (hm - fm) + ' мс при пороге смены ' + (subData.pick_tol != null ? subData.pick_tol : 50) + ' мс' + (full ? '; «Замерить и выбрать сейчас» перейдёт на него' : '');
+				if (f && h && f !== h && fm > 0 && hm > fm) return 'держим по порогу: самый быстрый — ' + f + ' (' + fm + ' мс), он быстрее всего на ' + (hm - fm) + ' мс при пороге смены ' + (subData.pick_tol != null ? subData.pick_tol : 50) + ' мс';
 				return 'первым по пингу — ' + h;
 			}
 			if (!hideMode && nodes.length > 1) {
@@ -65300,12 +65332,6 @@ return view.extend({
 							click: function() { if (!on && !busy) grpSelectS(g); }
 						});
 					})));
-					if (liveName) subCard.appendChild(row('Сейчас', E('span', { 'style': 'display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap' }, [
-						E('b', {}, [ liveName ]),
-						gmode === 'group' ? E('span', { 'class': 'zm-hint', 'style': 'margin:0' }, 'узел группы «' + curGrp.name + '» — его выбрала сама группа')
-							: gmode === 'manual' && subData.node ? E('span', { 'class': 'zm-hint', 'style': 'margin:0' }, subData.node === liveName ? 'закреплён вручную' : 'закреплённый «' + subData.node + '» не отвечает — Steer временно на этом')
-							: gmode === 'auto' && isPing && subData.order_head ? E('span', { 'class': 'zm-hint', 'style': 'margin:0' }, pingHeadNote(true)) : E([])
-					])));
 				}
 			} else {
 				grid.appendChild(nodeCard({
@@ -65364,14 +65390,22 @@ return view.extend({
 				var byName = hn.indexOf(n.name || '') >= 0;
 				return { name: n.name || '', foot: [ PROTO_NAMES[n.proto] || '', n.type !== 'quic' ? n.type : '', n.security && n.security !== 'none' ? n.security : '' ].filter(Boolean).join(' · '), hidden: byName, locked: !!hidMap[n.index] && !byName };
 			}), { markers: subData.exclude || '', hideNames: hn });
-			if (pickWho !== 'auto') subCard.appendChild(hidePick);
 			var visN = allNodes.filter(function(n) { return !!n.name && !hidMap[n.index]; });
-			if (pickWho !== 'hide' && (visN.length > 1 || (subData.noauto_names || []).length || subData.noauto_mk)) {
+			var noAuto = pickWho !== 'hide' && (visN.length > 1 || (subData.noauto_names || []).length || subData.noauto_mk);
+			if (noAuto) {
 				var an = subData.noauto_names || [];
 				autoPick.update(visN.map(function(n) {
 					return { name: n.name, foot: [ PROTO_NAMES[n.proto] || '', n.type !== 'quic' ? n.type : '' ].filter(Boolean).join(' · '), hidden: an.indexOf(n.name) >= 0 };
 				}), { markers: subData.noauto_mk || '', hideNames: an });
-				subCard.appendChild(autoPick);
+			}
+			var hideShow = pickWho !== 'auto';
+			// Две кнопки-выбора стоят в одну строку, если обе сейчас просто кнопки:
+			// раскрытый список или блок со скрытыми получают свою ширину и стоят друг под другом.
+			var pair = !pickWho && hideShow && noAuto && hidePick.isPlain() && autoPick.isPlain();
+			if (pair) subCard.appendChild(E('div', { 'class': 'zm-hide-pair' }, [ hidePick, autoPick ]));
+			else {
+				if (hideShow) subCard.appendChild(hidePick);
+				if (noAuto) subCard.appendChild(autoPick);
 			}
 
 			var sk = subData.list && subData.list.skipped_reasons || [];
@@ -65858,13 +65892,13 @@ return view.extend({
 				opt('vpn', 'VPN', function() {
 					ifChoose = false;
 					if (data.has_sub && mainCur() === 'vpn') { mainBack(); return; }
-					if (data.has_sub && data.ext) { exitAsk('vpn', function() { act('sub_exit', 'vpn', 'Переключаем на VPN'); }); return; }
+					if (data.has_sub && data.ext) { exitGo('vpn'); return; }
 					if (!data.has_sub && secVpnCount() >= (data.sec_vpn_max || 3)) { zm.toast('VPN уже в ' + secVpnCount() + ' секциях — больше нельзя', 'warning'); return; }
 					connPick = 'vpn'; renderAll(); loadSub();
 				}),
 				opt('warp', 'WARP', function() {
 					ifChoose = false;
-					if (data.warp_on) { if (mainCur() === 'warp') { mainBack(); return; } connPick = null; exitAsk('warp', function() { act('sub_exit', 'warp', 'Переключаем на ' + warpName()); }); return; }
+					if (data.warp_on) { if (mainCur() === 'warp') { mainBack(); return; } connPick = null; exitGo('warp'); return; }
 					connPick = 'warp'; wayOpen = false; warpPick = null; renderAll();
 				}),
 				opt('iface', 'Туннель', function() {
@@ -65874,7 +65908,7 @@ return view.extend({
 				opt('masque', 'MASQUE', function() {
 					ifChoose = false;
 					if (mainCur() === 'masque') { mainBack(); return; }
-					if (data.masque && data.masque.on) { exitAsk('masque', function() { act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE'); }); return; }
+					if (data.masque && data.masque.on) { exitGo('masque'); return; }
 					connPick = 'masque'; renderAll();
 				})
 			];
@@ -65916,9 +65950,7 @@ return view.extend({
 				var to0 = tunOf(secCur);
 				ifPicker(connCard, to0 ? to0.iface : '', function(name) {
 					if (!main) { secAct('sec_kind', secCur + '|iface|' + name, 'Секция «' + secName(secCur) + '» теперь идёт через ' + name); return; }
-					exitAsk('iface', function() {
-						ifChoose = false; ifSel = null; act('sub_exit', 'iface:' + name, 'Пускаем сервисы через ' + name);
-					}, { title: name, cancel: function() { ifChoose = true; ifSel = name; renderConn(); } });
+					exitGo('iface', { tun: name, closeIf: true, cancel: function() { ifChoose = true; ifSel = name; renderConn(); } });
 				}, function() { ifChoose = false; ifSel = null; if (main) connPick = null; renderAll(); });
 				if (to0 && to0.iface) {
 					var ip0 = ((data.iface_probes || {})['main']) || 'icmp';
@@ -65971,7 +66003,7 @@ return view.extend({
 					} }, 'Подключить MASQUE');
 					else if (!mq.on || data.exit !== 'masque') mqBtn = E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
 						if (busy) return;
-						exitAsk('masque', function() { act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE'); });
+						exitGo('masque');
 					} }, mq.on ? 'Применить MASQUE' : 'Включить MASQUE');
 					connCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 						mqBtn,
@@ -73424,8 +73456,8 @@ html.zm-theme-dark .zm-chk-pill.zm-bad { color: #f85149; }
 @media (max-width: 560px) { .zm-chk-when { margin-left: 0; flex: 1 1 100%; } }
 
 .zm-badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; max-width: 100%; }
-.zm-row > .zm-badge, .zm-awg-if .zm-badge, .zm-zc-row > .zm-badge, .zm-svc-card .zm-badge { white-space: normal; overflow-wrap: anywhere; text-align: left; }
-.zm-row > .zm-badge .zm-dot, .zm-awg-if .zm-badge .zm-dot { margin-top: 1px; }
+.zm-row > .zm-badge, .zm-st-line > .zm-badge, .zm-awg-if .zm-badge, .zm-zc-row > .zm-badge, .zm-svc-card .zm-badge { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.zm-row > .zm-badge .zm-dot, .zm-st-line > .zm-badge .zm-dot, .zm-awg-if .zm-badge .zm-dot { margin-top: 1px; }
 .zm-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
 @keyframes zm-dot-live { 0% { transform: scale(1); opacity: .55; } 70% { transform: scale(2.5); opacity: 0; } 100% { transform: scale(2.5); opacity: 0; } }
 .zm-ok .zm-dot, .zm-sx-info .zm-dot { position: relative; }
@@ -74914,6 +74946,11 @@ html.zm-theme-dark .zm-dock .zm-refresh-banner { background: #2f2a1c; color: #e3
 .zm-hide { margin-top: 12px; }
 .zm-hide-bar { display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; }
 .zm-hide-start { display: inline-flex; align-items: center; gap: 8px; }
+.zm-hide-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; align-items: stretch; margin-top: 12px; }
+.zm-hide-pair > .zm-hide { display: flex; margin-top: 0; min-width: 0; }
+.zm-hide-pair .zm-hide-bar { flex: 1 1 auto; align-items: stretch; min-width: 0; }
+.zm-hide-pair .zm-hide-bar > .zm-actions { flex: 1 1 auto; align-items: stretch; display: flex; margin: 0; }
+.zm-hide-pair .zm-hide-bar .cbi-button { flex: 1 1 auto; width: 100%; min-width: 0; margin: 0; text-align: center; white-space: normal; overflow-wrap: anywhere; line-height: 1.25; }
 .zm-hide-cnt { display: inline-block; min-width: 18px; padding: 1px 7px; border-radius: 999px; font-size: 12px; font-weight: 700; line-height: 1.5; text-align: center; background: rgba(154,103,0,.16); color: #8a5a00; }
 .zm-ow-jump { display: flex; flex-wrap: wrap; gap: 6px; }
 .zm-ow-chip { appearance: none; border: 1px solid rgba(0,0,0,.12); background: var(--background-color-high, #fff); color: inherit; border-radius: 999px; padding: 5px 12px; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: border-color .15s, background .15s; }
@@ -75417,6 +75454,7 @@ html.zm-theme-dark .zm-wn-list li { background: rgba(255,255,255,.05); }
 .zm-st-ext-line { margin: -4px 0 6px; overflow-wrap: anywhere; }
 .zm-st-name { display: flex; flex: 1 1 auto; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
 .zm-st-line { display: inline-flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+.zm-st-srv { min-width: 0; overflow-wrap: anywhere; }
 .zm-mq-hd { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin: 0 0 8px; }
 .zm-mq-hd h3 { margin: 0 !important; }
 .zm-mq-info { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; margin: 12px 0 10px; }
