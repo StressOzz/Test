@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.182
+# Version: 5.183
 ZM_VERSION_EOF
 set -e
 
@@ -44181,6 +44181,20 @@ _st_sub_fetch() {
 	_st_sub_node_gone
 }
 
+_st_sub_keep_guard() {
+	local tsv total hid
+	[ -s "$ST_SUB" ] || return 0
+	{ [ -s "$ST_SUB_HIDE" ] || [ -s "$ST_SUB_EXCL" ]; } || return 0
+	tsv="$(_st_nodes_kv)"
+	total="$(printf '%s\n' "$tsv" | grep -c .)"
+	[ "$total" -gt 0 ] || return 0
+	hid="$(printf '%s\n' "$tsv" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | grep -c .)"
+	[ "$hid" -ge "$total" ] || return 0
+	rm -f "$ST_SUB_HIDE" "$ST_SUB_EXCL" "$ST_SUB_HOME" "$ST_SUB_FELL"
+	_rb_warn "в новой подписке под сохранённые скрытые узлы и исключения попадают все серверы — скрытие снято, узлы доступны"
+	return 0
+}
+
 _st_sub_node_gone() {
 	local node t
 	node="$(cat "$ST_SUB_NODE" 2>/dev/null)"
@@ -44206,7 +44220,7 @@ _st_sub_apply() {
 }
 
 do_steer_sub_set() {
-	local f="$ST_VDIR/sub.pending" in old keep=""
+	local f="$ST_VDIR/sub.pending" in old
 	rm -f "$ST_STOP_FLAG"
 	old="$(head -n1 "$ST_SUB_URL" 2>/dev/null)"
 	_st_phase sub
@@ -44218,7 +44232,6 @@ do_steer_sub_set() {
 		url)
 			_rb_say "Скачиваем подписку"
 			_st_sub_fetch "$(printf '%s' "$in" | tr -d ' \r\n\t')" || return 1
-			[ -n "$old" ] && [ "$old" = "$(head -n1 "$ST_SUB_URL" 2>/dev/null)" ] && keep=1
 			if [ -z "$old" ] && [ ! -f "$ST_SUB_AUTO_OFF" ] && [ "$(_st_sub_auto_get)" = off ]; then
 				_st_sub_auto_set 3 >/dev/null && _rb_say "Подписка будет обновляться каждые 3 часа — изменить можно в «Обновлять подписку»"
 			fi
@@ -44231,17 +44244,14 @@ do_steer_sub_set() {
 			_st_sub_commit
 			rm -f "$ST_SUB_URL" "$ST_SUB_TITLE" "$ST_SUB_INFO"
 			_st_autogrp_sync quiet
-			[ -z "$old" ] && keep=1
-			rm -f "$ST_VDIR/sub.fm"
 			_rb_say "Ссылки сохранены"
 			;;
 	esac
-	if [ -n "$keep" ]; then
-		_st_sub_node_gone
-		[ -s "$ST_SUB_NODE" ] || [ -n "$(_st_grp_cur)" ] && _rb_say "Выбор сохранён: $(_st_node_label)"
-	else
-		rm -f "$ST_SUB_NODE" "$ST_SUB_HOME" "$ST_SUB_GRP" "$ST_VDIR/sub.fm"
-	fi
+	_st_sub_node_gone
+	_st_hidden_drop
+	_st_sub_keep_guard
+	[ -s "$ST_SUB_NODE" ] || [ -n "$(_st_grp_cur)" ] && _rb_say "Выбор сохранён: $(_st_node_label)"
+	_rb_say "Настройки сохранены и применены к подписке"
 	echo vpn > "$ST_EXIT"
 	_rb_say "Выбранные сервисы теперь идут через подписку"
 	_rb_say "Перезапускаем VPN-туннель с новым списком серверов"
@@ -62274,6 +62284,7 @@ return view.extend({
 			var exitWarp = ok && warpExitAfter && /^warp_(setup|own|mode|iface)$/.test(done) && data.exit === 'vpn' && data.warp_on;
 			warpExitAfter = false;
 			if (ok && (done === 'sub_set' || done === 'sub_exit' || done === 'sec_kind')) { connPick = null; ifChoose = false; ifSel = null; }
+			if (ok && done === 'sub_set') { subEditOpen = false; subEditVal = ''; }
 			if (ok && (done === 'sec_kind' || done === 'sub_exit')) { awgData = null; tunData = null; lanInfo = null; }
 			if (done === 'warp_iface' || done === 'ext_pick' || done === 'warp_restart') awgData = null;
 			if (ok && (done === 'sub_set' || done === 'sub_links' || done === 'sub_update')) {
@@ -64592,6 +64603,7 @@ return view.extend({
 		function subHidden() { var h = {}; ((subData && subData.hidden) || []).forEach(function(i) { h[i] = true; }); return h; }
 		var hideMode = false;
 		var linksOpen = false, linksBusy = false, linksVal = '';
+		var subEditOpen = false, subEditVal = '', subEditTa = null;
 		var linksEd = zm.linksEditor({ re: /^(vless|vmess|trojan|ss|socks4a?|socks5?|https?|hysteria2|hy2):\/\/[^\s#]+(#.*)?$/i, kinds: 'vless, trojan, ss, vmess, hysteria2, socks5, http', placeholder: 'vless://…\ntrojan://…\nhysteria2://…',
 			empty: 'Серверов в списке нет — добавьте хотя бы одну ссылку на сервер.',
 			busy: function() { return busy || linksBusy; },
@@ -64930,6 +64942,8 @@ return view.extend({
 			return mainKind() === 'vpn';
 		}
 		function renderSub() {
+			var keepFocus = subEditTa && document.activeElement === subEditTa, caretA = 0, caretB = 0;
+			if (keepFocus) { try { caretA = subEditTa.selectionStart; caretB = subEditTa.selectionEnd; } catch (e) {} }
 			subCard.innerHTML = '';
 			var show = subShow();
 			subCard.style.display = show ? '' : 'none';
@@ -65006,6 +65020,13 @@ return view.extend({
 
 			var acts = [];
 			if (subData.kind === 'url') acts.push(E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { subAct('sub_update', '', 'Обновляем подписку'); } }, 'Обновить'));
+			if (subData.kind === 'url') acts.push(E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
+				if (subEditOpen) { subEditOpen = false; renderSub(); return; }
+				subEditVal = String(subData.url || '');
+				if (subEditTa) subEditTa.value = subEditVal;
+				subEditOpen = true;
+				renderSub();
+			} }, subEditOpen ? 'Скрыть подписку' : 'Сменить подписку'));
 			if (subData.kind === 'links') acts.push(E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { if (linksOpen) { linksOpen = false; renderSub(); } else openLinks(); } }, linksOpen ? 'Скрыть серверы' : 'Изменить серверы'));
 			acts.push(E('button', { 'class': 'cbi-button cbi-button-action', 'disabled': (probing || busy || !nodes.length) ? '' : null, 'click': probeAll },
 				probing ? 'Проверяем ' + probeDone + ' из ' + probeTotal : 'Проверить задержку'));
@@ -65019,6 +65040,30 @@ return view.extend({
 				}).then(function(v) { if (v) subAct('sub_remove', '', own ? 'Удаляем серверы' : 'Удаляем подписку'); });
 			} }, subData.kind === 'links' ? 'Удалить серверы' : 'Удалить подписку'));
 			if (!hideMode) subCard.appendChild(E('div', { 'class': 'zm-actions' }, acts));
+
+			if (subEditOpen && subData.kind === 'url' && !hideMode) {
+				if (!subEditTa) {
+					subEditTa = E('textarea', { 'class': 'zm-config-editor zm-sub-input zm-secret-in', 'spellcheck': 'false', 'autocorrect': 'off', 'autocapitalize': 'off', 'rows': '3', 'placeholder': 'https://… — новая ссылка на подписку' });
+					subEditTa.addEventListener('input', function() { subEditVal = subEditTa.value; });
+				}
+				if (subEditTa.value !== subEditVal) subEditTa.value = subEditVal;
+				var sTa = subEditTa;
+				subCard.appendChild(E('div', { 'class': 'zm-hide-box', 'style': 'border-style:solid; border-color:rgba(127,127,127,.3); background:transparent' }, [
+					E('div', { 'style': 'font-weight:600' }, 'Подписка'),
+					E('p', { 'class': 'zm-hint', 'style': 'margin:0' }, 'Вставьте новую ссылку на подписку и нажмите «Применить». Выбранный узел, скрытые узлы, исключения, фильтр «не брать в Авто», настройки фрагментации TLS, автовыбор и прочие настройки сохранятся и применятся к новой подписке.'),
+					sTa,
+					E('div', { 'class': 'zm-actions' }, [
+						E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
+							var v = (subEditVal || '').replace(/\s+/g, '');
+							if (!/^https?:\/\/[^\s]+$/i.test(v)) { zm.toast('Нужна ссылка на подписку — https://…', 'warning'); return; }
+							if (v === String(subData.url || '')) { zm.toast('Эта подписка уже подключена', 'info'); return; }
+							subAct('sub_set', v, 'Меняем подписку');
+						} }, 'Применить'),
+						E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { subEditOpen = false; renderSub(); } }, 'Отмена')
+					])
+				]));
+			}
+			if (keepFocus && subEditTa && subEditTa.parentNode) { try { subEditTa.focus(); subEditTa.setSelectionRange(caretA, caretB); } catch (e) {} }
 			if (!hideMode && !(linksOpen && subData.kind === 'links') && nodes.length > 1) subCard.appendChild(zm.swRow(sortPing, 'Сортировать по пингу', 'Быстрые — первыми, неотвечающие — в конце.', function() {
 				sortPing = !sortPing;
 				try { localStorage.setItem('zm.steer.sort', sortPing ? 'ping' : 'list'); } catch (e) {}
@@ -65415,7 +65460,7 @@ return view.extend({
 					secCur = id; secGen++;
 					try { localStorage.setItem('zm.steer.sec', id); } catch (e) {}
 					pick = null; devPick = null; subData = null; subErr = false; lat = {}; probing = false; picking = false;
-					hideMode = false; hidePick = mkHide(); autoPick = mkNoAuto(); pickWho = ''; linksOpen = false; subInput = '';
+					hideMode = false; hidePick = mkHide(); autoPick = mkNoAuto(); pickWho = ''; linksOpen = false; subInput = ''; subEditOpen = false; subEditVal = ''; subEditTa = null;
 					connPick = null; ifChoose = false; ifSel = null; nameDraft = null; wayOpen = false; warpPick = null; ownOpen = false; extPick = null;
 					customData = null; customDraft = null; customDirty = false; findRes = null;
 					if (!data.blocker) loadCustom();
